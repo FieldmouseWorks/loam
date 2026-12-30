@@ -345,6 +345,7 @@ pub fn pack_tier3_assets(
     pubkey: &[u8; 32],
     expectation: &TrustExpectation,
     resolved_modules: &[String],
+    e1_probe_harness: Option<(&[u8], &str)>,
     out_dir: &Path,
 ) -> Result<PackedSingleInitrd> {
     ensure!(
@@ -399,6 +400,14 @@ pub fn pack_tier3_assets(
     }
     cpio.add_file("etc/loam/trust/pubkey.ed25519", 0o444, pubkey.to_vec())?;
     cpio.add_file("etc/loam/trust/expect.json", 0o444, expect_json)?;
+    if let Some((probe_script, toolchain)) = e1_probe_harness {
+        cpio.add_file("etc/loam/e1/tier3-probe.sh", 0o755, probe_script.to_vec())?;
+        cpio.add_file(
+            "etc/loam/e1/e1-toolchain.txt",
+            0o444,
+            toolchain.as_bytes().to_vec(),
+        )?;
+    }
 
     let bytes = cpio.build();
     let initrd_sha256 = sha256_bytes(&bytes);

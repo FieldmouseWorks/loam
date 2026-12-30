@@ -7,6 +7,75 @@ use serde::{Deserialize, Serialize};
 
 use crate::seed::sha256_hex;
 
+pub const FORBIDDEN_RESIDUALS: &[&str] = &[
+    "etc/pacman.d/gnupg",
+    "var/cache/pacman/pkg",
+    "etc/machine-id",
+    "var/lib/systemd/random-seed",
+    "etc/systemd/system",
+];
+
+/// Validates that a list of observed relative paths in a finalized rootfs
+/// contains zero forbidden residuals (pacman gnupg trust store, pacman pkg
+/// cache, `/etc/machine-id`, systemd random seed, undeclared
+/// `/etc/systemd/system` links, or generated `etc/ssh/ssh_host_*` keys).
+pub fn check_forbidden_residual_paths<S: AsRef<str>>(rel_paths: &[S]) -> Result<()> {
+    let mut violations = Vec::new();
+    for raw in rel_paths {
+        let rel = raw.as_ref().trim_start_matches('/');
+        for forbidden in FORBIDDEN_RESIDUALS {
+            if rel == *forbidden || rel.starts_with(&format!("{forbidden}/")) {
+                violations.push(format!("forbidden residual '{rel}'"));
+            }
+        }
+        if let Some(fname) = rel.strip_prefix("etc/ssh/")
+            && fname.starts_with("ssh_host_")
+        {
+            violations.push(format!("residual SSH host key '{rel}'"));
+        }
+    }
+    ensure!(
+        violations.is_empty(),
+        "post-finalization residual check failed: {}",
+        violations.join("; ")
+    );
+    Ok(())
+}
+
+/// Inspects a finalized rootfs directory on disk using `symlink_metadata` (so
+/// even dangling symlinks at forbidden paths are rejected).
+pub fn validate_no_forbidden_residuals(base_root: &Path) -> Result<()> {
+    let mut found = Vec::new();
+    for rel in FORBIDDEN_RESIDUALS {
+        match fs::symlink_metadata(base_root.join(rel)) {
+            Ok(_) => found.push((*rel).to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("lstat forbidden residual path '{rel}'"));
+            }
+        }
+    }
+    let ssh_dir = base_root.join("etc/ssh");
+    match fs::symlink_metadata(&ssh_dir) {
+        Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {
+            for entry in fs::read_dir(&ssh_dir)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("ssh_host_") {
+                    found.push(format!("etc/ssh/{name}"));
+                }
+            }
+        }
+        Ok(meta) if meta.file_type().is_symlink() => {
+            found.push("etc/ssh/ssh_host_symlink_escape".to_string());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("lstat {}", ssh_dir.display())),
+    }
+    check_forbidden_residual_paths(&found)
+}
+
 /// Reviewed baseline of Arch `/usr/lib/systemd/system` regular unit/conf files
 /// (relpath -> SHA-256) and symlinks (`.wants/`, `.requires/`, aliases, masks).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -227,5 +296,12 @@ mod tests {
             "/dev/null".into(),
         );
         assert!(diff_vendor_units(&base, &base.files, &bad_target).is_err());
+
+        // Forbidden post-finalization residuals rejected.
+        assert!(check_forbidden_residual_paths(&["etc/os-release", "etc/ld.so.cache"]).is_ok());
+        assert!(check_forbidden_residual_paths(&["etc/machine-id"]).is_err());
+        assert!(check_forbidden_residual_paths(&["etc/pacman.d/gnupg/pubring.gpg"]).is_err());
+        assert!(check_forbidden_residual_paths(&["etc/ssh/ssh_host_ed25519_key"]).is_err());
+        assert!(check_forbidden_residual_paths(&["etc/systemd/system/evil.service"]).is_err());
     }
 }

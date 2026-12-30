@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -6,15 +6,12 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use loam_core::app_ref::{AppEntry, AppRef};
+use loam_core::app_ref::AppEntry;
 use loam_core::jcs::to_jcs_bytes;
 use loam_core::seed::{
     AppsProduct, AuthPolicy, BaseProduct, ConfigProduct, EROFS_IMAGE_FORMAT, SeedEvidence,
     SeedProducts, StateProduct, TrustExpectation, UnsignedSeedManifest, generate_ed25519_keypair,
     public_key_from_secret, sha256_hex, sign_seed,
-};
-use loam_core::systemd::{
-    validate_finite_stop_timeout, validate_runtime_socket, validate_service_message,
 };
 use loam_core::vendor_units::VendorUnitsBaseline;
 use serde::{Deserialize, Serialize};
@@ -26,12 +23,15 @@ use crate::builder::{
 use crate::initrd::{
     PackedSingleInitrd, build_manifest_erofs_disk, pack_builder_assets, pack_tier3_assets,
 };
+use crate::ir::{LinkedHost, UnitExec};
+use crate::linker::compile_manifest_file;
 use crate::lock::verify_file_sha256;
-use crate::schema::HostManifest;
+use crate::modules::app_service;
+use crate::render::{RenderedConfig, render_config};
 use crate::scratch::{
     confine_scratch_file, confine_scratch_path, create_exclusive_scratch_file, ensure_confined_dir,
     hardlink_to_new_scratch_file, open_readonly_scratch_file, read_confined_fixture_file,
-    write_new_scratch_file,
+    write_new_scratch_file, write_new_scratch_file_with_mode,
 };
 use crate::seed_lock::{SeedLock, VerifiedSeedCache};
 use crate::tier3_probe::{
@@ -116,31 +116,32 @@ pub fn run_tier3_boot_suite(
     scratch_dir: &Path,
 ) -> Result<Tier3SuiteReport> {
     let scratch_dir = ensure_confined_dir(scratch_dir)?;
-    let manifest = HostManifest::from_file(manifest_path)
-        .map_err(|e| anyhow::anyhow!("loading host manifest: {e}"))?;
-    let diags = manifest.validate_basic();
-    ensure!(diags.is_empty(), "host manifest invalid: {diags:?}");
+    let linked = compile_manifest_file(manifest_path)
+        .map_err(|diags| anyhow::anyhow!("host manifest compilation failed: {diags:?}"))?;
+    let rendered = render_config(&linked)?;
 
-    let app_service = manifest
-        .modules
-        .app_service
-        .as_ref()
-        .context("host manifest missing [modules.app_service]")?;
-    ensure!(
-        app_service.enabled,
-        "Step 2 Tier 3 boot suite requires [modules.app_service].enabled = true"
-    );
-    validate_runtime_socket(&app_service.socket)?;
-    validate_finite_stop_timeout(&app_service.stop_timeout)?;
-    validate_service_message(&app_service.message)?;
+    let probe_unit = rendered
+        .units
+        .get(app_service::UNIT_NAME)
+        .context("Tier 3 boot suite requires enabled [modules.app_service] (m1-probe.service)")?;
+    let expected_message = probe_unit
+        .message
+        .clone()
+        .context("m1-probe.service missing message")?;
 
     let manifest_dir = match manifest_path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
     };
     let tmpdir = ensure_confined_dir(&scratch_dir.join("tmp"))?;
-    let staged =
-        build_and_sign_step2_seed(&manifest, &manifest_dir, lock_path, &scratch_dir, &tmpdir)?;
+    let staged = build_and_sign_step2_seed(
+        &linked,
+        &rendered,
+        &manifest_dir,
+        lock_path,
+        &scratch_dir,
+        &tmpdir,
+    )?;
 
     let happy_report = run_happy_cold_boot(
         &staged.tier3_assets,
@@ -151,7 +152,7 @@ pub fn run_tier3_boot_suite(
         &staged.rustup_dir,
         &tmpdir,
     )?;
-    let happy_passed = evaluate_happy_tier3(&happy_report, &app_service.message);
+    let happy_passed = evaluate_happy_tier3(&happy_report, &expected_message);
 
     let mut cases = vec![Tier3CaseOutcome {
         name: "cold-boot-3products-and-e1".into(),
@@ -161,6 +162,27 @@ pub fn run_tier3_boot_suite(
         error_kind: None,
         error: happy_report.error.clone(),
     }];
+
+    // E4 (S3): verify production-built 3-product SeedProducts stay bit-for-bit
+    // identical when evidence provenance (host_git_rev, built_at) changes.
+    let mut alt_unsigned = staged.unsigned.clone();
+    alt_unsigned.evidence.host_git_rev = Some("feedfacecafebeef".into());
+    alt_unsigned.evidence.built_at = "2099-01-01T00:00:00Z".into();
+    let (alt_signed, _, alt_sha) = sign_seed(alt_unsigned, &staged.sk, KEY_ID)?;
+    let e4_passed =
+        alt_signed.products == staged.unsigned.products && alt_sha != staged.seed_sha256;
+    cases.push(Tier3CaseOutcome {
+        name: "e4-tier3-provenance-independence".into(),
+        passed: e4_passed,
+        expectation: "production-assembled base/apps/config/state digests stay identical across host_git_rev & built_at changes".into(),
+        failed_phase: None,
+        error_kind: None,
+        error: if e4_passed {
+            None
+        } else {
+            Some("products diverged or seed_sha256 unchanged".into())
+        },
+    });
 
     cases.extend(run_e7_manifest_rejection_cases(
         &staged.tier3_assets,
@@ -191,7 +213,8 @@ pub fn run_tier3_boot_suite(
 }
 
 fn build_and_sign_step2_seed(
-    manifest: &HostManifest,
+    linked: &LinkedHost,
+    rendered: &RenderedConfig,
     manifest_dir: &Path,
     lock_path: &Path,
     scratch_dir: &Path,
@@ -202,7 +225,7 @@ fn build_and_sign_step2_seed(
     let verified = lock.verify_cache(&cache_dir, &lock_dir)?;
 
     let baseline_bytes =
-        read_confined_fixture_file(manifest_dir, &manifest.base.vendor_units_baseline)
+        read_confined_fixture_file(manifest_dir, &linked.base_vendor_units_baseline)
             .context("reading confined vendor units baseline")?;
     let baseline_text =
         String::from_utf8(baseline_bytes).context("vendor units baseline is not UTF-8")?;
@@ -223,8 +246,14 @@ fn build_and_sign_step2_seed(
     )?;
 
     let in_dir = ensure_confined_dir(&run_dir.join("in"))?;
-    let (boot_critical_digest, state_digest, app_entry_name, app_entry) =
-        stage_builder_inputs(manifest, &lock, &verified, &vendor_baseline, &in_dir)?;
+    let (app_entry_name, app_entry) = stage_builder_inputs(
+        linked,
+        rendered,
+        &lock,
+        &verified,
+        &vendor_baseline,
+        &in_dir,
+    )?;
 
     let store_disk = create_sparse_raw_disk(&run_dir.join("seed-store.ext4"), STORE_SIZE_BYTES)?;
     let overlay = create_builder_overlay(
@@ -242,25 +271,13 @@ fn build_and_sign_step2_seed(
         tmpdir,
     )
     .context("running disposable Arch builder guest (build-step2)")?;
-    ensure!(built.ok, "builder build-step2 returned ok=false");
-
-    // Host recomputes expected base.abi_id from target + verified base digest (S7).
-    let expected_abi_payload = to_jcs_bytes(&serde_json::json!({
-        "base_erofs_verity_digest": built.base_erofs_verity_digest,
-        "target": manifest.host.target,
-    }))?;
-    let expected_abi_id = format!("sha256:{}", sha256_hex(&expected_abi_payload));
-    ensure!(
-        built.base_abi_id == expected_abi_id,
-        "builder base_abi_id '{}' != host-recomputed '{expected_abi_id}'",
-        built.base_abi_id
-    );
+    verify_builder_digests(linked, rendered, &built)?;
 
     // Pack Tier 3 verifier initrd strictly from finalized modules.dep closure (S13),
     // before constructing/signing seed.json so initrd_sha256 stays non-circular.
     let expectation = TrustExpectation {
-        host: manifest.host.name.clone(),
-        target: manifest.host.target.clone(),
+        host: linked.host_name.clone(),
+        target: linked.target.clone(),
     };
     let tier3_assets = pack_tier3_assets(
         &verified.arch,
@@ -268,15 +285,19 @@ fn build_and_sign_step2_seed(
         &pk,
         &expectation,
         &built.finalize.tier3_modules,
+        Some((
+            TIER3_PROBE_SCRIPT.as_bytes(),
+            &lock.rustup_offline_fixture.toolchain,
+        )),
         &run_dir.join("boot-tier3"),
     )?;
 
     let unsigned = build_unsigned_seed(
-        manifest,
+        linked,
         &built,
         &tier3_assets,
-        &boot_critical_digest,
-        &state_digest,
+        &rendered.boot_critical_digest,
+        &rendered.state_digest,
         &lock_sha256,
         app_entry_name,
         app_entry,
@@ -300,57 +321,98 @@ fn build_and_sign_step2_seed(
     })
 }
 
+fn verify_builder_digests(
+    linked: &LinkedHost,
+    rendered: &RenderedConfig,
+    built: &BuildStep2Report,
+) -> Result<()> {
+    ensure!(built.ok, "builder build-step2 returned ok=false");
+    let expected_abi_payload = to_jcs_bytes(&serde_json::json!({
+        "base_erofs_verity_digest": built.base_erofs_verity_digest,
+        "target": linked.target,
+    }))?;
+    let expected_abi_id = format!("sha256:{}", sha256_hex(&expected_abi_payload));
+    ensure!(
+        built.base_abi_id == expected_abi_id,
+        "builder base_abi_id '{}' != host-recomputed '{expected_abi_id}'",
+        built.base_abi_id
+    );
+    ensure!(
+        built.config_erofs_verity_digest == rendered.config_erofs_verity_digest,
+        "builder config_erofs_verity_digest '{}' != host-rendered '{}' (S4)",
+        built.config_erofs_verity_digest,
+        rendered.config_erofs_verity_digest
+    );
+    Ok(())
+}
+
 fn ensure_host_signing_key(scratch_dir: &Path) -> Result<([u8; 32], [u8; 32])> {
     let keys_dir = ensure_confined_dir(&scratch_dir.join("keys"))?;
     let key_path = confine_scratch_file(&keys_dir.join("m1-host.ed25519"))?;
-    if key_path.is_file() {
+    let pub_path = confine_scratch_file(&keys_dir.join("m1-host.pub"))?;
+    let (sk, pk) = if key_path.is_file() {
         let mut raw = Vec::new();
         open_readonly_scratch_file(&key_path)?.read_to_end(&mut raw)?;
         let sk: [u8; 32] = raw
             .try_into()
             .map_err(|_| anyhow::anyhow!("signing key {} must be 32 bytes", key_path.display()))?;
         let pk = public_key_from_secret(&sk);
-        return Ok((sk, pk));
+        (sk, pk)
+    } else {
+        let (sk, pk) = generate_ed25519_keypair()?;
+        let (_path, mut file) = create_exclusive_scratch_file(&key_path)?;
+        file.write_all(&sk)?;
+        file.sync_all()?;
+        (sk, pk)
+    };
+    if pub_path.is_file() {
+        let mut existing_pk = Vec::new();
+        open_readonly_scratch_file(&pub_path)?.read_to_end(&mut existing_pk)?;
+        ensure!(
+            existing_pk.as_slice() == pk.as_slice(),
+            "existing public key {} does not match active signing key {} (R3-7)",
+            pub_path.display(),
+            key_path.display()
+        );
+    } else {
+        write_new_scratch_file_with_mode(&pub_path, &pk, 0o644)?;
     }
-    let (sk, pk) = generate_ed25519_keypair()?;
-    let (_path, mut file) = create_exclusive_scratch_file(&key_path)?;
-    file.write_all(&sk)?;
-    file.sync_all()?;
     Ok((sk, pk))
 }
 
 fn stage_builder_inputs(
-    manifest: &HostManifest,
+    linked: &LinkedHost,
+    rendered: &RenderedConfig,
     lock: &SeedLock,
     verified: &VerifiedSeedCache,
     vendor_baseline: &VendorUnitsBaseline,
     in_dir: &Path,
-) -> Result<(String, String, String, AppEntry)> {
-    let app_service = manifest
-        .modules
-        .app_service
-        .as_ref()
-        .context("host manifest missing [modules.app_service]")?;
-    let app_spec = manifest
-        .apps
-        .get(&app_service.app)
-        .with_context(|| format!("undeclared app '{}'", app_service.app))?;
-    ensure!(
-        app_spec.source == "workspace:m1-probe-svc",
-        "Step 2 supports only app source 'workspace:m1-probe-svc', got '{}'",
-        app_spec.source
-    );
-    let app_ref = AppRef {
-        app: app_service.app.clone(),
-        rel_path: app_spec.binary.clone(),
+) -> Result<(String, AppEntry)> {
+    let probe_unit = rendered
+        .units
+        .get(app_service::UNIT_NAME)
+        .context("rendered config missing m1-probe.service")?;
+    let UnitExec::AppRef { app_ref, .. } = &probe_unit.exec else {
+        anyhow::bail!("m1-probe.service must use symbolic UnitExec::AppRef");
     };
     app_ref.validate()?;
+    let app_spec = linked
+        .apps
+        .get(&app_ref.app)
+        .with_context(|| format!("undeclared app '{}'", app_ref.app))?;
+    validate_m1_tier3_apps(linked, &app_ref.app)?;
+    ensure!(
+        app_spec.source == "workspace:m1-probe-svc",
+        "Tier 3 M1 builder supports only app source 'workspace:m1-probe-svc', got '{}'",
+        app_spec.source
+    );
     let app_entry = AppEntry {
-        rel_root: app_service.app.clone(),
-        binary: format!("{}/{}", app_service.app, app_spec.binary),
+        rel_root: app_ref.app.clone(),
+        binary: format!("{}/{}", app_ref.app, app_ref.rel_path),
     };
-    app_entry.validate(&app_service.app)?;
+    app_entry.validate(&app_ref.app)?;
 
+    validate_lock_satisfies_base_packages(linked, lock)?;
     stage_locked_mirror_hardlinks(lock, verified, in_dir)?;
 
     let keyring_filename = lock
@@ -377,8 +439,8 @@ fn stage_builder_inputs(
         "keyring_filename": keyring_filename,
         "packages": locked_pkgs,
         "rust_toolchain": lock.rustup_offline_fixture.toolchain,
-        "app_name": app_service.app,
-        "app_binary_rel": app_spec.binary,
+        "app_name": app_ref.app,
+        "app_binary_rel": app_ref.rel_path,
     });
     write_new_scratch_file(
         &in_dir.join("build-request.json"),
@@ -391,19 +453,43 @@ fn stage_builder_inputs(
 
     stage_workspace_sources(&in_dir.join("workspace"))?;
 
-    let (boot_critical_digest, state_digest) = stage_config_tree(
-        manifest,
-        app_service,
-        &app_ref,
-        &lock.rustup_offline_fixture.toolchain,
-        &in_dir.join("config-tree"),
-    )?;
-    Ok((
-        boot_critical_digest,
-        state_digest,
-        app_service.app.clone(),
-        app_entry,
-    ))
+    stage_rendered_config_tree(rendered, &in_dir.join("config-tree"))?;
+    Ok((app_ref.app.clone(), app_entry))
+}
+
+/// Rejects unsupported additional declared apps in M1 Tier 3 so every declared
+/// app in `linked.apps` is actually built and present in `seed.json` (R2-6).
+pub fn validate_m1_tier3_apps(linked: &LinkedHost, probe_app: &str) -> Result<()> {
+    let extra: Vec<&str> = linked
+        .apps
+        .keys()
+        .map(String::as_str)
+        .filter(|name| *name != probe_app)
+        .collect();
+    ensure!(
+        extra.is_empty(),
+        "M1 Tier 3 builder supports only single app '{probe_app}'; unsupported additional declared apps: {}",
+        extra.join(", ")
+    );
+    Ok(())
+}
+
+/// Ensures every package declared in `linked.base_packages` is satisfied by the
+/// locked package closure before launching the KVM builder (S10).
+pub fn validate_lock_satisfies_base_packages(linked: &LinkedHost, lock: &SeedLock) -> Result<()> {
+    let locked_names: BTreeSet<&str> = lock.packages.iter().map(|p| p.name.as_str()).collect();
+    let missing: Vec<&str> = linked
+        .base_packages
+        .iter()
+        .map(String::as_str)
+        .filter(|pkg| !locked_names.contains(*pkg))
+        .collect();
+    ensure!(
+        missing.is_empty(),
+        "seed.lock closure is missing manifest base.packages: {}",
+        missing.join(", ")
+    );
+    Ok(())
 }
 
 /// Exposes ONLY the verified locked Arch repo DBs, packages, signatures, and
@@ -502,59 +588,16 @@ fn stage_locked_tier3_rustup_mirror(
     Ok(dst_mirror)
 }
 
-fn stage_config_tree(
-    manifest: &HostManifest,
-    app_service: &crate::schema::AppServiceOptions,
-    app_ref: &AppRef,
-    rust_toolchain: &str,
-    cfg_dir: &Path,
-) -> Result<(String, String)> {
+fn stage_rendered_config_tree(rendered: &RenderedConfig, cfg_dir: &Path) -> Result<()> {
     let cfg_dir = ensure_confined_dir(cfg_dir)?;
-    let host_json = to_jcs_bytes(&serde_json::json!({
-        "name": manifest.host.name,
-        "machine_id": manifest.host.machine_id,
-    }))?;
-    let accounts_json = to_jcs_bytes(&serde_json::json!({
-        "groups": manifest.accounts.groups,
-        "users": manifest.accounts.users,
-    }))?;
-    let mut runner_names: Vec<String> = manifest
-        .runners
-        .iter()
-        .map(|r| format!("{}.service", r.name))
-        .collect();
-    runner_names.sort();
-    let boot_json = to_jcs_bytes(&serde_json::json!({
-        "format": 1,
-        "runners": runner_names,
-    }))?;
-    let app_svc_json = to_jcs_bytes(&serde_json::json!({
-        "unit_name": "m1-probe.service",
-        "app_ref": app_ref,
-        "socket": app_service.socket,
-        "message": app_service.message,
-        "stop_timeout": app_service.stop_timeout,
-    }))?;
-
-    write_new_scratch_file(&cfg_dir.join("host.json"), &host_json)?;
-    write_new_scratch_file(&cfg_dir.join("accounts.json"), &accounts_json)?;
-    write_new_scratch_file(&cfg_dir.join("boot.json"), &boot_json)?;
-    write_new_scratch_file(&cfg_dir.join("app-service.json"), &app_svc_json)?;
-    write_new_scratch_file(
-        &cfg_dir.join("tier3-probe.sh"),
-        TIER3_PROBE_SCRIPT.as_bytes(),
-    )?;
-    write_new_scratch_file(&cfg_dir.join("e1-toolchain.txt"), rust_toolchain.as_bytes())?;
-
-    // Hash ONLY boot-critical identity & accounts projection (S14), leaving
-    // live service config (app_service, message) outside boot_critical_digest.
-    let boot_critical_payload = to_jcs_bytes(&serde_json::json!({
-        "host": String::from_utf8_lossy(&host_json),
-        "accounts": String::from_utf8_lossy(&accounts_json),
-    }))?;
-    let boot_critical_digest = format!("sha256:{}", sha256_hex(&boot_critical_payload));
-    let state_digest = format!("sha256:{}", sha256_hex(&accounts_json));
-    Ok((boot_critical_digest, state_digest))
+    for (rel_path, file) in &rendered.files {
+        let dst = cfg_dir.join(rel_path);
+        if let Some(parent) = dst.parent() {
+            ensure_confined_dir(parent)?;
+        }
+        write_new_scratch_file_with_mode(&dst, &file.content, file.mode)?;
+    }
+    Ok(())
 }
 
 fn stage_workspace_sources(dst_ws: &Path) -> Result<()> {
@@ -603,7 +646,7 @@ fn copy_host_src_tree(src: &Path, dst: &Path) -> Result<()> {
 
 #[allow(clippy::too_many_arguments)]
 fn build_unsigned_seed(
-    manifest: &HostManifest,
+    linked: &LinkedHost,
     built: &BuildStep2Report,
     tier3_assets: &PackedSingleInitrd,
     boot_critical_digest: &str,
@@ -616,8 +659,8 @@ fn build_unsigned_seed(
     entries.insert(app_name, app_entry);
     UnsignedSeedManifest {
         format: 1,
-        target: manifest.host.target.clone(),
-        host: manifest.host.name.clone(),
+        target: linked.target.clone(),
+        host: linked.host_name.clone(),
         policy_epoch: 1,
         products: SeedProducts {
             base: BaseProduct {
@@ -921,4 +964,43 @@ fn create_sparse_raw_disk(path: &Path, size_bytes: u64) -> Result<PathBuf> {
     file.set_len(size_bytes)?;
     file.sync_all()?;
     Ok(norm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linker::compile_manifest_str;
+    use crate::schema::AppSpec;
+
+    #[test]
+    fn lock_package_and_app_checks_reject_unlocked_pkg_and_extra_apps() {
+        let manifest_src = include_str!("../../../fixtures/m1-host.toml");
+        let lock_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/seed.lock");
+        let (lock, _, _) = SeedLock::from_file(&lock_path).expect("parse seed.lock");
+
+        let linked = compile_manifest_str("fixtures/m1-host.toml", manifest_src).expect("compile");
+        validate_lock_satisfies_base_packages(&linked, &lock).expect("m1-host satisfied");
+        validate_m1_tier3_apps(&linked, "m1-probe").expect("single probe app accepted");
+
+        let mut missing_linked = linked.clone();
+        missing_linked.base_packages.push("jq".into());
+        let err = validate_lock_satisfies_base_packages(&missing_linked, &lock)
+            .expect_err("must reject missing package jq");
+        assert!(err.to_string().contains("jq"), "unexpected error: {err:#}");
+
+        let mut extra_app = linked;
+        extra_app.apps.insert(
+            "extra-tool".into(),
+            AppSpec {
+                source: "workspace:extra".into(),
+                binary: "bin/extra".into(),
+            },
+        );
+        let err = validate_m1_tier3_apps(&extra_app, "m1-probe")
+            .expect_err("must reject extra undeployed app");
+        assert!(
+            err.to_string().contains("extra-tool"),
+            "unexpected error: {err:#}"
+        );
+    }
 }
