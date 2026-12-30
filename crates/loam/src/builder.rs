@@ -17,6 +17,7 @@ use crate::spike0::extract_report_json;
 
 pub const EXPECTED_KERNEL_RELEASE: &str = "6.18.71-2-lts";
 const BUILDER_TIMEOUT: Duration = Duration::from_secs(300);
+const GUEST_TARGET: &str = "x86_64-unknown-linux-gnu";
 
 /// Builds an FHS-linked workspace binary (`loam-init` or `loam-agent`) offline
 /// using strictly scratch-local `CARGO_HOME`, `CARGO_TARGET_DIR`, and `TMPDIR`.
@@ -47,15 +48,19 @@ pub fn build_fhs_binary_counted(
     reject_symlinks_recursive(&target_dir)?;
     reject_symlinks_recursive(tmpdir)?;
 
-    if let Some(counter) = cargo_counter {
-        *counter += 1;
+    // Explicit --target keeps guest flags off host build scripts and proc macros.
+    // Hosts that inject library paths can supply a guest-only compiler driver.
+    let mut cargo = Command::new("cargo");
+    if let Some(linker) = std::env::var_os("LOAM_GUEST_LINKER") {
+        cargo.env("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", linker);
     }
-    let status = Command::new("cargo")
+    cargo
         .current_dir(workspace_root)
         .env("CARGO_HOME", &cargo_home)
         .env("CARGO_TARGET_DIR", &target_dir)
+        .env("CARGO_BUILD_BUILD_DIR", &target_dir)
         .env("TMPDIR", tmpdir)
-        .env("NIX_DONT_SET_RPATH_x86_64_unknown_linux_gnu", "1")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env(
             "RUSTFLAGS",
             "-C link-arg=-Wl,--dynamic-linker=/lib64/ld-linux-x86-64.so.2",
@@ -64,11 +69,17 @@ pub fn build_fhs_binary_counted(
             "build",
             "--frozen",
             "--offline",
+            "--target",
+            GUEST_TARGET,
             "-p",
             package,
             "--target-dir",
         ])
-        .arg(&target_dir)
+        .arg(&target_dir);
+    if let Some(counter) = cargo_counter {
+        *counter += 1;
+    }
+    let status = cargo
         .status()
         .with_context(|| format!("spawning offline cargo build for {package}"))?;
     ensure!(
@@ -76,7 +87,7 @@ pub fn build_fhs_binary_counted(
         "offline cargo build -p {package} failed ({status})"
     );
 
-    let bin = confine_scratch_file(&target_dir.join("debug").join(package))?;
+    let bin = confine_scratch_file(&target_dir.join(GUEST_TARGET).join("debug").join(package))?;
     ensure!(
         bin.is_file(),
         "built {package} missing at {}",

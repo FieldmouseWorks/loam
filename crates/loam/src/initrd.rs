@@ -158,9 +158,13 @@ fn pad4(buf: &mut Vec<u8>) {
     }
 }
 
-/// Verifies an ELF64 binary uses the standard FHS dynamic linker and has no
-/// `/nix/store/` dynamic linker path.
+/// Verifies an ELF64 guest binary uses the FHS loader and leaves library
+/// resolution to the guest. Host toolchains can add search paths even when
+/// the interpreter was set explicitly.
 pub fn verify_fhs_elf(bytes: &[u8]) -> Result<()> {
+    const PT_DYNAMIC: u32 = 2;
+    const PT_INTERP: u32 = 3;
+
     ensure!(bytes.len() >= 64, "binary too short to be ELF64");
     ensure!(&bytes[0..4] == b"\x7fELF", "not an ELF binary");
     ensure!(
@@ -168,37 +172,66 @@ pub fn verify_fhs_elf(bytes: &[u8]) -> Result<()> {
         "expected 64-bit little-endian ELF"
     );
 
-    let e_phoff = read_u64_le(bytes, 32)? as usize;
-    let e_phentsize = read_u16_le(bytes, 54)? as usize;
-    let e_phnum = read_u16_le(bytes, 56)? as usize;
+    let e_phoff = usize::try_from(read_u64_le(bytes, 32)?)?;
+    let e_phentsize = usize::from(read_u16_le(bytes, 54)?);
+    let e_phnum = usize::from(read_u16_le(bytes, 56)?);
     ensure!(e_phentsize >= 56, "invalid ELF program header size");
+    let headers = bytes
+        .get(e_phoff..)
+        .and_then(|tail| tail.get(..e_phnum.checked_mul(e_phentsize)?))
+        .context("ELF program headers out of file bounds")?;
 
-    let mut found_interp: Option<String> = None;
-    for i in 0..e_phnum {
-        let off = e_phoff
-            .checked_add(i.checked_mul(e_phentsize).context("phdr overflow")?)
-            .context("phdr offset overflow")?;
-        let p_type = read_u32_le(bytes, off)?;
-        if p_type == 3 {
-            let p_offset = read_u64_le(bytes, off + 8)? as usize;
-            let p_filesz = read_u64_le(bytes, off + 32)? as usize;
-            let end = p_offset.checked_add(p_filesz).context("interp overflow")?;
-            let slice = bytes
-                .get(p_offset..end)
-                .context("PT_INTERP out of file bounds")?;
-            let trimmed = slice.split(|&b| b == 0).next().unwrap_or(slice);
-            let interp = std::str::from_utf8(trimmed).context("non-UTF8 PT_INTERP")?;
-            found_interp = Some(interp.to_string());
-            break;
+    let mut found_interp = false;
+    for header in headers.chunks_exact(e_phentsize) {
+        let kind = read_u32_le(header, 0)?;
+        if !matches!(kind, PT_INTERP | PT_DYNAMIC) {
+            continue;
+        }
+        let offset = usize::try_from(read_u64_le(header, 8)?)?;
+        let size = usize::try_from(read_u64_le(header, 32)?)?;
+        let segment = bytes
+            .get(offset..)
+            .and_then(|tail| tail.get(..size))
+            .context("ELF segment out of file bounds")?;
+        if kind == PT_DYNAMIC {
+            verify_guest_dynamic(segment)?;
+        } else {
+            ensure!(!found_interp, "duplicate PT_INTERP");
+            let path = segment
+                .strip_suffix(&[0])
+                .context("unterminated PT_INTERP")?;
+            let interp = std::str::from_utf8(path).context("non-UTF8 PT_INTERP")?;
+            ensure!(
+                interp == FHS_INTERP,
+                "ELF PT_INTERP must be '{FHS_INTERP}', got '{interp}'"
+            );
+            found_interp = true;
         }
     }
-
-    let interp = found_interp.context("missing PT_INTERP header in dynamically linked binary")?;
     ensure!(
-        interp == FHS_INTERP,
-        "ELF PT_INTERP must be '{FHS_INTERP}', got '{interp}'"
+        found_interp,
+        "missing PT_INTERP header in dynamically linked binary"
     );
     Ok(())
+}
+
+fn verify_guest_dynamic(segment: &[u8]) -> Result<()> {
+    const DT_NULL: u64 = 0;
+    const DT_RPATH: u64 = 15;
+    const DT_RUNPATH: u64 = 29;
+    // Each Elf64_Dyn is an eight-byte tag followed by an eight-byte value.
+    let (entries, remainder) = segment.as_chunks::<16>();
+    ensure!(remainder.is_empty(), "truncated PT_DYNAMIC entry");
+    for entry in entries {
+        match read_u64_le(entry, 0)? {
+            DT_NULL => return Ok(()),
+            DT_RPATH | DT_RUNPATH => bail!(
+                "guest ELF contains RPATH or RUNPATH, set LOAM_GUEST_LINKER to a compiler driver without host library paths"
+            ),
+            _ => {}
+        }
+    }
+    bail!("PT_DYNAMIC has no DT_NULL terminator")
 }
 
 fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16> {
@@ -239,7 +272,7 @@ pub fn pack_spike0_assets(
     open_readonly_scratch_file(loam_init_bin)?
         .read_to_end(&mut init_bytes)
         .with_context(|| format!("reading loam-init binary {}", loam_init_bin.display()))?;
-    verify_fhs_elf(&init_bytes).context("verifying loam-init ELF interpreter")?;
+    verify_fhs_elf(&init_bytes).context("verifying loam-init ELF linkage")?;
 
     let kernel_pkg = cache
         .packages
@@ -481,7 +514,7 @@ fn read_and_verify_fhs_bin(path: &Path, label: &str) -> Result<Vec<u8>> {
     open_readonly_scratch_file(path)?
         .read_to_end(&mut bytes)
         .with_context(|| format!("reading {label} binary {}", path.display()))?;
-    verify_fhs_elf(&bytes).with_context(|| format!("verifying {label} ELF interpreter"))?;
+    verify_fhs_elf(&bytes).with_context(|| format!("verifying {label} ELF linkage"))?;
     Ok(bytes)
 }
 
@@ -760,7 +793,7 @@ mod tests {
     use super::*;
 
     fn synthetic_elf64_with_interp(interp: &[u8]) -> Vec<u8> {
-        let mut buf = vec![0u8; 256];
+        let mut buf = vec![0u8; 320];
         buf[0..4].copy_from_slice(b"\x7fELF");
         buf[4] = 2; // 64-bit
         buf[5] = 1; // little-endian
@@ -771,12 +804,61 @@ mod tests {
         // Program header 0: PT_INTERP (type = 3)
         let ph = 64;
         buf[ph..ph + 4].copy_from_slice(&3u32.to_le_bytes());
-        let interp_off = 128usize;
+        let interp_off = 64 + 2 * 56; // Leave room for a PT_DYNAMIC header.
         buf[ph + 8..ph + 16].copy_from_slice(&(interp_off as u64).to_le_bytes());
         buf[ph + 32..ph + 40].copy_from_slice(&((interp.len() + 1) as u64).to_le_bytes());
         buf[interp_off..interp_off + interp.len()].copy_from_slice(interp);
         buf[interp_off + interp.len()] = 0;
         buf
+    }
+
+    fn elf_with_dynamic_tags(tags: &[u64]) -> Vec<u8> {
+        let mut elf = synthetic_elf64_with_interp(FHS_INTERP.as_bytes());
+        elf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+        let offset = elf.len() as u64;
+        let header = &mut elf[120..176];
+        header[0..4].copy_from_slice(&2u32.to_le_bytes()); // PT_DYNAMIC
+        header[8..16].copy_from_slice(&offset.to_le_bytes());
+        header[32..40].copy_from_slice(&((tags.len() * 16) as u64).to_le_bytes());
+        for tag in tags {
+            elf.extend_from_slice(&tag.to_le_bytes());
+            elf.extend_from_slice(&0u64.to_le_bytes());
+        }
+        elf
+    }
+
+    #[test]
+    fn guest_binaries_cannot_depend_on_host_library_search_paths() {
+        for tag in [15, 29] {
+            // DT_RPATH and DT_RUNPATH after DT_NEEDED
+            let elf = elf_with_dynamic_tags(&[1, tag, 0]);
+            let err = verify_fhs_elf(&elf).expect_err("embedded search path");
+            assert!(err.to_string().contains("RPATH"), "{err}");
+        }
+        // Entries after DT_NULL do not affect the loader.
+        verify_fhs_elf(&elf_with_dynamic_tags(&[1, 0, 29])).unwrap();
+    }
+
+    #[test]
+    fn guest_linkage_rejects_malformed_headers_and_dynamic_entries() {
+        let mut elf = elf_with_dynamic_tags(&[1]);
+        assert!(
+            verify_fhs_elf(&elf)
+                .unwrap_err()
+                .to_string()
+                .contains("DT_NULL")
+        );
+        elf[152..160].copy_from_slice(&15u64.to_le_bytes());
+        assert!(
+            verify_fhs_elf(&elf)
+                .unwrap_err()
+                .to_string()
+                .contains("truncated")
+        );
+        elf[128..136].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(verify_fhs_elf(&elf).is_err());
+        elf[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(verify_fhs_elf(&elf).is_err());
     }
 
     #[test]

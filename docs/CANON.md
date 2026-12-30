@@ -2,7 +2,11 @@
 
 Architecture specification for **loam**: a declarative, FHS-native host-seed compiler and deployment system for Linux machines.
 
-Target class: single-repo, bare-metal Linux hosts (such as agent-operated workstations and servers) that require NixOS-grade host guarantees (declarative intent, cross-module static invariants, wipe-on-boot root, atomic dead-man's-switch deploy, trial boots, and reproducible VM rehearsals) without Nix's non-FHS binary tax (`patchelf` repair, `nix-ld` library allowlists), lazy evaluator overhead, slow whole-system activation, or distro release-upgrade cliffs.
+The target is a bare-metal Linux workstation or server described in a single repository.
+The host needs declarative configuration, static checks across modules, a wipe-on-boot
+root, atomic deployments with a dead man's switch, trial boots, and reproducible VM
+rehearsals. Standard Linux binaries must run without patching or library allowlists.
+Keep evaluation and activation fast and allow incremental upgrades.
 
 ---
 

@@ -3,11 +3,10 @@
 A declarative, FHS-native host-seed compiler and deployment system for Linux
 machines (`x86_64-linux-gnu`), built in Rust.
 
-`loam` aims for NixOS-grade host guarantees — single-repo declarative intent,
-cross-module static invariants, wipe-on-boot roots, dead-man's-switch live
-deploys, GRUB trial boots, and reproducible VM rehearsals — **without**
-non-FHS binary patching, lazy evaluator overhead, slow whole-system activation,
-or distro release-upgrade cliffs.
+`loam` aims to let one repository describe an entire Linux host. The design
+combines static checks across modules, wipe-on-boot roots, live deployments
+with automatic rollback, GRUB trial boots, and reproducible VM rehearsals.
+Standard Linux binaries should run unmodified.
 
 ## Core model
 
@@ -59,6 +58,12 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
+
+The guest builds of `loam-init` and `loam-agent` use Cargo's default linker
+for `x86_64-unknown-linux-gnu`. If your compiler adds host library paths,
+set `LOAM_GUEST_LINKER` to a C compiler driver that omits them. The initrd
+packer checks for the guest loader `/lib64/ld-linux-x86-64.so.2` and rejects
+embedded RPATH and RUNPATH entries.
 
 ## License
 
