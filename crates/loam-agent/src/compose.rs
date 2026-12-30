@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -8,13 +8,14 @@ use std::process::Command;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
+use composefs::INLINE_CONTENT_MAX_V0;
 use composefs::erofs::writer::{ValidatedFileSystem, mkfs_erofs};
 use composefs::fs::read_filesystem_filtered;
-use composefs::fsverity::{Algorithm, FsVerityHashValue, Sha256HashValue};
+use composefs::fsverity::{Algorithm, FsVerityHashValue, Sha256HashValue, compute_verity};
 use composefs::repository::{Repository, RepositoryConfig};
 use loam_core::app_ref::validate_confined_rel_path;
 use loam_core::jcs::to_jcs_bytes;
-use loam_core::rpc::{AgentFinalizeSummary, LockedPkgSpec};
+use loam_core::rpc::{AgentFinalizeSummary, LockedPkgSpec, ProductExternalObjectAnchor};
 use loam_core::seed::sha256_hex;
 use loam_core::vendor_units::VendorUnitsBaseline;
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, Timespec, Timestamps, openat, utimensat};
@@ -47,6 +48,7 @@ pub struct BuildStep2Report {
     pub m1_probe_needed: Vec<String>,
     pub m1_probe_verneed_count: usize,
     pub finalize: AgentFinalizeSummary,
+    pub external_objects: BTreeMap<String, ProductExternalObjectAnchor>,
 }
 
 pub fn run_build_step2(
@@ -83,8 +85,17 @@ pub fn run_build_step2(
     let build_res = build_all_products(&req, &vendor_baseline, in_dir, cargo_home_ro, store_mnt);
     rustix::fs::sync();
     let umount_res = unmount(store_mnt, UnmountFlags::empty()).context("unmounting /mnt/store");
-    let report = build_res?;
+    let mut report = build_res?;
     umount_res?;
+    for (product, anchor) in &mut report.external_objects {
+        let obj_rel = format!(
+            "/repo/objects/{}/{}",
+            &anchor.obj_verity_digest[..2],
+            &anchor.obj_verity_digest[2..]
+        );
+        anchor.first_block = query_first_block_via_debugfs(store_dev, &obj_rel)
+            .with_context(|| format!("querying ext4 first block for {product} object {obj_rel}"))?;
+    }
     Ok(report)
 }
 
@@ -160,6 +171,15 @@ fn build_all_products(
     let apps_digest = rt.block_on(ingest_dir_to_repo(&repo, &apps_root))?;
     let config_digest = rt.block_on(ingest_dir_to_repo(&repo, &config_root))?;
 
+    let app_rel_str = format!("{}/{}", app_root_rel.display(), app_bin_rel.display());
+    let external_objects = collect_external_object_anchors(
+        &repo_path,
+        &base_root.join("usr"),
+        &apps_root,
+        &config_root,
+        &app_rel_str,
+    )?;
+
     let base_erofs_verity_digest = format!("fsverity-sha256:{}", base_digest.to_hex());
     let abi_payload = to_jcs_bytes(&serde_json::json!({
         "base_erofs_verity_digest": base_erofs_verity_digest,
@@ -177,7 +197,93 @@ fn build_all_products(
         m1_probe_needed: elf_needed,
         m1_probe_verneed_count: verneed_count,
         finalize,
+        external_objects,
     })
+}
+
+fn collect_external_object_anchors(
+    repo_path: &Path,
+    base_usr_dir: &Path,
+    apps_root: &Path,
+    config_root: &Path,
+    app_rel_path: &str,
+) -> Result<BTreeMap<String, ProductExternalObjectAnchor>> {
+    let specs = [
+        ("base", base_usr_dir, "share/loam/vendor-etc/ld.so.cache"),
+        ("apps", apps_root, app_rel_path),
+        ("config", config_root, "accounts.json"),
+    ];
+    let mut anchors = BTreeMap::new();
+    let mut seen_digests = BTreeSet::new();
+    for (product, root, rel_path) in specs {
+        let full = root.join(rel_path);
+        let meta = fs::symlink_metadata(&full)
+            .with_context(|| format!("lstat {product} external anchor {}", full.display()))?;
+        ensure!(
+            meta.file_type().is_file() && !meta.file_type().is_symlink(),
+            "{product} external anchor '{}' must be a regular file",
+            full.display()
+        );
+        let bytes = fs::read(&full)
+            .with_context(|| format!("reading {product} external anchor {}", full.display()))?;
+        ensure!(
+            bytes.len() > INLINE_CONTENT_MAX_V0 && bytes.len() >= 32,
+            "{product} external anchor '{rel_path}' ({} bytes) must exceed composefs inline limit ({INLINE_CONTENT_MAX_V0})",
+            bytes.len()
+        );
+        let verity_hex = compute_verity::<Sha256HashValue>(&bytes).to_hex();
+        let obj_path = repo_path
+            .join("objects")
+            .join(&verity_hex[..2])
+            .join(&verity_hex[2..]);
+        ensure!(
+            obj_path.is_file(),
+            "{product} external backing object '{}' missing in composefs store",
+            obj_path.display()
+        );
+        ensure!(
+            seen_digests.insert(verity_hex.clone()),
+            "{product} external backing object digest collided with another product"
+        );
+        anchors.insert(
+            product.to_string(),
+            ProductExternalObjectAnchor {
+                rel_path: rel_path.to_string(),
+                obj_verity_digest: verity_hex,
+                file_size: bytes.len() as u64,
+                prefix_hex: hex::encode(&bytes[..32]),
+                first_block: 0,
+            },
+        );
+    }
+    Ok(anchors)
+}
+
+fn query_first_block_via_debugfs(store_dev: &Path, ext4_path: &str) -> Result<u64> {
+    // Use `bmap <path> 0` (logical data block 0) rather than `blocks <path>`,
+    // because `blocks` prints ext4 extent-tree index blocks first whenever a
+    // file spans >4 extents.
+    let out = Command::new("/usr/bin/debugfs")
+        .args(["-R", &format!("bmap {ext4_path} 0")])
+        .arg(store_dev)
+        .output()
+        .context("running /usr/bin/debugfs bmap")?;
+    ensure!(
+        out.status.success(),
+        "debugfs bmap failed ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let first = stdout
+        .split_whitespace()
+        .next()
+        .with_context(|| format!("debugfs bmap returned empty output for {ext4_path}"))?;
+    let blk: u64 = first
+        .parse()
+        .with_context(|| format!("invalid block number '{first}' from debugfs bmap"))?;
+    ensure!(blk > 0, "expected positive physical block number, got 0");
+    Ok(blk)
 }
 
 pub(crate) async fn ingest_dir_to_repo(

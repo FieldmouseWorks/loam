@@ -15,7 +15,7 @@ use crate::tier1_e6::{
 };
 use crate::tier1_plan::run_classifier_cases;
 
-const EXPECTED_SIX_RUNNERS: &[&str] = &[
+pub const EXPECTED_SIX_RUNNERS: &[&str] = &[
     "career-actions-runner.service",
     "host-actions-runner.service",
     "lok-actions-runner-2.service",

@@ -165,7 +165,7 @@ fn walk_no_symlinks(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn split_confined_file(file_path: &Path) -> Result<(PathBuf, PathBuf, &OsStr)> {
+pub(crate) fn split_confined_file(file_path: &Path) -> Result<(PathBuf, PathBuf, &OsStr)> {
     split_confined_file_under(Path::new(MANDATED_SCRATCH_ROOT), file_path)
 }
 
@@ -622,11 +622,19 @@ pub fn unlink_confined_scratch_file(path: &Path) -> Result<()> {
 pub fn copy_to_new_scratch_file(src: &Path, dst: &Path) -> Result<PathBuf> {
     let mut reader = open_readonly_scratch_file(src)?;
     let (norm_dst, mut writer) = create_exclusive_scratch_file(dst)?;
-    std::io::copy(&mut reader, &mut writer)
-        .with_context(|| format!("copying '{}' -> '{}'", src.display(), norm_dst.display()))?;
-    writer
-        .sync_all()
-        .with_context(|| format!("fsyncing '{}'", norm_dst.display()))?;
+    let res: Result<()> = (|| {
+        std::io::copy(&mut reader, &mut writer)
+            .with_context(|| format!("copying '{}' -> '{}'", src.display(), norm_dst.display()))?;
+        writer
+            .sync_all()
+            .with_context(|| format!("fsyncing '{}'", norm_dst.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = res {
+        drop(writer);
+        let _ = unlink_confined_scratch_file(&norm_dst);
+        return Err(err);
+    }
     Ok(norm_dst)
 }
 

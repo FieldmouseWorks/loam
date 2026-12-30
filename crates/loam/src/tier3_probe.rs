@@ -3,6 +3,12 @@ use serde::{Deserialize, Serialize};
 use crate::builder::EXPECTED_KERNEL_RELEASE;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct BootJsonPayload {
+    pub format: u32,
+    pub runners: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Tier3HappyReport {
     pub ok: bool,
     pub mode: String,
@@ -28,6 +34,8 @@ pub struct Tier3HappyReport {
     #[serde(default)]
     pub boot_json_runners: usize,
     #[serde(default)]
+    pub boot_json: Option<BootJsonPayload>,
+    #[serde(default)]
     pub health_probe_ok: bool,
     #[serde(default)]
     pub ca_bundle_ok: bool,
@@ -36,7 +44,11 @@ pub struct Tier3HappyReport {
     #[serde(default)]
     pub accounts_ok: bool,
     #[serde(default)]
+    pub verified_accounts_count: usize,
+    #[serde(default)]
     pub machine_id_ok: bool,
+    #[serde(default)]
+    pub machine_id: Option<String>,
     #[serde(default)]
     pub e1_uid: Option<u32>,
     #[serde(default)]
@@ -56,12 +68,32 @@ pub struct Tier3InitRejectionReport {
     pub ok: bool,
     pub mode: String,
     pub kernel_release: String,
+    #[serde(default)]
+    pub detected_insecure: Option<bool>,
     pub failed_phase: Option<String>,
     pub error_kind: Option<String>,
+    #[serde(default)]
+    pub errno: Option<i32>,
     pub error: Option<String>,
 }
 
-pub fn evaluate_happy_tier3(report: &Tier3HappyReport, expected_message: &str) -> bool {
+pub struct Tier3HappyExpectation<'a> {
+    pub expected_message: &'a str,
+    pub expected_machine_id: &'a str,
+    pub expected_dev_uid: u32,
+    pub expected_accounts_count: usize,
+    pub expected_boot_blockers: &'a [&'a str],
+}
+
+pub fn evaluate_happy_tier3(report: &Tier3HappyReport, exp: &Tier3HappyExpectation<'_>) -> bool {
+    let boot_json_exact = report.boot_json.as_ref().is_some_and(|bj| {
+        bj.format == 1
+            && bj
+                .runners
+                .iter()
+                .map(String::as_str)
+                .eq(exp.expected_boot_blockers.iter().copied())
+    });
     report.ok
         && report.kernel_release == EXPECTED_KERNEL_RELEASE
         && report.pid1_comm.as_deref() == Some("systemd")
@@ -72,14 +104,18 @@ pub fn evaluate_happy_tier3(report: &Tier3HappyReport, expected_message: &str) -
         && report.probe_service_active
         && report.probe_exec_confined
         && report.probe_main_pid.is_some_and(|pid| pid > 1)
-        && report.probe_message.as_deref() == Some(expected_message)
-        && report.boot_json_runners == 6
+        && report.probe_message.as_deref() == Some(exp.expected_message)
+        && report.boot_json_runners == exp.expected_boot_blockers.len()
+        && boot_json_exact
         && report.health_probe_ok
         && report.ca_bundle_ok
         && report.ld_so_cache_ok
         && report.accounts_ok
+        && report.verified_accounts_count == exp.expected_accounts_count
+        && exp.expected_accounts_count > 0
         && report.machine_id_ok
-        && report.e1_uid == Some(1001)
+        && report.machine_id.as_deref() == Some(exp.expected_machine_id)
+        && report.e1_uid == Some(exp.expected_dev_uid)
         && report.e1_run_output.as_deref() == Some("E1_NATIVE_RUST_OK")
         && report.e1_elf_interp.as_deref() == Some("/lib64/ld-linux-x86-64.so.2")
         && report.e1_no_nix_store
@@ -91,9 +127,35 @@ pub fn evaluate_tier3_rejection(
     expected_kind: &str,
 ) -> bool {
     !report.ok
+        && report.mode == "tier3-boot"
         && report.kernel_release == EXPECTED_KERNEL_RELEASE
         && report.failed_phase.as_deref() == Some(expected_phase)
         && report.error_kind.as_deref() == Some(expected_kind)
+}
+
+pub fn evaluate_tier3_storage_rejection(
+    report: &Tier3InitRejectionReport,
+    expected_mode: &str,
+    expected_phase: &str,
+    expected_kind: &str,
+    expected_errno: Option<i32>,
+    expected_insecure: bool,
+) -> bool {
+    if report.ok
+        || report.mode != expected_mode
+        || report.kernel_release != EXPECTED_KERNEL_RELEASE
+        || report.failed_phase.as_deref() != Some(expected_phase)
+        || report.error_kind.as_deref() != Some(expected_kind)
+        || report.detected_insecure != Some(expected_insecure)
+    {
+        return false;
+    }
+    if let Some(code) = expected_errno
+        && report.errno != Some(code)
+    {
+        return false;
+    }
+    true
 }
 
 pub const TIER3_PROBE_SCRIPT: &str = r#"#!/usr/bin/bash
@@ -169,16 +231,24 @@ for req_lib in libc.so.6 libgcc_s.so.1; do
   [[ "$LIB_TARGET" == /usr/lib/* ]]
   [ -r "$LIB_TARGET" ]
 done
-[ "$(cat /etc/machine-id)" = "0123456789abcdef0123456789abcdef" ]
-[ "$(id -u dev)" = "1001" ]
-[ "$(id -g dev)" = "1001" ]
-[ "$(id -u actions-ci)" = "2001" ]
-[ "$(id -u career-ci)" = "2004" ]
-[ "$(stat -c %a /home/dev)" = "750" ]
-[ "$(stat -c %a /var/lib/actions-ci)" = "750" ]
+EXPECTED_MACHINE_ID="$(tr -d '\r\n' </run/loam/expected-machine-id.txt)"
+ACTUAL_MACHINE_ID="$(tr -d '\r\n' </etc/machine-id)"
+[ -n "$EXPECTED_MACHINE_ID" ]
+[ "$ACTUAL_MACHINE_ID" = "$EXPECTED_MACHINE_ID" ]
+VERIFIED_ACCOUNTS=0
+while IFS=$'\t' read -r acct_name acct_uid acct_gid acct_home; do
+  [ -n "$acct_name" ]
+  [ "$(id -u "$acct_name")" = "$acct_uid" ]
+  [ "$(id -g "$acct_name")" = "$acct_gid" ]
+  [ -d "$acct_home" ]
+  [ "$(stat -c '%u:%g:%a' "$acct_home")" = "${acct_uid}:${acct_gid}:750" ]
+  VERIFIED_ACCOUNTS=$((VERIFIED_ACCOUNTS + 1))
+done < /run/loam/expected-accounts.tsv
+[ "$VERIFIED_ACCOUNTS" -gt 0 ]
 [ -s /etc/loam/deploy.json ]
-RUNNERS_COUNT="$(grep -o 'actions-runner[^"]*\.service' /etc/loam/boot.json | wc -l)"
-[ "$RUNNERS_COUNT" -eq 6 ]
+cmp -s /etc/loam/boot.json "/opt/loam/configs/${LOAM_CONFIG_DIGEST}/boot.json"
+BOOT_JSON_RAW="$(tr -d '\r\n' </etc/loam/boot.json)"
+RUNNERS_COUNT="$(grep -o '"[^"]*\.service"' /etc/loam/boot.json | wc -l || true)"
 [ -s /etc/loam/health.d/m1-probe.json ]
 grep -Fq "\"unit\":\"${LOAM_PROBE_UNIT}\"" /etc/loam/health.d/m1-probe.json
 grep -Fq "\"socket\":\"${LOAM_PROBE_SOCKET}\"" /etc/loam/health.d/m1-probe.json
@@ -188,25 +258,28 @@ grep -Fq 'TimeoutAbortSec=' "/etc/systemd/system/${LOAM_PROBE_UNIT}"
 STEP="e1_offline_rustup"
 E1_TOOLCHAIN="$(tr -d '\r\n' </run/loam/e1-toolchain.txt)"
 [ -n "$E1_TOOLCHAIN" ]
+IFS=$'\t' read -r E1_UID_EXP E1_GID_EXP E1_HOME_EXP < /run/loam/e1-account.tsv
+[ -n "$E1_UID_EXP" ] && [ -n "$E1_GID_EXP" ] && [ -n "$E1_HOME_EXP" ]
 mkdir -p /tmp/dev-e1
-chown 1001:1001 /tmp/dev-e1
-E1_TOOLCHAIN="$E1_TOOLCHAIN" setpriv --reuid=1001 --regid=1001 --clear-groups -- /usr/bin/bash -euo pipefail -c '
-  export HOME=/home/dev
-  export RUSTUP_HOME=/home/dev/.rustup
-  export CARGO_HOME=/home/dev/.cargo
+chown "${E1_UID_EXP}:${E1_GID_EXP}" /tmp/dev-e1
+E1_TOOLCHAIN="$E1_TOOLCHAIN" E1_UID_EXP="$E1_UID_EXP" E1_HOME_EXP="$E1_HOME_EXP" \
+  setpriv --reuid="$E1_UID_EXP" --regid="$E1_GID_EXP" --clear-groups -- /usr/bin/bash -euo pipefail -c '
+  export HOME="$E1_HOME_EXP"
+  export RUSTUP_HOME="${HOME}/.rustup"
+  export CARGO_HOME="${HOME}/.cargo"
   export TMPDIR=/tmp/dev-e1
   export RUSTUP_DIST_SERVER=file:///mnt/rustup-mirror
   export RUSTUP_UPDATE_ROOT=file:///mnt/rustup-mirror/rustup
   export RUSTUP_INIT_SKIP_PATH_CHECK=yes
-  export PATH="/home/dev/.cargo/bin:/usr/bin"
+  export PATH="${CARGO_HOME}/bin:/usr/bin"
 
-  [ "$(id -u)" = "1001" ]
+  [ "$(id -u)" = "$E1_UID_EXP" ]
   cp /mnt/rustup-mirror/rustup-init "$TMPDIR/rustup-init"
   chmod 0755 "$TMPDIR/rustup-init"
   "$TMPDIR/rustup-init" -y --no-modify-path --profile minimal --default-toolchain none >/tmp/dev-e1/rustup.log 2>&1
-  /home/dev/.cargo/bin/rustup set auto-self-update disable >>/tmp/dev-e1/rustup.log 2>&1
-  /home/dev/.cargo/bin/rustup toolchain install "$E1_TOOLCHAIN" --profile minimal --no-self-update >>/tmp/dev-e1/rustup.log 2>&1
-  /home/dev/.cargo/bin/rustup default "$E1_TOOLCHAIN" >>/tmp/dev-e1/rustup.log 2>&1
+  "${CARGO_HOME}/bin/rustup" set auto-self-update disable >>/tmp/dev-e1/rustup.log 2>&1
+  "${CARGO_HOME}/bin/rustup" toolchain install "$E1_TOOLCHAIN" --profile minimal --no-self-update >>/tmp/dev-e1/rustup.log 2>&1
+  "${CARGO_HOME}/bin/rustup" default "$E1_TOOLCHAIN" >>/tmp/dev-e1/rustup.log 2>&1
 
   mkdir -p "$TMPDIR/hello/src"
   cat >"$TMPDIR/hello/Cargo.toml" <<EOF
@@ -221,7 +294,7 @@ fn main() {
 }
 EOF
   cd "$TMPDIR/hello"
-  /home/dev/.cargo/bin/cargo build --offline --release >/tmp/dev-e1/cargo.log 2>&1
+  "${CARGO_HOME}/bin/cargo" build --offline --release >/tmp/dev-e1/cargo.log 2>&1
   ./target/release/e1-hello >/tmp/dev-e1/run.out
 '
 
@@ -239,8 +312,8 @@ if [ -e /nix/store ] || [ -e /run/current-system ]; then
 fi
 
 trap - EXIT
-printf '\nLOAM_REPORT_BEGIN\n{"ok":true,"mode":"tier3-boot","kernel_release":"%s","pid1_comm":"%s","base_mount_ok":true,"apps_mount_ok":true,"config_mount_ok":true,"current_links_ok":true,"probe_service_active":true,"probe_exec_confined":true,"probe_main_pid":%s,"probe_message":%s,"boot_json_runners":%s,"health_probe_ok":true,"ca_bundle_ok":true,"ld_so_cache_ok":true,"accounts_ok":true,"machine_id_ok":true,"e1_uid":%s,"e1_run_output":"%s","e1_elf_interp":"%s","e1_no_nix_store":%s}\nLOAM_REPORT_END\n' \
-  "$KREL" "$PID1_COMM" "$MAIN_PID" "$PROBE_MSG_JSON" "$RUNNERS_COUNT" "$E1_UID" "$E1_OUT" "$E1_INTERP" "$NO_NIX"
+printf '\nLOAM_REPORT_BEGIN\n{"ok":true,"mode":"tier3-boot","kernel_release":"%s","pid1_comm":"%s","base_mount_ok":true,"apps_mount_ok":true,"config_mount_ok":true,"current_links_ok":true,"probe_service_active":true,"probe_exec_confined":true,"probe_main_pid":%s,"probe_message":%s,"boot_json_runners":%s,"boot_json":%s,"health_probe_ok":true,"ca_bundle_ok":true,"ld_so_cache_ok":true,"accounts_ok":true,"verified_accounts_count":%s,"machine_id_ok":true,"machine_id":"%s","e1_uid":%s,"e1_run_output":"%s","e1_elf_interp":"%s","e1_no_nix_store":%s}\nLOAM_REPORT_END\n' \
+  "$KREL" "$PID1_COMM" "$MAIN_PID" "$PROBE_MSG_JSON" "$RUNNERS_COUNT" "$BOOT_JSON_RAW" "$VERIFIED_ACCOUNTS" "$ACTUAL_MACHINE_ID" "$E1_UID" "$E1_OUT" "$E1_INTERP" "$NO_NIX"
 "#;
 
 #[cfg(test)]
@@ -263,11 +336,20 @@ mod tests {
             probe_main_pid: Some(123),
             probe_message: Some("hello-from-m1-v1".into()),
             boot_json_runners: 6,
+            boot_json: Some(BootJsonPayload {
+                format: 1,
+                runners: crate::tier1::EXPECTED_SIX_RUNNERS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+            }),
             health_probe_ok: true,
             ca_bundle_ok: true,
             ld_so_cache_ok: true,
             accounts_ok: true,
+            verified_accounts_count: 5,
             machine_id_ok: true,
+            machine_id: Some("0123456789abcdef0123456789abcdef".into()),
             e1_uid: Some(1001),
             e1_run_output: Some("E1_NATIVE_RUST_OK".into()),
             e1_elf_interp: Some("/lib64/ld-linux-x86-64.so.2".into()),
@@ -275,19 +357,37 @@ mod tests {
             failed_step: None,
             error: None,
         };
-        assert!(evaluate_happy_tier3(&good, "hello-from-m1-v1"));
+        let exp = Tier3HappyExpectation {
+            expected_message: "hello-from-m1-v1",
+            expected_machine_id: "0123456789abcdef0123456789abcdef",
+            expected_dev_uid: 1001,
+            expected_accounts_count: 5,
+            expected_boot_blockers: crate::tier1::EXPECTED_SIX_RUNNERS,
+        };
+        assert!(evaluate_happy_tier3(&good, &exp));
         good.probe_main_pid = Some(1);
-        assert!(!evaluate_happy_tier3(&good, "hello-from-m1-v1"));
+        assert!(!evaluate_happy_tier3(&good, &exp));
         good.probe_main_pid = Some(123);
-        good.e1_no_nix_store = false;
-        assert!(!evaluate_happy_tier3(&good, "hello-from-m1-v1"));
+        good.verified_accounts_count = 4;
+        assert!(!evaluate_happy_tier3(&good, &exp));
+        good.verified_accounts_count = 5;
+        good.machine_id = Some("ffffffffffffffffffffffffffffffff".into());
+        assert!(!evaluate_happy_tier3(&good, &exp));
+        good.machine_id = Some("0123456789abcdef0123456789abcdef".into());
+        good.boot_json.as_mut().unwrap().runners[0] = "wrong-runner.service".into();
+        assert!(!evaluate_happy_tier3(&good, &exp));
+    }
 
+    #[test]
+    fn tier3_rejection_evaluators_enforce_exact_mode_phase_kind_errno_and_insecure() {
         let rej = Tier3InitRejectionReport {
             ok: false,
             mode: "tier3-boot".into(),
             kernel_release: EXPECTED_KERNEL_RELEASE.into(),
+            detected_insecure: None,
             failed_phase: Some("verify_seed".into()),
             error_kind: Some("replay_rejected".into()),
+            errno: None,
             error: Some("retired epoch".into()),
         };
         assert!(evaluate_tier3_rejection(
@@ -299,6 +399,49 @@ mod tests {
             &rej,
             "verify_seed",
             "invalid_signature"
+        ));
+
+        let storage_rej = Tier3InitRejectionReport {
+            ok: false,
+            mode: "tier3-boot".into(),
+            kernel_release: EXPECTED_KERNEL_RELEASE.into(),
+            detected_insecure: Some(false),
+            failed_phase: Some("read_apps".into()),
+            error_kind: Some("io_eio".into()),
+            errno: Some(5),
+            error: Some("EIO".into()),
+        };
+        assert!(evaluate_tier3_storage_rejection(
+            &storage_rej,
+            "tier3-boot",
+            "read_apps",
+            "io_eio",
+            Some(5),
+            false,
+        ));
+        assert!(!evaluate_tier3_storage_rejection(
+            &storage_rej,
+            "tier3-boot",
+            "read_apps",
+            "io_eio",
+            Some(5),
+            true,
+        ));
+        assert!(!evaluate_tier3_storage_rejection(
+            &storage_rej,
+            "tier3-boot",
+            "read_base",
+            "io_eio",
+            Some(5),
+            false,
+        ));
+        assert!(!evaluate_tier3_storage_rejection(
+            &storage_rej,
+            "tier3-verify-explicit-only",
+            "read_apps",
+            "io_eio",
+            Some(5),
+            false,
         ));
     }
 }

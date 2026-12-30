@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -7,10 +8,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use loam_core::app_ref::AppEntry;
 use loam_core::jcs::to_jcs_bytes;
-use loam_core::rpc::AgentFinalizeSummary;
+use loam_core::rpc::{AgentFinalizeSummary, ProductExternalObjectAnchor};
 use loam_core::seed::{
-    AppsProduct, AuthPolicy, BaseProduct, ConfigProduct, EROFS_IMAGE_FORMAT, SeedEvidence,
-    SeedProducts, StateProduct, TrustExpectation, UnsignedSeedManifest, generate_ed25519_keypair,
+    AppsProduct, BaseProduct, ConfigProduct, EROFS_IMAGE_FORMAT, SeedEvidence, SeedProducts,
+    StateProduct, TrustExpectation, UnsignedSeedManifest, generate_ed25519_keypair,
     public_key_from_secret, sha256_hex, sign_seed,
 };
 use loam_core::vendor_units::VendorUnitsBaseline;
@@ -24,10 +25,11 @@ use crate::builder::{
 use crate::initrd::{
     PackedSingleInitrd, build_manifest_erofs_disk, pack_builder_assets, pack_tier3_assets,
 };
-use crate::ir::{LinkedHost, UnitExec};
+use crate::ir::{LinkedHost, ResourceBody, UnitExec};
 use crate::linker::compile_manifest_file;
 use crate::lock::verify_file_sha256;
 use crate::modules::app_service;
+use crate::pinned_fd::write_new_pinned_readonly_scratch_file;
 use crate::render::{RenderedConfig, render_config};
 use crate::scratch::{
     confine_scratch_file, confine_scratch_path, create_exclusive_scratch_file, ensure_confined_dir,
@@ -35,14 +37,16 @@ use crate::scratch::{
     write_new_scratch_file, write_new_scratch_file_with_mode,
 };
 use crate::seed_lock::{SeedLock, VerifiedSeedCache};
+use crate::tier1::EXPECTED_SIX_RUNNERS;
 use crate::tier3_probe::{
-    TIER3_PROBE_SCRIPT, Tier3HappyReport, Tier3InitRejectionReport, evaluate_happy_tier3,
-    evaluate_tier3_rejection,
+    TIER3_PROBE_SCRIPT, Tier3HappyExpectation, Tier3HappyReport, evaluate_happy_tier3,
+};
+use crate::tier3_tamper::{
+    run_e7_manifest_rejection_cases, run_e7_storage_tamper_cases, validate_external_object_anchors,
 };
 
 pub(crate) const STORE_SIZE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const TIER3_HAPPY_TIMEOUT: Duration = Duration::from_secs(180);
-const TIER3_NEG_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const KEY_ID: &str = "m1-workspace-key-1";
 
 pub type BuilderFinalizeSummary = AgentFinalizeSummary;
@@ -58,6 +62,7 @@ pub struct BuildStep2Report {
     pub m1_probe_needed: Vec<String>,
     pub m1_probe_verneed_count: usize,
     pub finalize: BuilderFinalizeSummary,
+    pub external_objects: BTreeMap<String, ProductExternalObjectAnchor>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -65,8 +70,12 @@ pub struct Tier3CaseOutcome {
     pub name: String,
     pub passed: bool,
     pub expectation: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detected_insecure: Option<bool>,
     pub failed_phase: Option<String>,
     pub error_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub errno: Option<i32>,
     pub error: Option<String>,
 }
 
@@ -81,6 +90,7 @@ pub struct Tier3SuiteReport {
     pub base_abi_id: String,
     pub apps_erofs_verity_digest: String,
     pub config_erofs_verity_digest: String,
+    pub expected_e1_uid: u32,
     pub pgp_verified_packages: usize,
     pub happy_report: Tier3HappyReport,
     pub cases: Vec<Tier3CaseOutcome>,
@@ -94,6 +104,9 @@ struct BuiltStep2Seed {
     unsigned: UnsignedSeedManifest,
     signed_bytes: Vec<u8>,
     seed_sha256: String,
+    lock_sha256: String,
+    app_entry_name: String,
+    app_entry: AppEntry,
     sk: [u8; 32],
     rustup_dir: PathBuf,
     pgp_verified_packages: usize,
@@ -117,6 +130,7 @@ pub fn run_tier3_boot_suite(
         .message
         .clone()
         .context("m1-probe.service missing message")?;
+    let (expected_dev_uid, expected_accounts_count) = extract_tier3_account_expectations(&linked)?;
 
     let manifest_dir = match manifest_path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
@@ -132,7 +146,7 @@ pub fn run_tier3_boot_suite(
         &tmpdir,
     )?;
 
-    let happy_report = run_happy_cold_boot(
+    let (happy_report, happy_manifest_file) = run_happy_cold_boot(
         &staged.tier3_assets,
         &staged.store_disk,
         &staged.run_dir,
@@ -141,37 +155,30 @@ pub fn run_tier3_boot_suite(
         &staged.rustup_dir,
         &tmpdir,
     )?;
-    let happy_passed = evaluate_happy_tier3(&happy_report, &expected_message);
+    let happy_exp = Tier3HappyExpectation {
+        expected_message: &expected_message,
+        expected_machine_id: &linked.machine_id,
+        expected_dev_uid,
+        expected_accounts_count,
+        expected_boot_blockers: EXPECTED_SIX_RUNNERS,
+    };
+    let happy_passed = evaluate_happy_tier3(&happy_report, &happy_exp);
 
     let mut cases = vec![Tier3CaseOutcome {
         name: "cold-boot-3products-and-e1".into(),
         passed: happy_passed,
         expectation: "Tier 3 signed 3-product cold boot into Arch systemd + m1-probe + E1 offline stock rustup".into(),
+        detected_insecure: None,
         failed_phase: happy_report.failed_step.clone(),
         error_kind: None,
+        errno: None,
         error: happy_report.error.clone(),
     }];
 
-    // E4 (S3): verify production-built 3-product SeedProducts stay bit-for-bit
-    // identical when evidence provenance (host_git_rev, built_at) changes.
-    let mut alt_unsigned = staged.unsigned.clone();
-    alt_unsigned.evidence.host_git_rev = Some("feedfacecafebeef".into());
-    alt_unsigned.evidence.built_at = "2099-01-01T00:00:00Z".into();
-    let (alt_signed, _, alt_sha) = sign_seed(alt_unsigned, &staged.sk, KEY_ID)?;
-    let e4_passed =
-        alt_signed.products == staged.unsigned.products && alt_sha != staged.seed_sha256;
-    cases.push(Tier3CaseOutcome {
-        name: "e4-tier3-provenance-independence".into(),
-        passed: e4_passed,
-        expectation: "production-assembled base/apps/config/state digests stay identical across host_git_rev & built_at changes".into(),
-        failed_phase: None,
-        error_kind: None,
-        error: if e4_passed {
-            None
-        } else {
-            Some("products diverged or seed_sha256 unchanged".into())
-        },
-    });
+    // E4 (S4): re-compile & re-render from clean inputs and assemble seed with
+    // altered evidence provenance BEFORE assembly, verifying all products stay identical.
+    let e4_outcome = verify_tier3_provenance_independence(manifest_path, &rendered, &staged)?;
+    cases.push(e4_outcome);
 
     cases.extend(run_e7_manifest_rejection_cases(
         &staged.tier3_assets,
@@ -181,6 +188,16 @@ pub fn run_tier3_boot_suite(
         &staged.signed_bytes,
         &staged.seed_sha256,
         &staged.sk,
+        &tmpdir,
+    )?);
+
+    cases.extend(run_e7_storage_tamper_cases(
+        &staged.tier3_assets,
+        &staged.store_disk,
+        happy_manifest_file,
+        &staged.run_dir,
+        &staged.built,
+        &staged.seed_sha256,
         &tmpdir,
     )?);
 
@@ -195,9 +212,67 @@ pub fn run_tier3_boot_suite(
         base_abi_id: staged.built.base_abi_id,
         apps_erofs_verity_digest: staged.built.apps_erofs_verity_digest,
         config_erofs_verity_digest: staged.built.config_erofs_verity_digest,
+        expected_e1_uid: expected_dev_uid,
         pgp_verified_packages: staged.pgp_verified_packages,
         happy_report,
         cases,
+    })
+}
+
+fn extract_tier3_account_expectations(linked: &LinkedHost) -> Result<(u32, usize)> {
+    let mut count = 0usize;
+    let mut dev_uid = None;
+    for res in linked.resources.values() {
+        if let ResourceBody::AccountUser(user) = &res.body {
+            count += 1;
+            if user.name == "dev" {
+                dev_uid = Some(user.uid);
+            }
+        }
+    }
+    let uid = dev_uid.context("Tier 3 E1 suite requires declared 'dev' user in manifest")?;
+    Ok((uid, count))
+}
+
+fn verify_tier3_provenance_independence(
+    manifest_path: &Path,
+    orig_rendered: &RenderedConfig,
+    staged: &BuiltStep2Seed,
+) -> Result<Tier3CaseOutcome> {
+    let linked_alt = compile_manifest_file(manifest_path)
+        .map_err(|diags| anyhow::anyhow!("E4 re-compile failed: {diags:?}"))?;
+    let rendered_alt = render_config(&linked_alt)?;
+    let alt_unsigned = build_unsigned_seed_with_evidence(
+        &linked_alt,
+        &staged.built,
+        &staged.tier3_assets,
+        &rendered_alt.boot_critical_digest,
+        &rendered_alt.state_digest,
+        &staged.lock_sha256,
+        staged.app_entry_name.clone(),
+        staged.app_entry.clone(),
+        Some("feedfacecafebeef".into()),
+        "2099-01-01T00:00:00Z",
+    );
+    let (alt_signed, _, alt_sha) = sign_seed(alt_unsigned, &staged.sk, KEY_ID)?;
+    let passed = rendered_alt.config_erofs_verity_digest == staged.built.config_erofs_verity_digest
+        && rendered_alt.boot_critical_digest == orig_rendered.boot_critical_digest
+        && rendered_alt.state_digest == orig_rendered.state_digest
+        && alt_signed.products == staged.unsigned.products
+        && alt_sha != staged.seed_sha256;
+    Ok(Tier3CaseOutcome {
+        name: "e4-tier3-provenance-independence".into(),
+        passed,
+        expectation: "clean re-render & pre-assembly evidence provenance changes leave base/apps/config/state digests identical".into(),
+        detected_insecure: None,
+        failed_phase: None,
+        error_kind: None,
+        errno: None,
+        error: if passed {
+            None
+        } else {
+            Some("clean re-render or assembled products diverged across provenance change".into())
+        },
     })
 }
 
@@ -281,15 +356,17 @@ fn build_and_sign_step2_seed(
         &run_dir.join("boot-tier3"),
     )?;
 
-    let unsigned = build_unsigned_seed(
+    let unsigned = build_unsigned_seed_with_evidence(
         linked,
         &built,
         &tier3_assets,
         &rendered.boot_critical_digest,
         &rendered.state_digest,
         &lock_sha256,
-        app_entry_name,
-        app_entry,
+        app_entry_name.clone(),
+        app_entry.clone(),
+        None,
+        "2026-12-29T00:00:00Z",
     );
     let (_signed, signed_bytes, seed_sha256) = sign_seed(unsigned.clone(), &sk, KEY_ID)?;
     write_new_scratch_file(&run_dir.join("seed.json"), &signed_bytes)?;
@@ -304,6 +381,9 @@ fn build_and_sign_step2_seed(
         unsigned,
         signed_bytes,
         seed_sha256,
+        lock_sha256,
+        app_entry_name,
+        app_entry,
         sk,
         rustup_dir: locked_rustup_mirror,
         pgp_verified_packages: verified.arch.pgp_signers.len(),
@@ -332,6 +412,7 @@ fn verify_builder_digests(
         built.config_erofs_verity_digest,
         rendered.config_erofs_verity_digest
     );
+    validate_external_object_anchors(built)?;
     Ok(())
 }
 
@@ -592,7 +673,7 @@ fn stage_rendered_config_tree(rendered: &RenderedConfig, cfg_dir: &Path) -> Resu
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_unsigned_seed(
+fn build_unsigned_seed_with_evidence(
     linked: &LinkedHost,
     built: &BuildStep2Report,
     tier3_assets: &PackedSingleInitrd,
@@ -601,6 +682,8 @@ fn build_unsigned_seed(
     lock_sha256: &str,
     app_name: String,
     app_entry: AppEntry,
+    host_git_rev: Option<String>,
+    built_at: &str,
 ) -> UnsignedSeedManifest {
     let mut entries = BTreeMap::new();
     entries.insert(app_name, app_entry);
@@ -633,9 +716,9 @@ fn build_unsigned_seed(
             },
         },
         evidence: SeedEvidence {
-            host_git_rev: None,
+            host_git_rev,
             lock_sha256: format!("sha256:{lock_sha256}"),
-            built_at: "2026-12-29T00:00:00Z".into(),
+            built_at: built_at.to_string(),
         },
     }
 }
@@ -648,216 +731,66 @@ fn run_happy_cold_boot(
     seed_sha256: &str,
     rustup_dir: &Path,
     tmpdir: &Path,
-) -> Result<Tier3HappyReport> {
+) -> Result<(Tier3HappyReport, File)> {
     let manifest_erofs = build_manifest_erofs_disk(signed_bytes, None)?;
-    let manifest_img =
-        write_new_scratch_file(&run_dir.join("manifest-happy.erofs"), &manifest_erofs)?;
-    run_tier3_kvm_json(
+    let (manifest_img, manifest_ro) = write_new_pinned_readonly_scratch_file(
+        &run_dir.join("manifest-happy.erofs"),
+        &manifest_erofs,
+    )?;
+    let report = run_tier3_kvm_json_ex(
         assets,
-        store_disk,
-        &manifest_img,
-        seed_sha256,
-        Some(rustup_dir),
-        TIER3_HAPPY_TIMEOUT,
-        tmpdir,
-    )
-    .context("running happy Tier 3 signed 3-product cold boot + E1 guest")
-}
-
-struct NegativeCaseInput {
-    name: &'static str,
-    seed_bytes: Vec<u8>,
-    auth_policy: Option<Vec<u8>>,
-    cmdline_seed: String,
-    expected_kind: &'static str,
-    expectation: &'static str,
-}
-
-fn build_e7_negative_inputs(
-    unsigned: &UnsignedSeedManifest,
-    signed_bytes: &[u8],
-    seed_sha256: &str,
-    trusted_sk: &[u8; 32],
-) -> Result<Vec<NegativeCaseInput>> {
-    let (rogue_sk, _rogue_pk) = generate_ed25519_keypair()?;
-
-    let mut case1_bytes = signed_bytes.to_vec();
-    case1_bytes.push(b' ');
-
-    let case2_bytes = String::from_utf8(signed_bytes.to_vec())?
-        .replace("\"policy_epoch\":1", "\"policy_epoch\":2")
-        .into_bytes();
-    let case2_sha = sha256_hex(&case2_bytes);
-
-    let (_, case3a_bytes, case3a_sha) = sign_seed(unsigned.clone(), &rogue_sk, "rogue-key")?;
-
-    let mut wrong_host = unsigned.clone();
-    wrong_host.host = "other-host".into();
-    let (_, case3b_bytes, case3b_sha) = sign_seed(wrong_host, trusted_sk, KEY_ID)?;
-
-    let mut wrong_target = unsigned.clone();
-    wrong_target.target = "aarch64-linux-gnu".into();
-    let (_, case3c_bytes, case3c_sha) = sign_seed(wrong_target, trusted_sk, KEY_ID)?;
-
-    let policy4a = serde_json::to_vec(&AuthPolicy {
-        format: 1,
-        min_policy_epoch: 2,
-        authorized_seeds: None,
-    })?;
-    let policy4b = serde_json::to_vec(&AuthPolicy {
-        format: 1,
-        min_policy_epoch: 1,
-        authorized_seeds: Some(vec!["0".repeat(64)]),
-    })?;
-
-    let mut bad_abi = unsigned.clone();
-    bad_abi.products.apps.requires_base = format!("sha256:{}", "f".repeat(64));
-    let (_, abi_bytes, abi_sha) = sign_seed(bad_abi, trusted_sk, KEY_ID)?;
-
-    Ok(vec![
-        NegativeCaseInput {
-            name: "e7-case1-digest-mismatch",
-            seed_bytes: case1_bytes,
-            auth_policy: None,
-            cmdline_seed: seed_sha256.to_string(),
-            expected_kind: "seed_digest_mismatch",
-            expectation: "mutated seed.json with original loam.seed rejected before signature check",
-        },
-        NegativeCaseInput {
-            name: "e7-case2-invalid-signature",
-            seed_bytes: case2_bytes,
-            auth_policy: None,
-            cmdline_seed: case2_sha,
-            expected_kind: "invalid_signature",
-            expectation: "mutated seed.json with matching loam.seed rejected by Ed25519 signature verification",
-        },
-        NegativeCaseInput {
-            name: "e7-case3a-untrusted-key",
-            seed_bytes: case3a_bytes,
-            auth_policy: None,
-            cmdline_seed: case3a_sha,
-            expected_kind: "invalid_signature",
-            expectation: "validly signed seed.json from untrusted Ed25519 key rejected",
-        },
-        NegativeCaseInput {
-            name: "e7-case3b-binding-mismatch",
-            seed_bytes: case3b_bytes,
-            auth_policy: None,
-            cmdline_seed: case3b_sha,
-            expected_kind: "binding_mismatch",
-            expectation: "validly signed seed.json for wrong host rejected against embedded initrd expectation",
-        },
-        NegativeCaseInput {
-            name: "e7-case3c-target-mismatch",
-            seed_bytes: case3c_bytes,
-            auth_policy: None,
-            cmdline_seed: case3c_sha,
-            expected_kind: "binding_mismatch",
-            expectation: "validly signed seed.json for wrong target rejected against embedded initrd expectation",
-        },
-        NegativeCaseInput {
-            name: "e7-case4a-retired-epoch",
-            seed_bytes: signed_bytes.to_vec(),
-            auth_policy: Some(policy4a),
-            cmdline_seed: seed_sha256.to_string(),
-            expected_kind: "replay_rejected",
-            expectation: "retired policy_epoch < min_policy_epoch rejected",
-        },
-        NegativeCaseInput {
-            name: "e7-case4b-unlisted-seed",
-            seed_bytes: signed_bytes.to_vec(),
-            auth_policy: Some(policy4b),
-            cmdline_seed: seed_sha256.to_string(),
-            expected_kind: "replay_rejected",
-            expectation: "seed absent from authorized_seeds rollback allowlist rejected",
-        },
-        NegativeCaseInput {
-            name: "e7-abi-mismatch",
-            seed_bytes: abi_bytes,
-            auth_policy: None,
-            cmdline_seed: abi_sha,
-            expected_kind: "abi_mismatch",
-            expectation: "apps.requires_base != base.abi_id rejected before mount",
-        },
-    ])
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_e7_manifest_rejection_cases(
-    assets: &PackedSingleInitrd,
-    store_disk: &Path,
-    run_dir: &Path,
-    unsigned: &UnsignedSeedManifest,
-    signed_bytes: &[u8],
-    seed_sha256: &str,
-    trusted_sk: &[u8; 32],
-    tmpdir: &Path,
-) -> Result<Vec<Tier3CaseOutcome>> {
-    let inputs = build_e7_negative_inputs(unsigned, signed_bytes, seed_sha256, trusted_sk)?;
-    let mut out = Vec::with_capacity(inputs.len());
-    for case in inputs {
-        let erofs = build_manifest_erofs_disk(&case.seed_bytes, case.auth_policy.as_deref())?;
-        let img = write_new_scratch_file(
-            &run_dir.join(format!("manifest-{}.erofs", case.name)),
-            &erofs,
-        )?;
-        let report: Tier3InitRejectionReport = run_tier3_kvm_json(
-            assets,
+        &Tier3KvmSpec {
             store_disk,
-            &img,
-            &case.cmdline_seed,
-            None,
-            TIER3_NEG_TIMEOUT,
+            manifest_disk: &manifest_img,
+            mode: "tier3-boot",
+            seed_sha256,
+            rustup_dir: Some(rustup_dir),
+            timeout: TIER3_HAPPY_TIMEOUT,
             tmpdir,
-        )
-        .with_context(|| format!("running Tier 3 negative case {}", case.name))?;
-
-        let passed = evaluate_tier3_rejection(&report, "verify_seed", case.expected_kind);
-        out.push(Tier3CaseOutcome {
-            name: case.name.to_string(),
-            passed,
-            expectation: case.expectation.to_string(),
-            failed_phase: report.failed_phase,
-            error_kind: report.error_kind,
-            error: report.error,
-        });
-    }
-    Ok(out)
+        },
+    )
+    .context("running happy Tier 3 signed 3-product cold boot + E1 guest")?;
+    Ok((report, manifest_ro))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_tier3_kvm_json<T: for<'de> Deserialize<'de>>(
+pub(crate) struct Tier3KvmSpec<'a> {
+    pub store_disk: &'a Path,
+    pub manifest_disk: &'a Path,
+    pub mode: &'a str,
+    pub seed_sha256: &'a str,
+    pub rustup_dir: Option<&'a Path>,
+    pub timeout: Duration,
+    pub tmpdir: &'a Path,
+}
+
+pub(crate) fn run_tier3_kvm_json_ex<T: for<'de> Deserialize<'de>>(
     assets: &PackedSingleInitrd,
-    store_disk: &Path,
-    manifest_disk: &Path,
-    seed_sha256: &str,
-    rustup_dir: Option<&Path>,
-    timeout: Duration,
-    tmpdir: &Path,
+    spec: &Tier3KvmSpec<'_>,
 ) -> Result<T> {
     verify_file_sha256(&assets.vmlinuz_path, &assets.vmlinuz_sha256)
         .context("verifying Tier 3 vmlinuz sha256 before QEMU launch")?;
     verify_file_sha256(&assets.initrd_path, &assets.initrd_sha256)
         .context("verifying Tier 3 initrd sha256 before QEMU launch")?;
-    let store = confine_scratch_file(store_disk)?;
-    let manifest = confine_scratch_file(manifest_disk)?;
+    let store = confine_scratch_file(spec.store_disk)?;
+    let manifest = confine_scratch_file(spec.manifest_disk)?;
 
-    let e1_flag = if rustup_dir.is_some() {
+    let e1_flag = if spec.rustup_dir.is_some() {
         " loam.e1_probe=1"
     } else {
         ""
     };
-    let mem = if rustup_dir.is_some() {
+    let mem = if spec.rustup_dir.is_some() {
         "2048M"
     } else {
         "512M"
     };
     let append = format!(
-        "console=ttyS0 panic=-1 quiet systemd.show_status=false loam.mode=tier3-boot loam.seed={seed_sha256}{e1_flag}"
+        "console=ttyS0 panic=-1 quiet systemd.show_status=false loam.mode={} loam.seed={}{e1_flag}",
+        spec.mode, spec.seed_sha256
     );
 
     let mut cmd = Command::new("qemu-system-x86_64");
-    cmd.env("TMPDIR", tmpdir)
+    cmd.env("TMPDIR", spec.tmpdir)
         .args([
             "-machine",
             "q35,accel=kvm",
@@ -895,7 +828,7 @@ fn run_tier3_kvm_json<T: for<'de> Deserialize<'de>>(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    if let Some(rdir) = rustup_dir {
+    if let Some(rdir) = spec.rustup_dir {
         let rdir = confine_scratch_path(rdir)?;
         cmd.arg("-virtfs").arg(format!(
             "local,path={},mount_tag=loam_rustup,security_model=none,readonly=on",
@@ -903,7 +836,7 @@ fn run_tier3_kvm_json<T: for<'de> Deserialize<'de>>(
         ));
     }
 
-    run_qemu_and_parse_json(cmd, timeout)
+    run_qemu_and_parse_json(cmd, spec.timeout)
 }
 
 pub(crate) fn create_sparse_raw_disk(path: &Path, size_bytes: u64) -> Result<PathBuf> {
