@@ -1,0 +1,91 @@
+{
+  "conary": "note v1",
+  "change": "1gbcc72tr42dhphyghfq1054tt",
+  "repo": {
+    "owner": "FieldmouseWorks",
+    "name": "loam"
+  },
+  "pr": 5,
+  "url": "https://github.com/FieldmouseWorks/loam/pull/5",
+  "summary": "step5: add 3-product E7 tamper suite and unified E1-E8 sign-off",
+  "task": null,
+  "author": {
+    "kind": "agent",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "6e191ae400ca9bb9e69a048023b1c9041bcf4c68a6be58869303c4fa11a5e00a",
+    "before": "bd4506e81d62d4815440b15306bceed1900eaeb2",
+    "after": "595df4e861c66af3a9aaa4d5a4653eb22de900ff",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1798608679000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "attest / attest",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/52686999525/job/163054861996"
+    },
+    {
+      "kind": "ci",
+      "check": "CodeQL",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/runs/163054648584"
+    },
+    {
+      "kind": "ci",
+      "check": "cargo",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/52686999525/job/163054518233"
+    },
+    {
+      "kind": "ci",
+      "check": "changes",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/52686999525/job/163054436003"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/52686999192/job/163054435123"
+    },
+    {
+      "kind": "ci",
+      "check": "Analyze (actions)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/52686995994/job/163054430767"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#5)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/52686999192"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#5)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/52686999192"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#5)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/52686999192"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#5)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/52686999192"
+    }
+  ]
+}
