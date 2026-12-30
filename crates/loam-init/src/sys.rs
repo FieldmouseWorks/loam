@@ -1,0 +1,168 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use rustix::io::Errno;
+use rustix::mount::{MountFlags, UnmountFlags, mount, unmount};
+use rustix::system::{RebootCommand, init_module, reboot};
+
+const BUILTIN_REQUIRED: &[&str] = &[
+    "kernel/fs/ext4/ext4.ko",
+    "kernel/drivers/block/virtio_blk.ko",
+    "kernel/drivers/virtio/virtio_pci.ko",
+    "kernel/drivers/char/virtio_console.ko",
+];
+
+const LOADABLE_MODULES: &[&str] = &["netfs.ko.zst", "erofs.ko.zst", "overlay.ko.zst"];
+
+pub fn mount_early_filesystems() -> Result<()> {
+    for dir in [
+        "/proc",
+        "/sys",
+        "/dev",
+        "/run",
+        "/mnt",
+        "/mnt/store",
+        "/mnt/view",
+    ] {
+        fs::create_dir_all(dir).with_context(|| format!("creating {dir}"))?;
+    }
+    mount_ignore_busy(
+        "proc",
+        "/proc",
+        "proc",
+        MountFlags::NOSUID | MountFlags::NOEXEC | MountFlags::NODEV,
+    )?;
+    mount_ignore_busy(
+        "sysfs",
+        "/sys",
+        "sysfs",
+        MountFlags::NOSUID | MountFlags::NOEXEC | MountFlags::NODEV,
+    )?;
+    mount_ignore_busy("devtmpfs", "/dev", "devtmpfs", MountFlags::NOSUID)?;
+    mount_ignore_busy(
+        "tmpfs",
+        "/run",
+        "tmpfs",
+        MountFlags::NOSUID | MountFlags::NODEV,
+    )?;
+    Ok(())
+}
+
+fn mount_ignore_busy(source: &str, target: &str, fstype: &str, flags: MountFlags) -> Result<()> {
+    match mount(source, target, fstype, flags, None) {
+        Ok(()) | Err(Errno::BUSY) => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("mounting {fstype} on {target}")),
+    }
+}
+
+pub fn load_storage_modules() -> Result<()> {
+    let builtins = fs::read_to_string("/usr/lib/modules/modules.builtin")
+        .context("reading /usr/lib/modules/modules.builtin")?;
+    for req in BUILTIN_REQUIRED {
+        ensure!(
+            builtins.lines().any(|line| line.trim() == *req),
+            "required built-in module '{req}' missing from modules.builtin"
+        );
+    }
+
+    for module in LOADABLE_MODULES {
+        let path = format!("/usr/lib/modules/{module}");
+        let compressed = fs::read(&path).with_context(|| format!("reading {path}"))?;
+        let raw = zstd::stream::decode_all(compressed.as_slice())
+            .with_context(|| format!("decompressing {path}"))?;
+        match init_module(&raw, c"") {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("init_module failed for {module}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn parse_cmdline() -> Result<BTreeMap<String, String>> {
+    let raw = fs::read_to_string("/proc/cmdline").context("reading /proc/cmdline")?;
+    Ok(parse_cmdline_str(&raw))
+}
+
+pub fn parse_cmdline_str(raw: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for token in raw.split_whitespace() {
+        if let Some((k, v)) = token.split_once('=') {
+            map.insert(k.to_string(), v.to_string());
+        }
+    }
+    map
+}
+
+pub fn kernel_release() -> String {
+    fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown".to_string())
+}
+
+pub fn wait_for_device(path: &Path, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if path.exists() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    ensure!(
+        path.exists(),
+        "timed out waiting for device {}",
+        path.display()
+    );
+    Ok(())
+}
+
+pub fn mount_ext4(device: &str, target: &str, read_only: bool) -> Result<()> {
+    let flags = if read_only {
+        MountFlags::RDONLY
+    } else {
+        MountFlags::empty()
+    };
+    mount(device, target, "ext4", flags, None)
+        .with_context(|| format!("mounting {device} on {target} (ro={read_only})"))
+}
+
+pub fn unmount_clean(target: &str) -> Result<()> {
+    unmount(target, UnmountFlags::empty()).with_context(|| format!("unmounting {target}"))
+}
+
+pub fn power_off() -> ! {
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    rustix::fs::sync();
+    let _ = reboot(RebootCommand::PowerOff);
+    loop {
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_loam_cmdline_keys() {
+        let map = parse_cmdline_str(
+            "console=ttyS0 quiet loam.mode=spike0-verify loam.expected=abcd1234 panic=-1",
+        );
+        assert_eq!(
+            map.get("loam.mode").map(String::as_str),
+            Some("spike0-verify")
+        );
+        assert_eq!(
+            map.get("loam.expected").map(String::as_str),
+            Some("abcd1234")
+        );
+        assert!(!map.contains_key("quiet"));
+    }
+}
