@@ -82,6 +82,8 @@ pub struct TrustedInitrdProbe {
     pub unit_name: String,
     pub unit_sha256: String,
     pub ordered_after_service: String,
+    #[serde(default)]
+    pub wanted_by_basic: bool,
 }
 
 /// Read-only runtime boot context written by `loam-init` inside

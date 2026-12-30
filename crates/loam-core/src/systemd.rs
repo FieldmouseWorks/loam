@@ -285,9 +285,9 @@ fn canonicalize_calendar_date(date: &str) -> Result<String> {
         parts.len() == 3,
         "OnCalendar date '{date}' must have <year>-<month>-<day>"
     );
-    let y = canonicalize_cal_field(parts[0], 1970, 9999, 4)?;
-    let m = canonicalize_cal_field(parts[1], 1, 12, 2)?;
-    let d = canonicalize_cal_field(parts[2], 1, 31, 2)?;
+    let y = canonicalize_cal_field(parts[0], 1970, 9999, 4, false)?;
+    let m = canonicalize_cal_field(parts[1], 1, 12, 2, false)?;
+    let d = canonicalize_cal_field(parts[2], 1, 31, 2, false)?;
     Ok(format!("{y}-{m}-{d}"))
 }
 
@@ -297,22 +297,34 @@ fn canonicalize_calendar_time(time: &str) -> Result<String> {
         parts.len() == 2 || parts.len() == 3,
         "OnCalendar time '{time}' must have <HH>:<MM>[:<SS>]"
     );
-    let h = canonicalize_cal_field(parts[0], 0, 23, 2)?;
-    let m = canonicalize_cal_field(parts[1], 0, 59, 2)?;
+    let h = canonicalize_cal_field(parts[0], 0, 23, 2, false)?;
+    let m = canonicalize_cal_field(parts[1], 0, 59, 2, false)?;
     let s = if parts.len() == 3 {
-        canonicalize_cal_field(parts[2], 0, 59, 2)?
+        canonicalize_cal_field(parts[2], 0, 59, 2, true)?
     } else {
         "00".to_string()
     };
     Ok(format!("{h}:{m}:{s}"))
 }
 
-fn canonicalize_cal_field(field: &str, min: u32, max: u32, width: usize) -> Result<String> {
+fn canonicalize_cal_field(
+    field: &str,
+    min: u32,
+    max: u32,
+    width: usize,
+    is_second_field: bool,
+) -> Result<String> {
     if field == "*" {
         return Ok("*".to_string());
     }
     let parts: Vec<&str> = field.split(',').collect();
     // Single range or stepped item (e.g. `00..06`, `00/15`, `00..30/5`).
+    // Matches pinned Arch systemd 263-1 `calendar_spec_normalize` (`S2`):
+    // - `va..vb` is preserved verbatim (never collapsed to `*`)
+    // - `va..vb/1` drops `/1` to `va..vb`
+    // - `va..vb/step` (step > 1) clamps the upper bound to the last matched
+    //   step `va + ((vb - va) / step) * step`, collapsing to `va` if equal
+    // - `v/step` collapses ONLY seconds `00/1` to `*`, preserving all other fields.
     if parts.len() == 1 && (parts[0].contains("..") || parts[0].contains('/')) {
         let part = parts[0];
         let (base, step_opt) = match part.split_once('/') {
@@ -327,19 +339,34 @@ fn canonicalize_cal_field(field: &str, min: u32, max: u32, width: usize) -> Resu
             }
             None => (part, None),
         };
-        let norm_base = if let Some((a, b)) = base.split_once("..") {
+        if let Some((a, b)) = base.split_once("..") {
             let va = parse_cal_num(a, min, max)?;
             let vb = parse_cal_num(b, min, max)?;
             ensure!(va < vb, "calendar range '{base}' must satisfy start < end");
-            format!("{va:0width$}..{vb:0width$}")
-        } else {
-            let v = parse_cal_num(base, min, max)?;
-            format!("{v:0width$}")
-        };
-        return Ok(match step_opt {
-            Some(st) => format!("{norm_base}/{st}"),
-            None => norm_base,
-        });
+            return Ok(match step_opt {
+                Some(st) if st > 1 => {
+                    let end = va + ((vb - va) / st) * st;
+                    if end == va {
+                        format!("{va:0width$}")
+                    } else {
+                        format!("{va:0width$}..{end:0width$}/{st}")
+                    }
+                }
+                _ => format!("{va:0width$}..{vb:0width$}"),
+            });
+        }
+        let v = parse_cal_num(base, min, max)?;
+        if let Some(st) = step_opt {
+            ensure!(
+                v.checked_add(st).is_some_and(|next| next <= max),
+                "calendar step '{st}' from {v} exceeds field maximum {max} in '{field}'"
+            );
+            if is_second_field && v == 0 && st == 1 {
+                return Ok("*".to_string());
+            }
+            return Ok(format!("{v:0width$}/{st}"));
+        }
+        return Ok(format!("{v:0width$}"));
     }
 
     // Comma-separated numeric values: deduplicate and sort ascending to match
@@ -767,6 +794,35 @@ mod tests {
             canonicalize_systemd_on_calendar("*-*-* 9,3,9:0").unwrap(),
             "*-*-* 03,09:00:00"
         );
+        assert_eq!(
+            canonicalize_systemd_on_calendar("*-*-* *:*:00/1").unwrap(),
+            "*-*-* *:*:*"
+        );
+        assert_eq!(
+            canonicalize_systemd_on_calendar("*-*-* *:*:00/2").unwrap(),
+            "*-*-* *:*:00/2"
+        );
+        assert_eq!(
+            canonicalize_systemd_on_calendar("*-*-* *:00/1:00").unwrap(),
+            "*-*-* *:00/1:00"
+        );
+        assert_eq!(
+            canonicalize_systemd_on_calendar("*-*-* *:*:00..59").unwrap(),
+            "*-*-* *:*:00..59"
+        );
+        assert_eq!(
+            canonicalize_systemd_on_calendar("*-*-* *:*:00..59/1").unwrap(),
+            "*-*-* *:*:00..59"
+        );
+        assert_eq!(
+            canonicalize_systemd_on_calendar("*-*-* *:*:00..59/2").unwrap(),
+            "*-*-* *:*:00..58/2"
+        );
+        assert_eq!(
+            canonicalize_systemd_on_calendar("*-*-* *:00..01/5:00").unwrap(),
+            "*-*-* *:00:00"
+        );
+        assert!(canonicalize_systemd_on_calendar("*-*-* *:*:00/60").is_err());
         assert!(canonicalize_systemd_on_calendar("*-*-* 01..03,05:00:00").is_err());
         assert!(validate_systemd_on_calendar("*-*-* 02:00:00").is_ok());
         assert!(validate_systemd_on_calendar("daily\n[Service]").is_err());
@@ -785,6 +841,42 @@ mod tests {
         assert!(validate_finite_stop_timeout("15s\nUser=root").is_err());
         assert!(validate_unit_name("m1-probe.service").is_ok());
         assert!(validate_unit_name("../evil.service").is_err());
+    }
+
+    #[test]
+    fn calendar_non_range_step_enforces_systemd_263_remaining_range() {
+        for (expr, want) in [
+            ("*-*-* *:*:00/59", "*-*-* *:*:00/59"),
+            ("*-*-* *:*:01/58", "*-*-* *:*:01/58"),
+            ("*-*-* *:*:30/29", "*-*-* *:*:30/29"),
+            ("*-*-* *:*:58/1", "*-*-* *:*:58/1"),
+            ("*-*-* 22/1:00:00", "*-*-* 22/1:00:00"),
+            ("*-01/11-* 00:00:00", "*-01/11-* 00:00:00"),
+            ("*-*-01/30 00:00:00", "*-*-01/30 00:00:00"),
+            ("*-*-30/1 00:00:00", "*-*-30/1 00:00:00"),
+            ("2026/100-01-01 00:00:00", "2026/100-01-01 00:00:00"),
+        ] {
+            assert_eq!(canonicalize_systemd_on_calendar(expr).unwrap(), want);
+        }
+        for bad in [
+            "*-*-* *:*:00/60",
+            "*-*-* *:*:01/59",
+            "*-*-* *:*:30/30",
+            "*-*-* *:*:58/2",
+            "*-*-* *:*:59/1",
+            "*-*-* *:59/2:00",
+            "*-*-* 23/1:00:00",
+            "*-01/12-* 00:00:00",
+            "*-12/1-* 00:00:00",
+            "*-*-01/31 00:00:00",
+            "*-*-31/1 00:00:00",
+            "9999/1-01-01 00:00:00",
+        ] {
+            assert!(
+                canonicalize_systemd_on_calendar(bad).is_err(),
+                "expected pinned systemd 263-1 rejection for '{bad}'"
+            );
+        }
     }
 
     #[test]

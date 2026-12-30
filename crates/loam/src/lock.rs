@@ -36,7 +36,7 @@ pub struct ArchArchive {
     pub trusted_master_keys: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockedRepo {
     pub name: String,
@@ -44,7 +44,7 @@ pub struct LockedRepo {
     pub db_sha256: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockedPackage {
     pub repo: String,

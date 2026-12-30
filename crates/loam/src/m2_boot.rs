@@ -294,6 +294,7 @@ fn prepare_m2_boot_suite(
             crate::tier3_probe::TIER3_PROBE_SCRIPT.as_bytes(),
             &lock.rustup_offline_fixture.toolchain,
         )),
+        true,
         &run_dir.join("boot-tier3"),
     )?;
 
@@ -756,7 +757,7 @@ pub(crate) fn validate_happy_boot_probe(
         && mounts_ok
 }
 
-fn ingest_rendered_config(
+pub(crate) fn ingest_rendered_config(
     appliance: &mut WarmAppliance,
     rendered: &RenderedConfig,
 ) -> Result<CachedConfigEntry> {
@@ -886,7 +887,11 @@ pub(crate) fn build_persist_disk(
     )
 }
 
-fn open_verified_inheritable_fd(path: &Path, expected: &str, label: &str) -> Result<OwnedFd> {
+pub(crate) fn open_verified_inheritable_fd(
+    path: &Path,
+    expected: &str,
+    label: &str,
+) -> Result<OwnedFd> {
     let mut file = open_readonly_scratch_file(path)
         .with_context(|| format!("opening pinned {label} '{}'", path.display()))?;
     verify_reader_sha256(&mut file, label, expected)?;

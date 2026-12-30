@@ -247,6 +247,10 @@ fn write_rendered_tree_and_marker(
             .with_context(|| format!("creating generated symlink '{rel}' -> '{target}'"))?;
     }
 
+    if should_fault_omit_marker(cfg) {
+        return Ok(());
+    }
+
     let marker = GeneratorCompletionMarker {
         schema: GENERATOR_MARKER_SCHEMA,
         generation_dir: cfg.generation_dir.display().to_string(),
@@ -264,6 +268,41 @@ fn write_rendered_tree_and_marker(
         0o644,
     )
     .context("writing .loam-generator-complete.json")
+}
+
+/// Test-only M2-E7c partial-generator fault hook: strictly gated on read-only
+/// `/run/loam/trust/boot-context.json` authenticating `trusted_initrd_probe`
+/// AND root-owned `/run/loam/fault-inject.json` setting
+/// `partial_generator_omit_marker: true`. Never fires on production boots.
+fn should_fault_omit_marker(cfg: &GeneratorConfig) -> bool {
+    if !cfg.require_root_owned {
+        return false;
+    }
+    let Ok(Some(ctx_bytes)) =
+        read_confined_file_checked(&cfg.trust_dir, Path::new("boot-context.json"), true, false)
+    else {
+        return false;
+    };
+    let Ok(ctx) = serde_json::from_slice::<loam_core::manifests::BootContext>(&ctx_bytes) else {
+        return false;
+    };
+    if ctx.trusted_initrd_probe.is_none() {
+        return false;
+    }
+    let Ok(Some(fault_bytes)) = read_confined_file_checked(
+        Path::new("/run/loam"),
+        Path::new("fault-inject.json"),
+        true,
+        false,
+    ) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&fault_bytes) else {
+        return false;
+    };
+    val.get("partial_generator_omit_marker")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
 }
 
 fn strip_verity_hex<'a>(digest: &'a str, kind: &str) -> Result<&'a str> {
@@ -567,6 +606,7 @@ mod tests {
             timer_on_calendar: None,
             timer_on_active_sec: None,
             timer_persistent: false,
+            timer_accuracy_sec: None,
             path_exists: None,
             activation_sources: Vec::new(),
             aliases: Vec::new(),

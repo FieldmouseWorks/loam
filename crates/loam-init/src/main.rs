@@ -1,4 +1,6 @@
 mod boot_mode;
+mod m2_probes_a;
+mod m2_probes_b;
 mod m2_smoke;
 mod spike0;
 mod sys;

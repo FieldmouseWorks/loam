@@ -22,7 +22,7 @@ use crate::cache::{
 use crate::classify::BuildReason;
 use crate::initrd::pack_builder_assets;
 use crate::ir::LinkedHost;
-use crate::lock::sha256_file;
+use crate::lock::{LockedPackage, LockedRepo, sha256_file};
 use crate::render::RenderedConfig;
 use crate::scratch::{
     confine_scratch_file, publish_new_scratch_file_no_replace, unlink_confined_scratch_file,
@@ -64,7 +64,9 @@ pub struct WarmProductSession {
     pub loam_init: PathBuf,
     pub loam_agent_sha256: String,
     pub keyring_filename: String,
-    pub locked_pkgs: Vec<LockedPkgSpec>,
+    staged_snapshot_date: String,
+    staged_repos: Vec<LockedRepo>,
+    staged_packages: Vec<LockedPackage>,
     pub appliance_boot_ms: f64,
 }
 
@@ -108,7 +110,7 @@ impl WarmProductSession {
             &run_dir.join("boot-builder"),
         )?;
         let in_dir = run_dir.join("in");
-        let (keyring_filename, locked_pkgs) =
+        let (keyring_filename, _staged_specs) =
             stage_warm_appliance_inputs(lock, verified, vendor_baseline, &in_dir)?;
         let staged_workspace = in_dir.join("workspace");
         let overlay = create_builder_overlay(
@@ -171,7 +173,9 @@ impl WarmProductSession {
             loam_init,
             loam_agent_sha256,
             keyring_filename,
-            locked_pkgs,
+            staged_snapshot_date: lock.arch_archive.snapshot_date.clone(),
+            staged_repos: lock.repos.clone(),
+            staged_packages: lock.packages.clone(),
             appliance_boot_ms,
         })
     }
@@ -186,6 +190,15 @@ impl WarmProductSession {
         self.appliance
             .as_mut()
             .context("warm appliance already shut down")
+    }
+
+    fn locked_pkgs_subset_for(&self, lock: &SeedLock) -> Result<Vec<LockedPkgSpec>> {
+        verify_and_select_locked_pkgs(
+            &self.staged_snapshot_date,
+            &self.staged_repos,
+            &self.staged_packages,
+            lock,
+        )
     }
 
     /// Cleanly syncs and unmounts the guest store, publishes a newly initialized
@@ -246,6 +259,7 @@ impl WarmProductSession {
             &self.staged_workspace,
             &self.loam_agent_sha256,
         )?;
+        let locked_pkgs = self.locked_pkgs_subset_for(lock)?;
         let appliance = self
             .appliance
             .as_mut()
@@ -258,7 +272,7 @@ impl WarmProductSession {
             &linked.target,
             &self.keyring_filename,
             &lock.rustup_offline_fixture.toolchain,
-            &self.locked_pkgs,
+            &locked_pkgs,
             &mut cache_reused,
             &mut cache_rebuilt,
             &mut cache_reasons,
@@ -605,4 +619,124 @@ pub(crate) fn verify_host_base_abi(
         "base_abi_id '{reported_abi_id}' != host-recomputed '{expected}'"
     );
     Ok(())
+}
+
+/// Verifies that every requested snapshot, repository, and package identity
+/// (`arch`, `sha256`, `pgpsig_sha256`, `db_sha256`) matches the staged mirror
+/// BEFORE projecting to `LockedPkgSpec` (`R2-8`).
+fn verify_and_select_locked_pkgs(
+    staged_snapshot_date: &str,
+    staged_repos: &[LockedRepo],
+    staged_packages: &[LockedPackage],
+    lock: &SeedLock,
+) -> Result<Vec<LockedPkgSpec>> {
+    ensure!(
+        lock.arch_archive.snapshot_date == staged_snapshot_date,
+        "requested arch snapshot '{}' != staged snapshot '{staged_snapshot_date}'",
+        lock.arch_archive.snapshot_date
+    );
+    for repo in &lock.repos {
+        ensure!(
+            staged_repos.contains(repo),
+            "requested locked repo '{}' (arch={}, db_sha256={}) does not match staged mirror",
+            repo.name,
+            repo.arch,
+            repo.db_sha256
+        );
+    }
+    let mut specs = Vec::with_capacity(lock.packages.len());
+    for pkg in &lock.packages {
+        ensure!(
+            staged_packages.contains(pkg),
+            "requested locked package '{}' ({}, arch={}, sha256={}, sig={}) does not match staged mirror",
+            pkg.name,
+            pkg.filename,
+            pkg.arch,
+            pkg.sha256,
+            pkg.pgpsig_sha256
+        );
+        specs.push(LockedPkgSpec {
+            repo: pkg.repo.clone(),
+            name: pkg.name.clone(),
+            version: pkg.version.clone(),
+            filename: pkg.filename.clone(),
+        });
+    }
+    Ok(specs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subset_selection_rejects_mismatched_arch_pkg_sha_sig_sha_or_repo_db() {
+        let lock_path =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/seed.lock");
+        let (base_lock, _, _) = SeedLock::from_file(&lock_path).unwrap();
+
+        // Valid subset (drop one package) succeeds.
+        let mut valid_sub = base_lock.clone();
+        valid_sub.packages.pop();
+        let specs = verify_and_select_locked_pkgs(
+            &base_lock.arch_archive.snapshot_date,
+            &base_lock.repos,
+            &base_lock.packages,
+            &valid_sub,
+        )
+        .unwrap();
+        assert_eq!(specs.len(), valid_sub.packages.len());
+
+        // Changing arch while keeping filename/version identical is rejected.
+        let mut bad_arch = base_lock.clone();
+        bad_arch.packages[0].arch = "aarch64".into();
+        assert!(
+            verify_and_select_locked_pkgs(
+                &base_lock.arch_archive.snapshot_date,
+                &base_lock.repos,
+                &base_lock.packages,
+                &bad_arch
+            )
+            .is_err()
+        );
+
+        // Changing package sha256 while keeping filename/version identical is rejected.
+        let mut bad_sha = base_lock.clone();
+        bad_sha.packages[0].sha256 = "0".repeat(64);
+        assert!(
+            verify_and_select_locked_pkgs(
+                &base_lock.arch_archive.snapshot_date,
+                &base_lock.repos,
+                &base_lock.packages,
+                &bad_sha
+            )
+            .is_err()
+        );
+
+        // Changing pgpsig_sha256 while keeping filename/version identical is rejected.
+        let mut bad_sig = base_lock.clone();
+        bad_sig.packages[0].pgpsig_sha256 = "f".repeat(64);
+        assert!(
+            verify_and_select_locked_pkgs(
+                &base_lock.arch_archive.snapshot_date,
+                &base_lock.repos,
+                &base_lock.packages,
+                &bad_sig
+            )
+            .is_err()
+        );
+
+        // Changing repo db_sha256 is rejected.
+        let mut bad_repo = base_lock.clone();
+        bad_repo.repos[0].db_sha256 = "1".repeat(64);
+        assert!(
+            verify_and_select_locked_pkgs(
+                &base_lock.arch_archive.snapshot_date,
+                &base_lock.repos,
+                &base_lock.packages,
+                &bad_repo
+            )
+            .is_err()
+        );
+    }
 }

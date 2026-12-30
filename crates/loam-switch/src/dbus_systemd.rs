@@ -214,6 +214,10 @@ impl SystemdClient {
                     self.transport = SystemdTransport::SystemdPrivateP2p;
                     self.system_bus_owner = None;
                     self.p2p_telemetry = Some(telemetry);
+                    eprintln!(
+                        "loam-switch: dbus reconnected transport={}",
+                        self.transport.as_str()
+                    );
                     if self.subscribed {
                         let prev_dl = self.deadline;
                         self.deadline = Some(deadline);
@@ -620,6 +624,19 @@ impl SystemdClient {
                 Err(e) if is_dbus_method_error_suffix(&e, "NoSuchUnit") => Ok(()),
                 Err(e) => Err(e),
             }
+        })
+    }
+
+    pub fn kill_unit_strict(&mut self, unit_name: &str, who: &str, signal: i32) -> Result<()> {
+        self.call_idempotent("KillUnit", |c| {
+            let mgr_path = ObjectPath::from_static_str_unchecked(SYSTEMD_PATH);
+            let _ = c.call_method_bounded(
+                &mgr_path,
+                SYSTEMD_MANAGER_IFACE,
+                "KillUnit",
+                &(unit_name, who, signal),
+            )?;
+            Ok(())
         })
     }
 

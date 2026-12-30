@@ -163,6 +163,7 @@ impl UnitSpec {
             timer_on_calendar: None,
             timer_on_active_sec: None,
             timer_persistent: false,
+            timer_accuracy_sec: None,
             path_exists: None,
             activation_sources: Vec::new(),
             aliases: self.relations.aliases.clone(),

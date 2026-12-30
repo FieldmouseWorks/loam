@@ -137,6 +137,10 @@ pub(crate) enum InitrdProbeMode {
     Tier3E1,
     M2Boot,
     M2SwitchSmoke,
+    M2FaultSuite {
+        scenario: crate::m2_probes_a::M2ProbeScenario,
+        fault_partial_gen: bool,
+    },
 }
 
 pub(crate) fn prepare_sysroot(
@@ -201,61 +205,84 @@ pub(crate) fn prepare_sysroot(
         })?;
     }
 
-    // Optional initrd-injected KVM verification probes live strictly in
-    // /run/systemd/system (keeping /etc/systemd/system 100% empty!) and are
-    // authenticated via read-only /run/loam/trust/boot-context.json.
-    let trusted_initrd_probe = match probe_mode {
-        InitrdProbeMode::Tier3E1 => Some(
-            stage_tier3_e1_probe(
-                mounted,
-                &host_cfg,
-                &accounts,
-                &app_svc,
-                &runtime_exec,
-                run_unit_dir,
-            )
-            .map_err(|e| {
-                InitFailure::from_anyhow("prepare_sysroot", "sysroot_error", insecure, e)
-            })?,
-        ),
-        InitrdProbeMode::M2Boot => Some(
-            stage_m2_boot_probe(
-                auth,
-                mounted,
-                &accounts,
-                &app_svc,
-                &runtime_exec,
-                run_unit_dir,
-            )
-            .map_err(|e| {
-                InitFailure::from_anyhow("prepare_sysroot", "sysroot_error", insecure, e)
-            })?,
-        ),
-        InitrdProbeMode::M2SwitchSmoke => {
-            write_primary_user_probe_account(&accounts).map_err(|e| {
-                InitFailure::from_anyhow("prepare_sysroot", "sysroot_error", insecure, e)
-            })?;
-            Some(
-                crate::m2_smoke::stage_m2_switch_smoke_probe(
-                    auth,
-                    &app_svc.unit_name,
-                    &app_svc.socket,
-                    &app_svc.message,
-                    &runtime_exec,
-                    run_unit_dir,
-                )
-                .map_err(|e| {
-                    InitFailure::from_anyhow("prepare_sysroot", "sysroot_error", insecure, e)
-                })?,
-            )
-        }
-        InitrdProbeMode::None => None,
-    };
+    let trusted_initrd_probe = stage_optional_initrd_probe(
+        probe_mode,
+        sysroot,
+        auth,
+        mounted,
+        &host_cfg,
+        &accounts,
+        &app_svc,
+        &runtime_exec,
+        run_unit_dir,
+    )
+    .map_err(|e| InitFailure::from_anyhow("prepare_sysroot", "sysroot_error", insecure, e))?;
 
     stage_run_loam_runtime(auth, mounted, trusted_initrd_probe)
         .map_err(|e| InitFailure::from_anyhow("prepare_sysroot", "sysroot_error", insecure, e))?;
 
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_optional_initrd_probe(
+    probe_mode: InitrdProbeMode,
+    sysroot: &Path,
+    auth: &ResolvedBootAuth,
+    mounted: &MountedProducts,
+    host_cfg: &ConfigHost,
+    accounts: &ConfigAccounts,
+    app_svc: &ProbeServiceConfig,
+    runtime_exec: &str,
+    run_unit_dir: &Path,
+) -> Result<Option<TrustedInitrdProbe>> {
+    match probe_mode {
+        InitrdProbeMode::Tier3E1 => Ok(Some(stage_tier3_e1_probe(
+            mounted,
+            host_cfg,
+            accounts,
+            app_svc,
+            runtime_exec,
+            run_unit_dir,
+        )?)),
+        InitrdProbeMode::M2Boot => Ok(Some(stage_m2_boot_probe(
+            auth,
+            mounted,
+            accounts,
+            app_svc,
+            runtime_exec,
+            run_unit_dir,
+        )?)),
+        InitrdProbeMode::M2SwitchSmoke => {
+            write_primary_user_probe_account(accounts)?;
+            Ok(Some(crate::m2_smoke::stage_m2_switch_smoke_probe(
+                auth,
+                &app_svc.unit_name,
+                &app_svc.socket,
+                &app_svc.message,
+                runtime_exec,
+                run_unit_dir,
+            )?))
+        }
+        InitrdProbeMode::M2FaultSuite {
+            scenario,
+            fault_partial_gen,
+        } => {
+            write_primary_user_probe_account(accounts)?;
+            Ok(Some(crate::m2_probes_a::stage_m2_fault_probe(
+                scenario,
+                fault_partial_gen,
+                sysroot,
+                auth,
+                &app_svc.unit_name,
+                &app_svc.socket,
+                &app_svc.message,
+                runtime_exec,
+                run_unit_dir,
+            )?))
+        }
+        InitrdProbeMode::None => Ok(None),
+    }
 }
 
 fn project_base_vendor_etc(
@@ -654,6 +681,7 @@ fn stage_m2_boot_probe(
         unit_name,
         unit_sha256,
         ordered_after_service: app_svc.unit_name.clone(),
+        wanted_by_basic: false,
     })
 }
 
@@ -786,6 +814,7 @@ fn stage_tier3_e1_probe(
         unit_name,
         unit_sha256,
         ordered_after_service: app_svc.unit_name.clone(),
+        wanted_by_basic: false,
     })
 }
 

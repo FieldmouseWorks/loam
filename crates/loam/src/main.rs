@@ -10,6 +10,7 @@ use loam::linker::compile_manifest_file;
 use loam::lock::SpikeLock;
 use loam::m1_suite::run_m1_all_tiers_suite;
 use loam::m2_boot::run_m2_boot_suite;
+use loam::m2_suite::run_m2_fault_suite;
 use loam::render::render_config;
 use loam::scratch::MANDATED_SCRATCH_ROOT;
 use loam::seed_lock::SeedLock;
@@ -35,7 +36,7 @@ fn main() -> ExitCode {
 
 pub(crate) fn print_usage() {
     eprintln!(
-        "usage:\n  loam check <manifest.toml> [--json]\n  loam plan <manifest.toml> [--against <seed.json> --pubkey <ed25519.pub> [--candidate-seed <new-seed.json> [--candidate-attestation <build-attestation.json>]]] [--against-manifest <old.toml>] [--lock <seed.lock>] [--workspace <dir>] [--json]\n  loam build <manifest.toml> --lock <seed.lock> --locked [--out <dir>] [--against <seed.json> --pubkey <ed25519.pub>] [--against-manifest <old.toml>] [--scratch <dir>] [--json]\n  loam fetch-lock <lock.toml> [--cache <dir>] [--json]\n  loam test [manifest.toml] --tier compiler|userspace|spike0|boot|m2-boot|all [--lock <lock.toml>] [--manifest <host.toml>] [--scratch <dir>] [--json]"
+        "usage:\n  loam check <manifest.toml> [--json]\n  loam plan <manifest.toml> [--against <seed.json> --pubkey <ed25519.pub> [--candidate-seed <new-seed.json> [--candidate-attestation <build-attestation.json>]]] [--against-manifest <old.toml>] [--lock <seed.lock>] [--workspace <dir>] [--json]\n  loam build <manifest.toml> --lock <seed.lock> --locked [--out <dir>] [--against <seed.json> --pubkey <ed25519.pub>] [--against-manifest <old.toml>] [--scratch <dir>] [--json]\n  loam fetch-lock <lock.toml> [--cache <dir>] [--json]\n  loam test [manifest.toml] --tier compiler|userspace|spike0|boot|m2-boot|m2|all [--lock <lock.toml>] [--manifest <host.toml>] [--scratch <dir>] [--json]"
     );
 }
 
@@ -388,9 +389,16 @@ fn run_test(args: &[String]) -> ExitCode {
             };
             run_test_m2_boot(&manifest_path, &lock_path, &scratch_dir, json_mode)
         }
+        Some("m2") => {
+            let Some(lock_path) = lock_path else {
+                eprintln!("--lock <lock.toml> is required for `--tier m2`");
+                return ExitCode::from(2);
+            };
+            run_test_m2(&manifest_path, &lock_path, &scratch_dir, json_mode)
+        }
         _ => {
             eprintln!(
-                "unsupported or missing --tier (supported: compiler, userspace, spike0, boot, m2-boot, all)"
+                "unsupported or missing --tier (supported: compiler, userspace, spike0, boot, m2-boot, m2, all)"
             );
             ExitCode::from(2)
         }
@@ -529,6 +537,40 @@ fn run_test_all(
         }
         Err(err) => {
             emit_error(json_mode, "E_M1_SUITE", &format!("{err:#}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_test_m2(
+    manifest_path: &Path,
+    lock_path: &Path,
+    scratch_dir: &Path,
+    json_mode: bool,
+) -> ExitCode {
+    match run_m2_fault_suite(manifest_path, lock_path, scratch_dir) {
+        Ok(report) => {
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&report).expect("json"));
+            } else {
+                println!("m2-signoff: ok={}", report.ok);
+                for (id, crit) in &report.criteria {
+                    println!(
+                        "  [{}] {}: {}",
+                        if crit.passed { "PASS" } else { "FAIL" },
+                        id,
+                        crit.summary
+                    );
+                }
+            }
+            if report.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => {
+            emit_error(json_mode, "E_M2_SUITE", &format!("{err:#}"));
             ExitCode::FAILURE
         }
     }

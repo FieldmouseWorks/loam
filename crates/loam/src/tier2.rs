@@ -260,6 +260,7 @@ fn build_cold_baseline(
             TIER3_PROBE_SCRIPT.as_bytes(),
             &prep.lock.rustup_offline_fixture.toolchain,
         )),
+        false,
         &prep.run_dir.join("boot-tier3"),
     )?;
     let unsigned = assemble_unsigned_seed(

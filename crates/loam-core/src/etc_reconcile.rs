@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{AtFlags, RenameFlags, fsync, renameat_with, symlinkat, unlinkat};
 use rustix::io::Errno;
-use serde::{Deserialize, Serialize};
 
 use crate::durable::{open_confined_dir_under, write_atomic_durable_under};
+use crate::etc_reconcile_crash::{EtcInjectedCrashError, etc_crash_point};
 use crate::etc_reconcile_fs::{
     build_verified_inventory, displace_and_validate_owned, ensure_etc_parent_dir_journaled,
     ensure_etc_parent_dir_tracked, ensure_reverse_staged_symlink, ensure_staged_symlink,
@@ -25,158 +25,8 @@ use crate::etc_reconcile_fs::{
     save_managed_etc_inventory_impl, save_tx_ops_journal, try_open_etc_parent_dir,
     verify_live_owned_link,
 };
+pub use crate::etc_reconcile_types::*;
 use crate::jcs::to_jcs_bytes;
-use crate::units_manifest::validate_live_etc_rel_path;
-
-pub const ETC_MANIFEST_SCHEMA: u32 = 1;
-pub const MANAGED_ETC_SCHEMA: u32 = 1;
-pub const ETC_OPS_SCHEMA: u32 = 1;
-pub const ETC_TRASH_DIR_NAME: &str = ".loam-etc-trash";
-pub const MANAGED_ETC_FILENAME: &str = "managed-etc.json";
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct EtcManifestEntry {
-    pub config_rel_path: String,
-    pub mode: u32,
-    pub sha256: String,
-}
-
-/// Authoritative live `/etc` manifest rendered at `<config>/etc-manifest.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct EtcManifest {
-    pub schema: u32,
-    pub entries: BTreeMap<String, EtcManifestEntry>,
-}
-
-impl EtcManifest {
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.schema == ETC_MANIFEST_SCHEMA,
-            "unsupported etc-manifest.json schema {}",
-            self.schema
-        );
-        for (etc_rel, entry) in &self.entries {
-            validate_live_etc_rel_path(etc_rel)?;
-            ensure!(
-                !entry.config_rel_path.is_empty()
-                    && !entry.config_rel_path.starts_with('/')
-                    && !entry.config_rel_path.contains("..")
-                    && !entry.config_rel_path.contains("//"),
-                "unsafe config_rel_path '{}' for /etc/{etc_rel}",
-                entry.config_rel_path
-            );
-            ensure!(
-                entry.sha256.len() == 64
-                    && entry
-                        .sha256
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-                "invalid sha256 '{}' for /etc/{etc_rel}",
-                entry.sha256
-            );
-        }
-        Ok(())
-    }
-
-    pub fn expected_target(target_prefix: &str, config_rel_path: &str) -> String {
-        format!(
-            "{}/{}",
-            target_prefix.trim_end_matches('/'),
-            config_rel_path
-        )
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct InodeIdentity {
-    pub st_dev: u64,
-    pub st_ino: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ManagedEtcRecord {
-    pub target_symlink: String,
-    pub config_sha256: String,
-    pub st_dev: u64,
-    pub st_ino: u64,
-    pub generation_seed: String,
-}
-
-/// Authoritative inventory at `/run/loam/etc-state/managed-etc.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ManagedEtcInventory {
-    pub schema: u32,
-    pub entries: BTreeMap<String, ManagedEtcRecord>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub owned_dirs: BTreeMap<String, InodeIdentity>,
-}
-
-impl Default for ManagedEtcInventory {
-    fn default() -> Self {
-        Self {
-            schema: MANAGED_ETC_SCHEMA,
-            entries: BTreeMap::new(),
-            owned_dirs: BTreeMap::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EtcOpStatus {
-    Pending,
-    Applied,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum EtcOpKind {
-    Add {
-        new_target: String,
-    },
-    Remove {
-        old_target: String,
-        old_inode: InodeIdentity,
-    },
-    Remap {
-        old_target: String,
-        old_inode: InodeIdentity,
-        new_target: String,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct EtcJournalOp {
-    pub index: usize,
-    pub rel: String,
-    pub op: EtcOpKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stage_inode: Option<InodeIdentity>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reverse_stage_inode: Option<InodeIdentity>,
-    pub status: EtcOpStatus,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct EtcTxOpsJournal {
-    pub schema: u32,
-    pub tx_id: String,
-    pub target_prefix: String,
-    pub prev_seed: String,
-    pub cand_seed: String,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub stable_inodes: BTreeMap<String, InodeIdentity>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub owned_dirs: BTreeMap<String, InodeIdentity>,
-    pub ops: Vec<EtcJournalOp>,
-}
 
 /// Projects initial live-managed `/etc` symlinks at boot (called by `loam-init`
 /// before `switch_root`) and seeds `<state_dir>/managed-etc.json` with verified
@@ -512,7 +362,9 @@ fn apply_single_op_forward(
             )?;
             let _ = unlinkat(trash_fd, disp_name.as_str(), AtFlags::empty());
             fsync(trash_fd)?;
+            etc_crash_point("fwd_remove_after_unlink_disp")?;
             prune_owned_empty_etc_parents(etc_root, state_dir, trash_fd, journal, &rel)?;
+            etc_crash_point("fwd_remove_after_prune")?;
             journal.ops[idx].status = EtcOpStatus::Applied;
             save_tx_ops_journal(state_dir, journal)
         }
@@ -547,10 +399,18 @@ fn apply_add_forward(
     stage_name: &str,
     new_target: &str,
 ) -> Result<()> {
-    let stage_inode =
-        ensure_staged_symlink(trash_fd, stage_name, new_target, journal, idx, state_dir)?;
     let (parent_fd, leaf) =
         ensure_etc_parent_dir_journaled(etc_root, state_dir, trash_fd, journal, rel)?;
+    let stage_inode = ensure_staged_symlink(
+        parent_fd.as_fd(),
+        &leaf,
+        trash_fd,
+        stage_name,
+        new_target,
+        journal,
+        idx,
+        state_dir,
+    )?;
     match renameat_with(
         trash_fd,
         stage_name,
@@ -560,6 +420,7 @@ fn apply_add_forward(
     ) {
         Ok(()) => {
             fsync(parent_fd.as_fd())?;
+            etc_crash_point("fwd_add_after_rename")?;
             journal.ops[idx].status = EtcOpStatus::Applied;
             save_tx_ops_journal(state_dir, journal)
         }
@@ -599,10 +460,18 @@ fn apply_remap_forward(
     old_inode: InodeIdentity,
     new_target: &str,
 ) -> Result<()> {
-    let stage_inode =
-        ensure_staged_symlink(trash_fd, stage_name, new_target, journal, idx, state_dir)?;
     let (parent_fd, leaf) =
         ensure_etc_parent_dir_journaled(etc_root, state_dir, trash_fd, journal, rel)?;
+    let stage_inode = ensure_staged_symlink(
+        parent_fd.as_fd(),
+        &leaf,
+        trash_fd,
+        stage_name,
+        new_target,
+        journal,
+        idx,
+        state_dir,
+    )?;
     if !matches_symlink_identity(parent_fd.as_fd(), &leaf, new_target, stage_inode)? {
         if let Err(err) = displace_and_validate_owned(
             parent_fd.as_fd(),
@@ -613,7 +482,9 @@ fn apply_remap_forward(
             old_target,
             old_inode,
         ) {
-            let _ = unlinkat(trash_fd, stage_name, AtFlags::empty());
+            if err.downcast_ref::<EtcInjectedCrashError>().is_none() {
+                let _ = unlinkat(trash_fd, stage_name, AtFlags::empty());
+            }
             return Err(err);
         }
         if let Err(e) = renameat_with(
@@ -646,9 +517,11 @@ fn apply_remap_forward(
             );
         }
         fsync(parent_fd.as_fd())?;
+        etc_crash_point("fwd_remap_after_rename")?;
     }
     let _ = unlinkat(trash_fd, disp_name, AtFlags::empty());
     fsync(trash_fd)?;
+    etc_crash_point("fwd_remap_after_unlink_disp")?;
     journal.ops[idx].status = EtcOpStatus::Applied;
     save_tx_ops_journal(state_dir, journal)
 }
@@ -774,11 +647,13 @@ fn reverse_add_op(
         unlinkat(trash_fd, disp_name, AtFlags::empty())
             .with_context(|| format!("unlinking displaced '{disp_name}'"))?;
         fsync(trash_fd)?;
+        etc_crash_point("rev_add_after_unlink_disp")?;
     }
     let _ = unlinkat(trash_fd, stage_name, AtFlags::empty());
     // R2-6 & R3-1: ALWAYS reconcile stranded `prunedir-*` slots ancestor-first
     // and prune empty owned parents after reverse Add convergence.
-    prune_owned_empty_etc_parents(etc_root, state_dir, trash_fd, journal, rel)
+    prune_owned_empty_etc_parents(etc_root, state_dir, trash_fd, journal, rel)?;
+    etc_crash_point("rev_add_after_prune")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -843,6 +718,7 @@ fn reverse_remap_op(
         unlinkat(trash_fd, rev_disp.as_str(), AtFlags::empty())
             .with_context(|| format!("unlinking verified '{rev_disp}'"))?;
         fsync(trash_fd)?;
+        etc_crash_point("rev_remap_after_unlink_revdisp")?;
     }
     restore_previous_owned_entry(
         parent_fd.as_fd(),
@@ -880,6 +756,7 @@ fn restore_previous_owned_entry(
         renameat_with(trash_fd, disp_name, parent_fd, leaf, RenameFlags::NOREPLACE)
             .with_context(|| format!("restoring '{disp_name}' to /etc/{rel}"))?;
         fsync(parent_fd)?;
+        etc_crash_point("rev_restore_after_rename_disp")?;
         ensure!(
             is_owned,
             "E_UNMANAGED_ETC_COLLISION: restored displaced unmanaged entry at /etc/{rel}"
@@ -928,6 +805,7 @@ fn restore_previous_owned_entry(
     ) {
         Ok(()) => {
             fsync(parent_fd)?;
+            etc_crash_point("rev_restore_after_rename_revstage")?;
             Ok(())
         }
         Err(Errno::EXIST | Errno::NOENT)

@@ -340,6 +340,7 @@ fn build_and_sign_step2_seed(
             TIER3_PROBE_SCRIPT.as_bytes(),
             &lock.rustup_offline_fixture.toolchain,
         )),
+        false,
         &run_dir.join("boot-tier3"),
     )?;
 

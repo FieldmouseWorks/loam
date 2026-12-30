@@ -560,6 +560,7 @@ fn pack_and_sign_seed(
         &expectation,
         &products.base.finalize.tier3_modules,
         Some((TIER3_PROBE_SCRIPT.as_bytes(), rust_toolchain)),
+        false,
         tier3_out_dir,
     )?;
     let unsigned = assemble_unsigned_seed(
