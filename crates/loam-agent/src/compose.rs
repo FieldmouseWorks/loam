@@ -675,6 +675,8 @@ pub(crate) fn run_chroot_cargo_build_packages(
             "CARGO_HOME=/mnt/loam-build/cargo-home",
             "CARGO_TARGET_DIR=/mnt/loam-build/target",
             "CARGO_INCREMENTAL=0",
+            "OPENSSL_NO_VENDOR=1",
+            "OPENSSL_DIR=/usr",
             &format!("RUSTFLAGS={DETERMINISTIC_CARGO_RUSTFLAGS}"),
             "TMPDIR=/tmp",
             "/mnt/loam-build/tc/bin/cargo",

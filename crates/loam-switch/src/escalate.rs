@@ -284,6 +284,7 @@ pub(crate) fn execute_bounded_reboot(
                 source,
                 tx_id,
                 kernel_boot_id: &anchor.live_kboot,
+                mono_ms: monotonic_now_ms().unwrap_or(0),
                 detail: "fault-injected escalation helper failure",
             },
         );
@@ -297,6 +298,7 @@ pub(crate) fn execute_bounded_reboot(
             source,
             tx_id,
             kernel_boot_id: &anchor.live_kboot,
+            mono_ms: monotonic_now_ms().unwrap_or(0),
             detail,
         },
     );

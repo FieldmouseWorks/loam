@@ -142,6 +142,8 @@ fn commit_confirm_under_locks(
     let auth_bytes = authorized
         .to_canonical_bytes()
         .map_err(|e| SwitchError::operational(format!("{e:#}")))?;
+    let faults =
+        crate::state::load_test_fault_config(anchor.boot_ctx.trusted_initrd_probe.is_some());
     let revert_deadline_mono_ms = state.deadlines.revert_deadline_mono_ms;
     write_atomic_durable_under_with_pre_rename_check(
         persist_root,
@@ -149,11 +151,17 @@ fn commit_confirm_under_locks(
         &auth_bytes,
         0o644,
         || {
+            if faults.crash_confirm_before_auth_rename {
+                crate::state::trigger_self_sigkill();
+            }
             let now = monotonic_now_ms()
                 .map_err(|e| SwitchError::operational(format!("reading monotonic clock: {e:#}")))?;
             check_confirm_deadline(now, revert_deadline_mono_ms)
         },
     )?;
+    if faults.crash_confirm_after_auth_rename {
+        crate::state::trigger_self_sigkill();
+    }
 
     write_done_marker(
         Path::new(TX_DIR),

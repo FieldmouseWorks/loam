@@ -38,6 +38,18 @@ const BUILDER_MNT: &str = "/mnt/builder";
 pub(crate) const SYSROOT: &str = "/sysroot";
 const TRUST_PUBKEY_PATH: &str = "/etc/loam/trust/pubkey.ed25519";
 const TRUST_EXPECT_PATH: &str = "/etc/loam/trust/expect.json";
+const M2_FAULT_CAPABILITY_PATH: &str = "/etc/loam/m2/fault-suite-enabled";
+
+fn has_m2_probe_cmdline_arg(cmdline: &BTreeMap<String, String>) -> bool {
+    cmdline.contains_key("loam.m2_probe")
+        || cmdline.contains_key("loam.m2_boot_probe")
+        || cmdline.contains_key("loam.m2_switch_smoke")
+        || cmdline.contains_key("loam.m2_fault_partial_gen")
+}
+
+fn has_m2_fault_suite_capability(cap_path: &Path) -> bool {
+    fs::symlink_metadata(cap_path).is_ok_and(|m| m.file_type().is_file())
+}
 
 #[derive(Debug, Serialize)]
 pub struct Tier3InitReport {
@@ -191,6 +203,25 @@ pub fn run_builder_boot(cmdline: &BTreeMap<String, String>) -> Result<()> {
 /// emits a structured `Tier3InitReport`, and returns `Ok(())` so PID 1 powers
 /// off cleanly.
 pub fn run_tier3_boot(cmdline: &BTreeMap<String, String>) -> Result<()> {
+    // S1: Production initrds MUST NEVER honor M2 fault-suite or test-probe
+    // kernel parameters (which create trusted_initrd_probe, enable fault
+    // injection, or allow basic.target exceptions). Require the suite-only
+    // capability embedded strictly in test initrds BEFORE mounting /persist.
+    if has_m2_probe_cmdline_arg(cmdline)
+        && !has_m2_fault_suite_capability(Path::new(M2_FAULT_CAPABILITY_PATH))
+    {
+        emit_failure(
+            "tier3-boot",
+            InitFailure::simple(
+                "parse_cmdline",
+                "probe_not_authorized_in_initrd",
+                None,
+                "M2 probe/fault kernel parameter rejected: initrd lacks /etc/loam/m2/fault-suite-enabled capability".into(),
+            ),
+        );
+        return Ok(());
+    }
+
     sys::load_modules_from_order_file(Path::new("/usr/lib/modules/load-order.txt"))?;
 
     let loam_boot = cmdline.get("loam.boot").map(String::as_str);
@@ -256,14 +287,13 @@ pub fn run_tier3_boot(cmdline: &BTreeMap<String, String>) -> Result<()> {
     }
     drop(repo);
 
-    let probe_mode = if cmdline.get("loam.e1_probe").map(String::as_str) == Some("1") {
-        crate::tier3_sysroot::InitrdProbeMode::Tier3E1
-    } else if cmdline.get("loam.m2_switch_smoke").map(String::as_str) == Some("1") {
-        crate::tier3_sysroot::InitrdProbeMode::M2SwitchSmoke
-    } else if cmdline.get("loam.m2_boot_probe").map(String::as_str) == Some("1") {
-        crate::tier3_sysroot::InitrdProbeMode::M2Boot
-    } else {
-        crate::tier3_sysroot::InitrdProbeMode::None
+    let probe_mode = match resolve_initrd_probe_mode(cmdline, mounted.detected_insecure) {
+        Ok(m) => m,
+        Err(fail) => {
+            cleanup_failed_boot(auth.persist_mounted);
+            emit_failure("tier3-boot", fail);
+            return Ok(());
+        }
     };
     if let Err(fail) = prepare_sysroot(&auth, &mounted, probe_mode) {
         cleanup_failed_boot(auth.persist_mounted);
@@ -272,6 +302,35 @@ pub fn run_tier3_boot(cmdline: &BTreeMap<String, String>) -> Result<()> {
     }
 
     switch_root_to_systemd(auth.persist_mounted)
+}
+
+fn resolve_initrd_probe_mode(
+    cmdline: &BTreeMap<String, String>,
+    detected_insecure: bool,
+) -> std::result::Result<crate::tier3_sysroot::InitrdProbeMode, InitFailure> {
+    if cmdline.get("loam.e1_probe").map(String::as_str) == Some("1") {
+        Ok(crate::tier3_sysroot::InitrdProbeMode::Tier3E1)
+    } else if cmdline.get("loam.m2_switch_smoke").map(String::as_str) == Some("1") {
+        Ok(crate::tier3_sysroot::InitrdProbeMode::M2SwitchSmoke)
+    } else if cmdline.get("loam.m2_boot_probe").map(String::as_str) == Some("1") {
+        Ok(crate::tier3_sysroot::InitrdProbeMode::M2Boot)
+    } else if let Some(name) = cmdline.get("loam.m2_probe") {
+        let scenario = crate::m2_probes_a::M2ProbeScenario::from_cmdline(name).map_err(|err| {
+            InitFailure::simple(
+                "parse_cmdline",
+                "invalid_m2_probe",
+                Some(detected_insecure),
+                format!("{err:#}"),
+            )
+        })?;
+        Ok(crate::tier3_sysroot::InitrdProbeMode::M2FaultSuite {
+            scenario,
+            fault_partial_gen: cmdline.get("loam.m2_fault_partial_gen").map(String::as_str)
+                == Some("1"),
+        })
+    } else {
+        Ok(crate::tier3_sysroot::InitrdProbeMode::None)
+    }
 }
 
 fn cleanup_failed_boot(persist_mounted: bool) {
@@ -714,4 +773,34 @@ fn emit_failure(mode: &'static str, fail: InitFailure) {
         errno: fail.errno,
         error: Some(fail.msg),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m2_probe_cmdline_gate_requires_suite_capability_file() {
+        let mut cmd = BTreeMap::new();
+        assert!(!has_m2_probe_cmdline_arg(&cmd));
+        cmd.insert("loam.boot".into(), "sha256:abc".into());
+        assert!(!has_m2_probe_cmdline_arg(&cmd));
+
+        for key in [
+            "loam.m2_probe",
+            "loam.m2_boot_probe",
+            "loam.m2_switch_smoke",
+            "loam.m2_fault_partial_gen",
+        ] {
+            let mut c = cmd.clone();
+            c.insert(key.into(), "1".into());
+            assert!(
+                has_m2_probe_cmdline_arg(&c),
+                "expected {key} to trigger gate"
+            );
+        }
+        assert!(!has_m2_fault_suite_capability(Path::new(
+            "/nonexistent/loam/fault-suite-enabled"
+        )));
+    }
 }

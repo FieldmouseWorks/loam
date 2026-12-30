@@ -436,6 +436,7 @@ pub struct EscalationTraceEntry<'a> {
     pub source: &'a str,
     pub tx_id: &'a str,
     pub kernel_boot_id: &'a str,
+    pub mono_ms: u64,
     pub detail: &'a str,
 }
 
@@ -520,6 +521,218 @@ pub struct TestFaultConfig {
     pub crash_after_user_reexec_unlink: bool,
     #[serde(default)]
     pub kill_activate_after_start_before_record_unit: Option<String>,
+    #[serde(default)]
+    pub crash_confirm_before_auth_rename: bool,
+    #[serde(default)]
+    pub crash_confirm_after_auth_rename: bool,
+    #[serde(default)]
+    pub crash_arming_after_esc_timer: bool,
+    #[serde(default)]
+    pub crash_arming_after_rev_timer: bool,
+    #[serde(default)]
+    pub delay_arming_before_armed_secs: Option<u64>,
+    #[serde(default)]
+    pub crash_retiring_after_drain: bool,
+    #[serde(default)]
+    pub kill_dbus_broker_during_converge_unit: Option<String>,
+    #[serde(default)]
+    pub sync_user_conf_scan_dir: Option<String>,
+    #[serde(default)]
+    pub partial_generator_omit_marker: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArmingFaultStage {
+    AfterEscTimer,
+    AfterRevTimer,
+}
+
+pub(crate) fn trigger_self_sigkill() -> ! {
+    let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
+    std::process::abort()
+}
+
+pub(crate) fn apply_arming_fault_hook(has_probe: bool, stage: ArmingFaultStage) {
+    let faults = load_test_fault_config(has_probe);
+    match stage {
+        ArmingFaultStage::AfterEscTimer if faults.crash_arming_after_esc_timer => {
+            trigger_self_sigkill();
+        }
+        ArmingFaultStage::AfterRevTimer => {
+            if faults.crash_arming_after_rev_timer {
+                trigger_self_sigkill();
+            }
+            if let Some(secs) = faults.delay_arming_before_armed_secs {
+                std::thread::sleep(std::time::Duration::from_secs(secs));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Test-only M2-E3d hook (`S11`): spawns a background thread that synchronizes
+/// on the exact accepted `(expected_job_id, target_unit)` job via
+/// `/run/systemd/private`, verifies `dbus-broker.service` has a live `MainPID`
+/// and `InvocationID`, strictly SIGKILLs `dbus-broker.service` FIRST, verifies
+/// SIGKILL termination (`code=2 status=9 result=signal`) while the exact
+/// accepted job STILL remains outstanding, then stops `dbus.socket` with zero
+/// masks and verifies zero broker reactivation.
+pub(crate) fn spawn_broker_kill_for_test(target_unit: String, expected_job_id: u32) {
+    std::thread::spawn(move || {
+        if let Err(err) = kill_dbus_broker_while_job_active(&target_unit, expected_job_id) {
+            eprintln!(
+                "loam-switch: test-fault broker kill failed for {target_unit}#{expected_job_id}: {err:#}"
+            );
+        }
+    });
+}
+
+fn kill_dbus_broker_while_job_active(target_unit: &str, expected_job_id: u32) -> Result<()> {
+    let mut p2p =
+        crate::dbus_systemd::SystemdClient::connect_private(std::time::Duration::from_secs(3))?;
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    let mut job_seen = false;
+    while std::time::Instant::now() < wait_deadline {
+        if let Ok(jobs) = p2p.list_jobs()
+            && jobs
+                .iter()
+                .any(|j| j.id == expected_job_id && j.unit == target_unit)
+        {
+            job_seen = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    ensure!(
+        job_seen,
+        "accepted convergence job '{target_unit}#{expected_job_id}' never became active before broker kill"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(75));
+
+    let broker_path = p2p
+        .get_unit_if_loaded("dbus-broker.service")?
+        .context("dbus-broker.service not loaded before broker kill")?;
+    let broker_inv_before = p2p
+        .get_unit_properties_resilient(&broker_path.as_ref())?
+        .invocation_id;
+    ensure!(
+        !broker_inv_before.is_empty() && broker_inv_before.iter().any(|&b| b != 0),
+        "dbus-broker.service had empty InvocationID before broker kill"
+    );
+    let broker_pid = p2p
+        .get_service_properties_resilient(&broker_path.as_ref())?
+        .main_pid;
+    ensure!(
+        broker_pid > 0,
+        "dbus-broker.service had MainPID=0 before broker kill"
+    );
+    ensure!(
+        p2p.list_jobs()?
+            .iter()
+            .any(|j| j.id == expected_job_id && j.unit == target_unit),
+        "accepted convergence job {target_unit}#{expected_job_id} was no longer active at broker SIGKILL"
+    );
+
+    // S11: SIGKILL dbus-broker.service strictly FIRST (without tolerating
+    // NoSuchUnit and without stopping dbus.socket first, which via Requires=
+    // could initiate orderly SIGTERM shutdown), wait to observe exact SIGKILL
+    // termination on the original InvocationID while the accepted job STILL
+    // remains outstanding, then stop dbus.socket so no subsequent client can
+    // socket-reactivate dbus-broker during revert.
+    p2p.kill_unit_strict("dbus-broker.service", "all", 9)
+        .context("sending strict SIGKILL to dbus-broker.service")?;
+    let (code, status, result) = wait_broker_sigkill_and_stop_socket(
+        &mut p2p,
+        broker_pid,
+        &broker_inv_before,
+        target_unit,
+        expected_job_id,
+    )?;
+    eprintln!(
+        "loam-switch: test-fault killed dbus-broker pid={broker_pid} code={code} status={status} result={result} while job {target_unit}#{expected_job_id} active"
+    );
+    Ok(())
+}
+
+fn wait_broker_sigkill_and_stop_socket(
+    p2p: &mut crate::dbus_systemd::SystemdClient,
+    broker_pid: u32,
+    broker_inv_before: &[u8],
+    target_unit: &str,
+    expected_job_id: u32,
+) -> Result<(i32, i32, String)> {
+    let stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    let mut final_meta = None;
+    while std::time::Instant::now() < stop_deadline {
+        let Some(p) = p2p.get_unit_if_loaded("dbus-broker.service")? else {
+            anyhow::bail!("dbus-broker.service unloaded before SIGKILL status was observed");
+        };
+        let up = p2p.get_unit_properties_resilient(&p.as_ref())?;
+        let sp = p2p.get_service_properties_resilient(&p.as_ref())?;
+        if sp.main_pid == 0 && (up.active_state == "failed" || up.active_state == "inactive") {
+            final_meta = Some((
+                up.active_state,
+                up.invocation_id,
+                sp.exec_main_code,
+                sp.exec_main_status,
+                sp.result,
+            ));
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let (broker_state, broker_inv_after, code, status, result) = final_meta.with_context(|| {
+        format!("dbus-broker.service pid={broker_pid} did not terminate cleanly after SIGKILL")
+    })?;
+    ensure!(
+        broker_inv_after == broker_inv_before,
+        "dbus-broker.service reactivated during SIGKILL (InvocationID changed)"
+    );
+    ensure!(
+        code == 2 && status == 9 && result == "signal",
+        "expected dbus-broker.service SIGKILL termination (code=2 status=9 result=signal), got state={broker_state} code={code} status={status} result={result}"
+    );
+    ensure!(
+        p2p.list_jobs()?
+            .iter()
+            .any(|j| j.id == expected_job_id && j.unit == target_unit),
+        "accepted convergence job {target_unit}#{expected_job_id} was no longer outstanding when broker SIGKILL termination was observed"
+    );
+    p2p.stop_unit("dbus.socket", "replace")
+        .context("stopping dbus.socket after observing dbus-broker SIGKILL")?;
+    let sock_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut sock_inactive = false;
+    while std::time::Instant::now() < sock_deadline {
+        match p2p.get_unit_if_loaded("dbus.socket")? {
+            None => {
+                sock_inactive = true;
+                break;
+            }
+            Some(sock_path) => {
+                if p2p
+                    .get_unit_properties_resilient(&sock_path.as_ref())?
+                    .active_state
+                    == "inactive"
+                {
+                    sock_inactive = true;
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    ensure!(
+        sock_inactive,
+        "dbus.socket did not become inactive after broker kill"
+    );
+    if let Some(p) = p2p.get_unit_if_loaded("dbus-broker.service")? {
+        let up = p2p.get_unit_properties_resilient(&p.as_ref())?;
+        ensure!(
+            up.invocation_id == broker_inv_before,
+            "dbus-broker.service reactivated while stopping dbus.socket"
+        );
+    }
+    Ok((code, status, result))
 }
 
 pub fn load_test_fault_config(has_trusted_initrd_probe: bool) -> TestFaultConfig {

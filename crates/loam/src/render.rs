@@ -533,7 +533,7 @@ fn map_etc_to_config_rel(etc_path: &str) -> String {
     format!("etc/{}", etc_path.trim_start_matches("/etc/"))
 }
 
-fn hash_rendered_tree(files: &BTreeMap<String, RenderedFile>) -> Result<String> {
+pub(crate) fn hash_rendered_tree(files: &BTreeMap<String, RenderedFile>) -> Result<String> {
     let entries: Vec<serde_json::Value> = files
         .iter()
         .map(|(path, f)| {

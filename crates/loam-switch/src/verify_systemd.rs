@@ -641,7 +641,9 @@ fn apply_inverse_and_target_edges(
 
     // R2-3: Authenticated initrd KVM probe unit orders After=<ordered_after_service>,
     // causing systemd to record Before=<probe> ONLY on that specific service.
-    if let Some(probe) = trusted_initrd_probe {
+    if let Some(probe) = trusted_initrd_probe
+        && !probe.ordered_after_service.is_empty()
+    {
         let target_svc = canon(&probe.ordered_after_service);
         if let Some(se) = graph.get_mut(&target_svc) {
             se.before.insert(probe.unit_name.clone());
@@ -706,7 +708,10 @@ fn add_unit_kind_defaults(
                 insert_all(&mut out.after, &["time-set.target", "time-sync.target"]);
             }
             if unit.timer_persistent {
-                insert_all(&mut out.after, &["-.mount", "local-fs.target"]);
+                // Systemd 263 timer_add_default_dependencies adds RequiresMountsFor=
+                // for /var/lib/systemd/timers (which resolves to `-.mount` on the root
+                // filesystem), without adding an unconditional `After=local-fs.target`.
+                insert_all(&mut out.after, &["-.mount"]);
             }
             if let Ok(svc) = companion_service_name(&unit.name, ".timer") {
                 out.before.insert(canon(&svc));
@@ -891,6 +896,7 @@ mod tests {
             timer_on_calendar: None,
             timer_on_active_sec: None,
             timer_persistent: false,
+            timer_accuracy_sec: None,
             path_exists: None,
             activation_sources: Vec::new(),
             aliases: Vec::new(),
@@ -1028,6 +1034,7 @@ mod tests {
             unit_name: "loam-m2-boot-probe.service".into(),
             unit_sha256: "a".repeat(64),
             ordered_after_service: "m1-probe.service".into(),
+            wanted_by_basic: false,
         };
         let m2 = UnitsManifest {
             schema: 1,
@@ -1100,5 +1107,32 @@ mod tests {
             .timers_monotonic
             .push(("OnBootUSec".into(), 5_000_000, 0));
         assert!(verify_timer_props(&timer, &extra_trigger, &m2, &vendor).is_err());
+    }
+
+    #[test]
+    fn persistent_timer_defaults_match_systemd_263() {
+        let vendor = VendorUnitsIndex {
+            schema: 1,
+            vendor_unit_names: BTreeSet::from(["timers.target".into()]),
+            allowed_vendor_edges: BTreeSet::from(["timers.target".into()]),
+            vendor_aliases: BTreeMap::new(),
+            generator_allowlist: loam_core::vendor_units::GeneratorAllowlist::default(),
+        };
+        let mut timer = non_service_unit("m2-bundle.timer", ManagedUnitKind::Timer);
+        timer.timer_on_calendar = Some("*-*-* *:*:00/1".into());
+        timer.timer_persistent = true;
+        timer.wanted_by = vec!["timers.target".into()];
+        let manifest = UnitsManifest {
+            schema: 1,
+            units: vec![timer],
+            masks: Vec::new(),
+        };
+        let graph = build_expected_effective_edges(&manifest, &vendor, None);
+        let edges = &graph["m2-bundle.timer"];
+        assert!(edges.after.contains("-.mount"));
+        assert!(edges.after.contains("sysinit.target"));
+        assert!(edges.after.contains("time-set.target"));
+        assert!(edges.after.contains("time-sync.target"));
+        assert!(!edges.after.contains("local-fs.target"));
     }
 }

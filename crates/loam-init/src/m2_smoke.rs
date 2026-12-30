@@ -210,5 +210,6 @@ pub(crate) fn stage_m2_switch_smoke_probe(
         unit_name,
         unit_sha256,
         ordered_after_service: unit_name_probe.to_string(),
+        wanted_by_basic: false,
     })
 }

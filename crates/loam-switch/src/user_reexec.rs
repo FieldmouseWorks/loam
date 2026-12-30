@@ -158,6 +158,7 @@ impl UserManagerReexecDriver for LiveUserReexecDriver {
             mgr.uid,
             self.timeout
         );
+        eprintln!("loam-switch: user_reexec uid={} reexeced", mgr.uid);
         Ok(())
     }
 }
@@ -171,6 +172,7 @@ pub fn reconcile_live_user_managers(
     current_config_mount: &Path,
     managed_etc: &ManagedEtcInventory,
     fault_abort_before_baseline_write: bool,
+    sync_user_conf_scan_dir: Option<&Path>,
     timeout: Duration,
 ) -> Result<UserReexecSummary> {
     let managers = discover_active_user_managers(client)?;
@@ -189,6 +191,7 @@ pub fn reconcile_live_user_managers(
         &managers,
         true,
         fault_abort_before_baseline_write,
+        sync_user_conf_scan_dir,
         &mut driver,
     )
 }
@@ -206,6 +209,7 @@ pub fn reconcile_user_managers_with_driver<D: UserManagerReexecDriver>(
     managers: &[ActiveUserManager],
     require_root_owned: bool,
     fault_abort_before_baseline_write: bool,
+    sync_user_conf_scan_dir: Option<&Path>,
     driver: &mut D,
 ) -> Result<UserReexecSummary> {
     let baseline_dir_fd = open_confined_dir_under(baseline_dir, Path::new(""), true, 0o700)?;
@@ -213,13 +217,14 @@ pub fn reconcile_user_managers_with_driver<D: UserManagerReexecDriver>(
 
     for mgr in managers {
         summary.checked_uids.push(mgr.uid);
-        let fingerprint = fingerprint_user_conf(
+        let fingerprint = fingerprint_user_conf_with_sync(
             fs_root,
             current_config_root,
             managed_etc,
             mgr.user_systemd_dir.as_deref(),
             &mgr.exe,
             require_root_owned,
+            sync_user_conf_scan_dir,
         )?;
         let baseline_name = format!("{}.json", mgr.uid);
         let existing = load_baseline(baseline_dir, &baseline_name, require_root_owned);
@@ -448,6 +453,26 @@ pub fn fingerprint_user_conf(
     exe: &str,
     require_root_owned: bool,
 ) -> Result<String> {
+    fingerprint_user_conf_with_sync(
+        fs_root,
+        current_config_root,
+        managed_etc,
+        user_systemd_dir,
+        exe,
+        require_root_owned,
+        None,
+    )
+}
+
+fn fingerprint_user_conf_with_sync(
+    fs_root: &Path,
+    current_config_root: &Path,
+    managed_etc: &ManagedEtcInventory,
+    user_systemd_dir: Option<&Path>,
+    exe: &str,
+    require_root_owned: bool,
+    sync_user_conf_scan_dir: Option<&Path>,
+) -> Result<String> {
     let mut dirs: Vec<PathBuf> = Vec::with_capacity(5);
     for sys_dir in SYSTEM_USER_CONF_DIRS {
         dirs.push(PathBuf::from(sys_dir));
@@ -468,12 +493,14 @@ pub fn fingerprint_user_conf(
         Path::new("/etc/systemd"),
         require_root_owned,
         true,
+        None,
         &mut total_bytes,
         &mut records,
     )?;
 
     // Pass 2: Inspect all remaining (untrusted) entries using the remaining aggregate budget.
     for dir_abs in dirs {
+        let sync_here = sync_user_conf_scan_dir.filter(|target| *target == dir_abs.as_path());
         scan_user_conf_dir(
             fs_root,
             current_config_root,
@@ -481,6 +508,7 @@ pub fn fingerprint_user_conf(
             &dir_abs,
             require_root_owned,
             false,
+            sync_here,
             &mut total_bytes,
             &mut records,
         )?;
@@ -502,6 +530,7 @@ fn scan_user_conf_dir(
     dir_abs: &Path,
     require_root_owned: bool,
     managed_only: bool,
+    sync_barrier_dir: Option<&Path>,
     total_bytes: &mut u64,
     records: &mut BTreeMap<String, String>,
 ) -> Result<()> {
@@ -537,6 +566,25 @@ fn scan_user_conf_dir(
     let dropin_abs = dir_abs.join("user.conf.d");
     let mut names = list_dir_entry_names_capped(dropin_fd.as_fd(), MAX_ENTRIES_PER_DIR)?;
     names.sort();
+    // Suite-only E6d mid-scan barrier (`R2-7`): only active when explicitly armed
+    // via `TestFaultConfig` inside a trusted probe initrd; pauses AFTER listing
+    // `user.conf.d` entries and BEFORE inspecting them so the guest test replaces
+    // `30-race.conf` strictly inside the live scan boundary.
+    if sync_barrier_dir.is_some() {
+        let _ = write_atomic_durable_under(
+            Path::new(RUN_LOAM_DIR),
+            Path::new("e6d-scan-entered"),
+            dropin_abs.to_string_lossy().as_bytes(),
+            0o644,
+        );
+        let wait_end = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < wait_end {
+            if Path::new("/run/loam/e6d-race-done").is_file() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     for name in names {
         let key = format!("{dir_label}/user.conf.d/{name}");
         if records.contains_key(&key) {
@@ -936,6 +984,7 @@ mod tests {
             &mgrs,
             false,
             fault_abort,
+            None,
             driver,
         )
     }

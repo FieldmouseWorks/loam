@@ -30,8 +30,8 @@ use crate::error::{SwitchError, SwitchExit, SwitchResult};
 use crate::held::{WaitedJob, wait_for_jobs};
 use crate::reconcile::compute_post_reload_actions;
 use crate::recovery::{
-    claim_retiring_under_lock, drain_terminal_tx_outside_locks, finish_pre_pub_retirement,
-    has_lingering_terminal_tx_artifacts, load_authorized_from_persist,
+    abort_failed_arming, claim_retiring_under_lock, drain_terminal_tx_outside_locks,
+    finish_pre_pub_retirement, has_lingering_terminal_tx_artifacts, load_authorized_from_persist,
     reconcile_confirmed_tx_under_locks, stop_tx_timers,
 };
 use crate::stage::{
@@ -121,7 +121,11 @@ pub fn run_switch(
 
     let mut client = SystemdClient::connect_resilient(Duration::from_secs(10))
         .map_err(|e| SwitchError::operational(format!("connecting systemd D-Bus: {e:#}")))?;
-    let (obs_rev_usec, obs_esc_usec) = match arm_safety_timers(&mut client, &state) {
+    let (obs_rev_usec, obs_esc_usec) = match arm_safety_timers(
+        &mut client,
+        &state,
+        anchor.boot_ctx.trusted_initrd_probe.is_some(),
+    ) {
         Ok(pair) => pair,
         Err(err) => {
             abort_failed_arming(&anchor.live_kboot, &tx_id);
@@ -762,7 +766,11 @@ fn compute_tx_unit_sets(
     Ok((affected, cand_only))
 }
 
-fn arm_safety_timers(client: &mut SystemdClient, state: &TxState) -> SwitchResult<(u64, u64)> {
+fn arm_safety_timers(
+    client: &mut SystemdClient,
+    state: &TxState,
+    has_probe: bool,
+) -> SwitchResult<(u64, u64)> {
     client
         .subscribe()
         .map_err(|e| SwitchError::operational(format!("subscribing JobRemoved: {e:#}")))?;
@@ -776,6 +784,7 @@ fn arm_safety_timers(client: &mut SystemdClient, state: &TxState) -> SwitchResul
         state.deadlines.escalation_deadline_mono_ms,
         15_000_000,
     )?;
+    crate::state::apply_arming_fault_hook(has_probe, crate::state::ArmingFaultStage::AfterEscTimer);
 
     let rev_timer = format!("loam-revert@{}.timer", state.tx_id);
     let rev_svc = format!("loam-revert@{}.service", state.tx_id);
@@ -786,6 +795,7 @@ fn arm_safety_timers(client: &mut SystemdClient, state: &TxState) -> SwitchResul
         state.deadlines.revert_deadline_mono_ms,
         10_000_000,
     )?;
+    crate::state::apply_arming_fault_hook(has_probe, crate::state::ArmingFaultStage::AfterRevTimer);
 
     if obs_rev_usec + 5_000_000 > obs_esc_usec {
         return Err(SwitchError::operational(format!(
@@ -981,19 +991,6 @@ fn start_and_wait_activate_unit(
     Ok(())
 }
 
-fn abort_failed_arming(live_kboot: &str, tx_id: &str) {
-    if let Ok(_sw_lock) = acquire_switch_lock(LOCK_TIMEOUT)
-        && let Ok(Some(mut st)) = load_tx_state(Path::new(TX_DIR), true)
-        && st.kernel_boot_id == live_kboot
-        && st.tx_id == tx_id
-        && st.state.is_pre_publication()
-        && let Ok(now) = monotonic_now_ms()
-    {
-        let _ = claim_retiring_under_lock(&mut st, now);
-    }
-    let _ = finish_pre_pub_retirement(tx_id, live_kboot);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1035,6 +1032,7 @@ mod tests {
             timer_on_calendar: None,
             timer_on_active_sec: None,
             timer_persistent: false,
+            timer_accuracy_sec: None,
             path_exists: None,
             activation_sources: Vec::new(),
             aliases: Vec::new(),

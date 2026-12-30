@@ -339,6 +339,7 @@ pub fn pack_builder_assets(
 /// ONLY the Ed25519 public key, independent `TrustExpectation`, and the exact
 /// kernel module dependency closure derived from finalized `modules.dep`
 /// (zero private keys, zero `e2fsprogs`, zero `loam-agent`, zero config bytes).
+#[allow(clippy::too_many_arguments)]
 pub fn pack_tier3_assets(
     cache: &VerifiedCache,
     loam_init_bin: &Path,
@@ -346,6 +347,7 @@ pub fn pack_tier3_assets(
     expectation: &TrustExpectation,
     resolved_modules: &[String],
     e1_probe_harness: Option<(&[u8], &str)>,
+    allow_m2_fault_probes: bool,
     out_dir: &Path,
 ) -> Result<PackedSingleInitrd> {
     ensure!(
@@ -406,6 +408,13 @@ pub fn pack_tier3_assets(
             "etc/loam/e1/e1-toolchain.txt",
             0o444,
             toolchain.as_bytes().to_vec(),
+        )?;
+    }
+    if allow_m2_fault_probes {
+        cpio.add_file(
+            "etc/loam/m2/fault-suite-enabled",
+            0o444,
+            b"m2-fault-suite-enabled\n".to_vec(),
         )?;
     }
 

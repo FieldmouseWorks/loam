@@ -406,9 +406,14 @@ fn scan_run_systemd_system(opts: &ScanOptions<'_>) -> Result<()> {
             probe.unit_name
         );
         allowed_files.insert(probe.unit_name.clone(), probe.unit_sha256.clone());
-        allowed_dirs.insert("multi-user.target.wants".to_string());
+        let wants_dir = if probe.wanted_by_basic {
+            "basic.target.wants"
+        } else {
+            "multi-user.target.wants"
+        };
+        allowed_dirs.insert(wants_dir.to_string());
         allowed_symlinks.insert(
-            format!("multi-user.target.wants/{}", probe.unit_name),
+            format!("{wants_dir}/{}", probe.unit_name),
             format!("../{}", probe.unit_name),
         );
     }

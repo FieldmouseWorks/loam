@@ -159,6 +159,11 @@ pub(crate) fn drain_pre_pub_tx_outside_locks(tx_id: &str) {
 /// `done/<tx_id>.json` (`AbortedPrePublish`), and saves `state.json`.
 pub(crate) fn finish_pre_pub_retirement(tx_id: &str, live_kboot: &str) -> Result<()> {
     drain_pre_pub_tx_outside_locks(tx_id);
+    let has_probe =
+        load_trusted_anchor_raw().is_ok_and(|a| a.boot_ctx.trusted_initrd_probe.is_some());
+    if load_test_fault_config(has_probe).crash_retiring_after_drain {
+        crate::state::trigger_self_sigkill();
+    }
     let _sw_lock = acquire_switch_lock(LOCK_TIMEOUT)
         .context("acquiring switch.lock to finalize pre-publication retirement")?;
     let Some(mut state) = load_tx_state(Path::new(TX_DIR), true)? else {
@@ -178,6 +183,20 @@ pub(crate) fn finish_pre_pub_retirement(tx_id: &str, live_kboot: &str) -> Result
         save_tx_state(Path::new(TX_DIR), &state)?;
     }
     Ok(())
+}
+
+/// Retires an unpublished transaction whose safety-timer arming failed.
+pub(crate) fn abort_failed_arming(live_kboot: &str, tx_id: &str) {
+    if let Ok(_sw_lock) = acquire_switch_lock(LOCK_TIMEOUT)
+        && let Ok(Some(mut st)) = load_tx_state(Path::new(TX_DIR), true)
+        && st.kernel_boot_id == live_kboot
+        && st.tx_id == tx_id
+        && st.state.is_pre_publication()
+        && let Ok(now) = monotonic_now_ms()
+    {
+        let _ = claim_retiring_under_lock(&mut st, now);
+    }
+    let _ = finish_pre_pub_retirement(tx_id, live_kboot);
 }
 
 /// Marks a pre-publication transaction as `Retiring` owned by the current
@@ -448,13 +467,6 @@ pub fn run_internal_revert(tx_id: &str) -> Result<()> {
         return Ok(());
     }
 
-    let faults = load_test_fault_config(anchor.boot_ctx.trusted_initrd_probe.is_some());
-    if let Some(stall_secs) = faults.pre_lock_stall_revert_secs {
-        // Test-only M2-E4b hook: stall BEFORE acquiring locks so the independent
-        // pre-armed `loam-revert-escalate@<tx>.timer` wins cleanly!
-        thread::sleep(Duration::from_secs(stall_secs));
-    }
-
     let persist_root = Path::new(
         anchor
             .boot_ctx
@@ -462,6 +474,24 @@ pub fn run_internal_revert(tx_id: &str) -> Result<()> {
             .as_deref()
             .context("boot-context missing persist_root")?,
     );
+    let faults = load_test_fault_config(anchor.boot_ctx.trusted_initrd_probe.is_some());
+    if let Some(stall_secs) = faults.pre_lock_stall_revert_secs {
+        // Test-only M2-E4b hook: durably record monotonic stall entry BEFORE
+        // sleeping so the host proves the abort entered pre-lock stall (~2s)
+        // and independent escalation fired cleanly (~30s) (`S10`).
+        let _ = append_escalation_trace(
+            persist_root,
+            &EscalationTraceEntry {
+                event: "revert_pre_lock_stall_entered",
+                source: "revert_callback",
+                tx_id,
+                kernel_boot_id: &anchor.live_kboot,
+                mono_ms: monotonic_now_ms().unwrap_or(0),
+                detail: "fault-injected pre-lock revert stall entered",
+            },
+        );
+        thread::sleep(Duration::from_secs(stall_secs));
+    }
     match plan_revert_under_locks(&anchor, persist_root, tx_id)? {
         RevertPlan::Noop => Ok(()),
         RevertPlan::StopTimersOnly => {
@@ -576,6 +606,10 @@ fn execute_fence_and_revert(
             );
         }
     };
+    eprintln!(
+        "loam-switch: internal-revert tx={tx_id} transport={}",
+        client.transport().as_str()
+    );
 
     // 1. Recursive cgroup v2 writer fencing (`I5`).
     if let Err(err) = fence_activation_writer(&mut client, &state, faults) {
@@ -586,6 +620,7 @@ fn execute_fence_and_revert(
                 source: "fence_failure",
                 tx_id: &tx_id,
                 kernel_boot_id: &anchor.live_kboot,
+                mono_ms: monotonic_now_ms().unwrap_or(0),
                 detail: &format!("{err:#}"),
             },
         );
@@ -598,14 +633,14 @@ fn execute_fence_and_revert(
         );
     }
 
-    // 2. Claim `Fencing -> Reverting` under switch.lock (abort if RebootEscalation claimed).
+    // 2. Claim `Fencing -> Reverting` under switch.lock (abort unless still Fencing).
     {
         let _sw_lock = acquire_switch_lock(LOCK_TIMEOUT)?;
         let mut cur = load_tx_state(Path::new(TX_DIR), true)?
             .context("missing tx state.json before Reverting")?;
         if cur.kernel_boot_id != anchor.live_kboot
             || cur.tx_id != tx_id
-            || cur.state == TxPhase::RebootEscalation
+            || cur.state != TxPhase::Fencing
         {
             return Ok(());
         }
@@ -653,29 +688,39 @@ fn execute_fence_and_revert(
     }
 
     // 4. Mark `PreviousConfirmed` + lock-independent `done/<tx_id>.json`.
-    {
-        let _sw_lock = acquire_switch_lock(LOCK_TIMEOUT)?;
-        let mut cur = load_tx_state(Path::new(TX_DIR), true)?
-            .context("missing tx state.json after revert convergence")?;
-        if cur.kernel_boot_id != anchor.live_kboot
-            || cur.tx_id != tx_id
-            || cur.state == TxPhase::RebootEscalation
-        {
-            return Ok(());
-        }
-        write_done_marker(
-            Path::new(TX_DIR),
-            &tx_id,
-            &anchor.live_kboot,
-            TxPhase::PreviousConfirmed,
-        )?;
-        cur.transition_to(TxPhase::PreviousConfirmed)?;
-        save_tx_state(Path::new(TX_DIR), &cur)?;
+    // S3: Only disarm timers, remove GC pin, and delete `/etc` journal if we
+    // actually committed `PreviousConfirmed` (never when RebootEscalation won
+    // or another transaction superseded this tx_id).
+    if finalize_previous_confirmed(anchor, &tx_id)? {
+        stop_tx_timers(&mut client, &tx_id);
+        let _ = fs::remove_dir_all(Path::new(ETC_STATE_DIR).join(format!("tx-{tx_id}")));
     }
-
-    stop_tx_timers(&mut client, &tx_id);
-    let _ = fs::remove_dir_all(Path::new(ETC_STATE_DIR).join(format!("tx-{tx_id}")));
     Ok(())
+}
+
+fn finalize_previous_confirmed(anchor: &TrustedAnchor, tx_id: &str) -> Result<bool> {
+    let _sw_lock = acquire_switch_lock(LOCK_TIMEOUT)?;
+    finalize_previous_confirmed_in_dir(Path::new(TX_DIR), &anchor.live_kboot, tx_id, true)
+}
+
+fn finalize_previous_confirmed_in_dir(
+    tx_dir: &Path,
+    live_kboot: &str,
+    tx_id: &str,
+    require_root_owned: bool,
+) -> Result<bool> {
+    let mut cur = load_tx_state(tx_dir, require_root_owned)?
+        .context("missing tx state.json after revert convergence")?;
+    // R2-1 / §6.3: Only finalize `PreviousConfirmed` when this exact tx is
+    // still in `Reverting` under switch.lock (rejecting `RebootEscalation`,
+    // `Fencing` from a concurrent revert, and any terminal or superseded phase).
+    if cur.kernel_boot_id != live_kboot || cur.tx_id != tx_id || cur.state != TxPhase::Reverting {
+        return Ok(false);
+    }
+    write_done_marker(tx_dir, tx_id, live_kboot, TxPhase::PreviousConfirmed)?;
+    cur.transition_to(TxPhase::PreviousConfirmed)?;
+    save_tx_state(tx_dir, &cur)?;
+    Ok(true)
 }
 
 /// Fences `loam-switch-activate@<tx_id>.service` until:
@@ -954,5 +999,145 @@ mod tests {
         ));
         st.published_reached = true;
         assert!(!is_clean_armed_abort(&st, Some(&prev_cur), false));
+    }
+
+    struct OwnedTestDir(PathBuf);
+    impl Drop for OwnedTestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn alloc_exclusive_test_dir(prefix: &str) -> OwnedTestDir {
+        use std::os::fd::AsFd;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use loam_core::durable::open_confined_dir_under;
+        use rustix::fs::{Mode, mkdirat};
+        use rustix::io::Errno;
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        // R2-2: Open parent directory strictly confined without following symlinks
+        // (`open_confined_dir_under`) and create an exclusive child with `mkdirat`.
+        // Restrict the workspace target fallback strictly to explicit CI hosts so
+        // dev hosts like `remi` never silently leave `/data/scratch/loam-m1`.
+        let is_ci =
+            std::env::var_os("CI").is_some() || std::env::var_os("GITHUB_ACTIONS").is_some();
+        let (root, rel) = if is_ci && !Path::new("/data/scratch/loam-m1").is_dir() {
+            (
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"),
+                PathBuf::from("loam-switch-test-tmp"),
+            )
+        } else {
+            (
+                PathBuf::from("/data/scratch/loam-m1"),
+                PathBuf::from("unit-tests"),
+            )
+        };
+        let parent_fd = open_confined_dir_under(&root, &rel, true, 0o700)
+            .expect("opening confined test parent dir without following symlinks");
+        let base = root.join(&rel);
+        for _ in 0..32 {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let leaf = format!("{prefix}-{}-{nanos}-{n}", std::process::id());
+            match mkdirat(parent_fd.as_fd(), leaf.as_str(), Mode::from_raw_mode(0o700)) {
+                Ok(()) => return OwnedTestDir(base.join(leaf)),
+                Err(Errno::EXIST) => continue,
+                Err(e) => panic!("mkdirat exclusive test dir failed: {e}"),
+            }
+        }
+        panic!(
+            "failed to allocate exclusive test dir under {}",
+            base.display()
+        );
+    }
+
+    #[test]
+    fn finalize_previous_confirmed_requires_reverting_phase_and_skips_stale_states() {
+        use std::collections::BTreeSet;
+
+        let owned = alloc_exclusive_test_dir("fin-prev");
+        let dir = &owned.0;
+
+        let kboot = "11111111-2222-3333-4444-555555555555";
+        let tx = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut st = TxState {
+            schema: crate::state::TX_STATE_SCHEMA,
+            tx_id: tx.into(),
+            kernel_boot_id: kboot.into(),
+            boot_id: format!("sha256:{}", "a".repeat(64)),
+            state: TxPhase::RebootEscalation,
+            authorized_revision: 1,
+            allow_downgrade: false,
+            policy_only: false,
+            owner_pid: std::process::id(),
+            owner_start_time_ticks: 1,
+            owner_started_mono_ms: 1_000,
+            retirer_pid: None,
+            retirer_start_time_ticks: None,
+            retiring_started_mono_ms: None,
+            deadlines: crate::state::TxDeadlines::compute(60, 1_000).unwrap(),
+            observed_revert_elapse_usec: None,
+            observed_escalation_elapse_usec: None,
+            prev_seed_sha256: "b".repeat(64),
+            cand_seed_sha256: "c".repeat(64),
+            expected_cgroup: format!("/system.slice/loam-switch-activate@{tx}.service"),
+            published_reached: true,
+            pre_activation_running_jobs: None,
+            intended_actions: Vec::new(),
+            affected_units: BTreeSet::new(),
+            candidate_only_units: BTreeSet::new(),
+            newly_enabled_inactive_units: BTreeSet::new(),
+            submitted_jobs: Vec::new(),
+            last_error: None,
+        };
+
+        // S3 & R2-1: Reject every non-Reverting phase (RebootEscalation, Fencing,
+        // PendingConfirmation, and all terminal phases) without writing a done
+        // marker or mutating state.json.
+        for stale_phase in [
+            TxPhase::RebootEscalation,
+            TxPhase::Fencing,
+            TxPhase::PendingConfirmation,
+            TxPhase::Confirmed,
+            TxPhase::PreviousConfirmed,
+            TxPhase::AbortedPrePublish,
+        ] {
+            st.state = stale_phase;
+            save_tx_state(dir, &st).unwrap();
+            assert!(
+                !finalize_previous_confirmed_in_dir(dir, kboot, tx, false).unwrap(),
+                "expected Ok(false) for stale phase {stale_phase:?}"
+            );
+            assert!(
+                read_done_marker(dir, tx, false).unwrap().is_none(),
+                "stale phase {stale_phase:?} must not write done marker"
+            );
+            assert_eq!(
+                load_tx_state(dir, false).unwrap().unwrap().state,
+                stale_phase
+            );
+        }
+
+        // Positive control: Reverting commits PreviousConfirmed and returns Ok(true).
+        st.state = TxPhase::Reverting;
+        save_tx_state(dir, &st).unwrap();
+        assert!(finalize_previous_confirmed_in_dir(dir, kboot, tx, false).unwrap());
+        assert_eq!(
+            load_tx_state(dir, false).unwrap().unwrap().state,
+            TxPhase::PreviousConfirmed
+        );
+        assert_eq!(
+            read_done_marker(dir, tx, false)
+                .unwrap()
+                .unwrap()
+                .terminal_state,
+            TxPhase::PreviousConfirmed
+        );
     }
 }

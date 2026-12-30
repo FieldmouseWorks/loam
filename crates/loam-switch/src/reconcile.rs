@@ -189,6 +189,24 @@ pub fn run_shared_convergence(
 
     // 5. Crash-safe `O_PATH` user_reexec across active `user@<uid>.service` managers.
     //    Pass concrete verified `to_gen.config_mount` (S7) and keep fault hook forward-only (S17).
+    run_user_reexec_phase(
+        client,
+        direction,
+        deadline_mono_ms,
+        &to_gen.config_mount,
+        &managed_etc,
+        faults,
+    )
+}
+
+fn run_user_reexec_phase(
+    client: &mut SystemdClient,
+    direction: ConvergeDirection,
+    deadline_mono_ms: u64,
+    config_mount: &Path,
+    managed_etc: &loam_core::etc_reconcile::ManagedEtcInventory,
+    faults: &TestFaultConfig,
+) -> Result<()> {
     check_deadline(direction, deadline_mono_ms, "user_reexec")?;
     let rem_ms = deadline_mono_ms
         .saturating_sub(monotonic_now_ms()?)
@@ -196,11 +214,15 @@ pub fn run_shared_convergence(
     let u_timeout = Duration::from_millis(rem_ms.min(10_000));
     let crash_user_reexec =
         direction == ConvergeDirection::Forward && faults.crash_after_user_reexec_unlink;
+    let sync_user_conf_dir = (direction == ConvergeDirection::Forward)
+        .then(|| faults.sync_user_conf_scan_dir.as_deref().map(Path::new))
+        .flatten();
     let _summary = reconcile_live_user_managers(
         client,
-        &to_gen.config_mount,
-        &managed_etc,
+        config_mount,
+        managed_etc,
         crash_user_reexec,
+        sync_user_conf_dir,
         u_timeout,
     )?;
     Ok(())
@@ -850,21 +872,33 @@ fn converge_post_reload_units(
     let mut waited_jobs: BTreeMap<u32, WaitedJob> = BTreeMap::new();
     for act in &actions {
         check_deadline(direction, deadline_mono_ms, "submit_unit_job")?;
+        // Reset start-limit / failed counters before intentional convergence
+        // restarts so rapid switch/revert cycles cannot trip systemd's default
+        // 5-in-10s DefaultStartLimitBurst and block recovery.
+        let _ = client.reset_failed_unit(&act.unit);
         // S1: Use ONE single pre-submission InvocationID snapshot for BOTH
         // submission disconnect reconciliation AND `WaitedJob` lost-signal checks!
         let (job_opt, before_inv) = match act.action.as_str() {
             "restart" => client.restart_unit(&act.unit, "replace")?,
             _ => client.start_unit(&act.unit, "replace")?,
         };
-        // Test-only M2-E5b fault hook: die immediately AFTER PID 1 accepts
-        // StartUnit and BEFORE recording `job_id` into state.json!
+        // Test-only M2-E5b fault hook: die via SIGKILL immediately AFTER PID 1
+        // accepts StartUnit and BEFORE recording `job_id` into state.json!
         if direction == ConvergeDirection::Forward
             && faults
                 .kill_activate_after_start_before_record_unit
                 .as_deref()
                 == Some(act.unit.as_str())
         {
-            std::process::abort();
+            let jid = job_opt.context(
+                "test-fault kill_activate_after_start_before_record_unit expected accepted job_id",
+            )?;
+            eprintln!(
+                "loam-switch: test-fault sigkill after StartUnit({}) job_id={} before state record",
+                act.unit, jid
+            );
+            std::thread::sleep(Duration::from_millis(300));
+            crate::state::trigger_self_sigkill();
         }
         let waited = WaitedJob::with_before_invocation(&act.unit, &act.action, before_inv);
         if let Some(job_id) = job_opt {
@@ -878,6 +912,12 @@ fn converge_post_reload_units(
             })?;
             tx_state.submitted_jobs.push(rec);
             waited_jobs.insert(job_id, waited);
+            if direction == ConvergeDirection::Forward
+                && faults.kill_dbus_broker_during_converge_unit.as_deref()
+                    == Some(act.unit.as_str())
+            {
+                crate::state::spawn_broker_kill_for_test(act.unit.clone(), job_id);
+            }
         } else {
             // Reconciled disconnect where PID 1 already completed the unit action:
             // verify the unit ran a new invocation and did not fast-fail (S1/S2).
@@ -974,6 +1014,7 @@ mod tests {
             timer_on_calendar: None,
             timer_on_active_sec: None,
             timer_persistent: false,
+            timer_accuracy_sec: None,
             path_exists: None,
             activation_sources: Vec::new(),
             aliases: Vec::new(),

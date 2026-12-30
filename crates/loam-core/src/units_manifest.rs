@@ -185,6 +185,8 @@ pub struct ManagedUnitEntry {
     #[serde(default)]
     pub timer_persistent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timer_accuracy_sec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_exists: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub activation_sources: Vec<String>,
@@ -477,6 +479,10 @@ fn validate_unit_kind_fields(unit: &ManagedUnitEntry) -> Result<()> {
         parse_systemd_timespan_usec(act)
             .with_context(|| format!("unit '{}' OnActiveSec", unit.name))?;
     }
+    if let Some(acc) = &unit.timer_accuracy_sec {
+        parse_systemd_timespan_usec(acc)
+            .with_context(|| format!("unit '{}' AccuracySec", unit.name))?;
+    }
     if unit.kind == ManagedUnitKind::Timer && !unit.inert {
         ensure!(
             unit.timer_on_calendar.is_some() || unit.timer_on_active_sec.is_some(),
@@ -757,6 +763,9 @@ fn render_single_unit_file(
             if unit.timer_persistent {
                 out.push_str("Persistent=true\n");
             }
+            if let Some(acc) = &unit.timer_accuracy_sec {
+                out.push_str(&format!("AccuracySec={acc}\n"));
+            }
         }
         ManagedUnitKind::Path => {
             out.push_str("\n[Path]\n");
@@ -951,6 +960,7 @@ mod tests {
             timer_on_calendar: None,
             timer_on_active_sec: None,
             timer_persistent: false,
+            timer_accuracy_sec: None,
             path_exists: None,
             activation_sources: Vec::new(),
             aliases: Vec::new(),

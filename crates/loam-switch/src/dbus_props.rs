@@ -92,6 +92,8 @@ pub struct ServiceProperties {
     pub main_pid: u32,
     pub control_group: String,
     pub result: String,
+    pub exec_main_code: i32,
+    pub exec_main_status: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,6 +247,8 @@ pub(crate) fn decode_service_properties(
         main_pid: prop_u32_opt(props, "MainPID")?,
         control_group: prop_string_opt(props, "ControlGroup")?,
         result: prop_string_opt(props, "Result")?,
+        exec_main_code: prop_i32_opt(props, "ExecMainCode")?,
+        exec_main_status: prop_i32_opt(props, "ExecMainStatus")?,
     })
 }
 
@@ -324,6 +328,18 @@ fn prop_u32_opt(map: &HashMap<String, OwnedValue>, key: &str) -> Result<u32> {
         .context("cloning property value")?
         .try_into()
         .map_err(|e| anyhow!("property '{key}' is not a u32: {e}"))?;
+    Ok(v)
+}
+
+fn prop_i32_opt(map: &HashMap<String, OwnedValue>, key: &str) -> Result<i32> {
+    let Some(val) = map.get(key) else {
+        return Ok(0);
+    };
+    let v: i32 = val
+        .try_clone()
+        .context("cloning property value")?
+        .try_into()
+        .map_err(|e| anyhow!("property '{key}' is not an i32: {e}"))?;
     Ok(v)
 }
 

@@ -16,6 +16,7 @@ use crate::etc_reconcile::{
     ETC_OPS_SCHEMA, EtcManifest, EtcTxOpsJournal, InodeIdentity, MANAGED_ETC_FILENAME,
     MANAGED_ETC_SCHEMA, ManagedEtcInventory, ManagedEtcRecord,
 };
+use crate::etc_reconcile_crash::etc_crash_point;
 use crate::jcs::{reject_duplicate_json_keys, to_jcs_bytes};
 use crate::seed::sha256_hex;
 use crate::units_manifest::validate_live_etc_rel_path;
@@ -126,17 +127,20 @@ pub(crate) fn save_managed_etc_inventory_impl(
     state_dir: &Path,
     inv: &ManagedEtcInventory,
 ) -> Result<()> {
+    etc_crash_point("before_save_managed_etc_inventory")?;
     write_atomic_durable_under(
         state_dir,
         Path::new(MANAGED_ETC_FILENAME),
         &to_jcs_bytes(inv)?,
         0o600,
-    )
+    )?;
+    etc_crash_point("after_save_managed_etc_inventory")
 }
 
 pub(crate) fn save_tx_ops_journal(state_dir: &Path, journal: &EtcTxOpsJournal) -> Result<()> {
     let rel = PathBuf::from(format!("tx-{}", journal.tx_id)).join("ops.json");
-    write_atomic_durable_under(state_dir, &rel, &to_jcs_bytes(journal)?, 0o600)
+    write_atomic_durable_under(state_dir, &rel, &to_jcs_bytes(journal)?, 0o600)?;
+    etc_crash_point("after_save_tx_ops_journal")
 }
 
 pub(crate) fn load_tx_ops_journal(state_dir: &Path, tx_id: &str) -> Result<EtcTxOpsJournal> {
@@ -514,6 +518,7 @@ fn open_or_stage_publish_dir(
         mkdirat(trash_fd, stage_slot, Mode::from_raw_mode(0o755))
             .with_context(|| format!("staging dir '{stage_slot}' for /etc/{cur_rel_str}"))?;
         fsync(trash_fd)?;
+        etc_crash_point("dir_stage_after_mkdir")?;
         let inode = lstat_inode_in_dir(trash_fd, stage_slot)?
             .with_context(|| format!("lstat staged dir '{stage_slot}'"))?;
         journal.owned_dirs.insert(cur_rel_str.to_string(), inode);
@@ -524,6 +529,7 @@ fn open_or_stage_publish_dir(
         Ok(()) => {
             fsync(parent_fd)?;
             fsync(trash_fd)?;
+            etc_crash_point("dir_stage_after_publish_rename")?;
         }
         Err(Errno::EXIST) => {
             // Concurrent creation won; discard our staged dir and do NOT claim ownership.
@@ -594,7 +600,7 @@ fn restore_displaced_dir_slot(
             "E_UNMANAGED_ETC_COLLISION: {reason} and fsync after restoring trash slot '{slot}' to /etc/{parent_key} failed"
         )
     })?;
-    Ok(())
+    etc_crash_point("restore_displaced_dir_after_rename")
 }
 
 /// Removes empty ancestor directories of `/etc/{rel}` ONLY when each directory
@@ -727,6 +733,7 @@ fn prune_single_owned_parent(
         Ok(()) => {
             fsync(grand_fd.as_fd())?;
             fsync(trash_fd)?;
+            etc_crash_point("prune_dir_after_displace")?;
         }
         Err(Errno::NOENT) => return Ok(true),
         Err(e) => {
@@ -763,6 +770,7 @@ fn finish_unlinking_displaced_dir(
         Ok(()) => {
             fsync(trash_fd)?;
             fsync(grand_fd)?;
+            etc_crash_point("prune_dir_after_rmdir")?;
             Ok(true)
         }
         Err(Errno::NOTEMPTY | Errno::EXIST) => {
@@ -845,6 +853,7 @@ pub(crate) fn reconcile_trash_displacement_slot(
         unlinkat(trash_fd, slot_name, AtFlags::empty())
             .with_context(|| format!("unlinking verified displaced trash entry '{slot_name}'"))?;
         fsync(trash_fd)?;
+        etc_crash_point("reconcile_trash_after_unlink_owned")?;
         return Ok(true);
     }
     renameat_with(trash_fd, slot_name, parent_fd, leaf, RenameFlags::NOREPLACE).with_context(
@@ -873,6 +882,7 @@ pub(crate) fn ensure_reverse_staged_symlink(
     symlinkat(target, trash_fd, rev_stage_name)
         .with_context(|| format!("staging restored symlink '{rev_stage_name}' -> '{target}'"))?;
     fsync(trash_fd)?;
+    etc_crash_point("rev_stage_after_symlink")?;
     let inode = lstat_inode_in_dir(trash_fd, rev_stage_name)?
         .with_context(|| format!("lstat staged restored symlink '{rev_stage_name}'"))?;
     journal.ops[idx].reverse_stage_inode = Some(inode);
@@ -880,7 +890,10 @@ pub(crate) fn ensure_reverse_staged_symlink(
     Ok(inode)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ensure_staged_symlink(
+    parent_fd: BorrowedFd<'_>,
+    leaf: &str,
     trash_fd: BorrowedFd<'_>,
     stage_name: &str,
     target: &str,
@@ -888,13 +901,17 @@ pub(crate) fn ensure_staged_symlink(
     idx: usize,
     state_dir: &Path,
 ) -> Result<InodeIdentity> {
-    if let Some(inode) = journal.ops[idx].stage_inode {
+    if let Some(inode) = journal.ops[idx].stage_inode
+        && (matches_symlink_identity(trash_fd, stage_name, target, inode)?
+            || matches_symlink_identity(parent_fd, leaf, target, inode)?)
+    {
         return Ok(inode);
     }
     let _ = unlinkat(trash_fd, stage_name, AtFlags::empty());
     symlinkat(target, trash_fd, stage_name)
         .with_context(|| format!("staging symlink '{stage_name}' -> '{target}'"))?;
     fsync(trash_fd)?;
+    etc_crash_point("fwd_stage_after_symlink")?;
     let inode = lstat_inode_in_dir(trash_fd, stage_name)?
         .with_context(|| format!("lstat staged symlink '{stage_name}'"))?;
     journal.ops[idx].stage_inode = Some(inode);
@@ -916,6 +933,7 @@ pub(crate) fn displace_and_validate_owned(
             Ok(()) => {
                 fsync(parent_fd)?;
                 fsync(trash_fd)?;
+                etc_crash_point("displace_after_rename")?;
             }
             Err(Errno::NOENT) => return Ok(()),
             Err(e) => {
