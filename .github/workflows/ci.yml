@@ -1,0 +1,94 @@
+# Native Cargo CI for loam: formats, lints, tests, validates fixtures, and
+# attests passing runs via Conary's reusable OIDC attestation workflow.
+name: ci
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ format('{0} {1}', github.workflow, (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  changes:
+    if: github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ci: ${{ steps.filter.outputs.ci }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "ci=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git rev-parse --verify -q HEAD^2 >/dev/null || ! files=$(git diff --name-only --no-renames HEAD^1 HEAD) || [ -z "$files" ]; then
+            echo "Could not determine changed files; treating as ci change."
+            echo "ci=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ci=false
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            case "$f" in
+              .github/*)
+                ci=true
+                ;;
+            esac
+          done <<< "$files"
+          echo "ci=$ci" >> "$GITHUB_OUTPUT"
+          echo "Changed files:"
+          echo "$files"
+          echo "Selected: ci=$ci"
+
+  cargo:
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run tests
+        run: cargo test --workspace --locked
+      - name: Validate M1 host fixture
+        run: cargo run --locked -p loam -- check fixtures/m1-host.toml --json
+
+  attest:
+    needs: [changes, cargo]
+    if: always() && needs.cargo.result == 'success' && (github.event_name != 'pull_request' || (needs.changes.outputs.ci != 'true' && github.event.pull_request.head.repo.full_name == github.repository))
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: FieldmouseWorks/Conary/.github/workflows/attest.yml@d757a98cd7eb14acb8cfbe59dcbc925824407fa3
+    with:
+      jobs: ${{ toJSON(needs) }}

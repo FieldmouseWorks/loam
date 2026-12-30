@@ -1,0 +1,16 @@
+{
+  "r2": [
+    "^crates/loam-init/",
+    "^rust-toolchain\\.toml$",
+    "^docs/CANON\\.md$"
+  ],
+  "docs": [
+    "^docs/",
+    "\\.md$",
+    "^LICENSE$"
+  ],
+  "notDocs": [
+    "^docs/CANON\\.md$"
+  ],
+  "live": false
+}
