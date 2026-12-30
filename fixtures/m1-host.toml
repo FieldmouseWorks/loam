@@ -1,0 +1,86 @@
+schema = 1
+
+[host]
+name = "m1-lab"
+target = "x86_64-linux-gnu"
+timezone = "UTC"
+machine_id = "0123456789abcdef0123456789abcdef"
+
+[base]
+distribution = "arch"
+kernel_package = "linux-lts"
+vendor_units_baseline = "vendor-units.lock.toml"
+packages = [
+  "base",
+  "linux-lts",
+  "systemd",
+  "git",
+  "gcc",
+  "glibc",
+  "pkgconf",
+  "ca-certificates",
+]
+
+[deploy]
+confirm_seconds = 600
+
+[accounts.groups]
+dev = 1001
+actions-ci = 2001
+lok-ci = 2002
+miracraft-ci = 2003
+career-ci = 2004
+
+[accounts.users]
+dev = { uid = 1001, gid = 1001, home = "/home/dev", shell = "/bin/bash", login = true }
+actions-ci = { uid = 2001, gid = 2001, home = "/var/lib/actions-ci", system = true }
+lok-ci = { uid = 2002, gid = 2002, home = "/var/lib/lok-ci", system = true }
+miracraft-ci = { uid = 2003, gid = 2003, home = "/var/lib/miracraft-ci", system = true }
+career-ci = { uid = 2004, gid = 2004, home = "/var/lib/career-ci", system = true }
+
+[apps.m1-probe]
+source = "workspace:m1-probe-svc"
+binary = "bin/m1-probe-svc"
+
+[modules.app_service]
+enabled = true
+app = "m1-probe"
+socket = "/run/m1-probe/probe.sock"
+message = "hello-from-m1-v1"
+stop_timeout = "15s"
+
+[[runner]]
+name = "host-actions-runner"
+user = "actions-ci"
+repository = "FieldmouseWorks/remi"
+inert = true
+
+[[runner]]
+name = "lok-actions-runner"
+user = "lok-ci"
+repository = "TusanHomichi/LoK-web"
+inert = true
+
+[[runner]]
+name = "lok-actions-runner-2"
+user = "lok-ci"
+repository = "TusanHomichi/LoK-web"
+inert = true
+
+[[runner]]
+name = "lok-actions-runner-light"
+user = "lok-ci"
+repository = "TusanHomichi/LoK-web"
+inert = true
+
+[[runner]]
+name = "miracraft-actions-runner"
+user = "miracraft-ci"
+repository = "TusanHomichi/MiraCraft"
+inert = true
+
+[[runner]]
+name = "career-actions-runner"
+user = "career-ci"
+repository = "TusanHomichi/career"
+inert = true

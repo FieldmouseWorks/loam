@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/loam",
+    "crates/loam-init",
+    "crates/loam-agent",
+    "crates/m1-probe-svc",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/FieldmouseWorks/loam"
+
+[workspace.dependencies]
+composefs = "=0.10.1"
+openssl = { version = "0.10", features = ["vendored"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

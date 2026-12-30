@@ -1,0 +1,19 @@
+# Build output
+/target/
+**/target/
+
+# Scratch / local VM / cache artifacts
+/scratch/
+*.qcow2
+*.ext4
+*.img
+
+# Editors & OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+
+# Machine-local notes
+CLAUDE.local.md
