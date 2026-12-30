@@ -14,14 +14,15 @@ use composefs::fsverity::{Algorithm, FsVerityHashValue, Sha256HashValue};
 use composefs::repository::{Repository, RepositoryConfig};
 use loam_core::app_ref::validate_confined_rel_path;
 use loam_core::jcs::to_jcs_bytes;
+use loam_core::rpc::{AgentFinalizeSummary, LockedPkgSpec};
 use loam_core::seed::sha256_hex;
 use loam_core::vendor_units::VendorUnitsBaseline;
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, Timespec, Timestamps, openat, utimensat};
 use rustix::mount::{MountFlags, UnmountFlags, mount, mount_remount, unmount};
 use serde::{Deserialize, Serialize};
 
-use crate::finalize::{FinalizeSummary, copy_tree, finalize_arch_base};
-use crate::pacman::{LockedPkgSpec, install_locked_base};
+use crate::finalize::{copy_tree, finalize_arch_base};
+use crate::pacman::install_locked_base;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,7 +46,7 @@ pub struct BuildStep2Report {
     pub m1_probe_elf_interp: String,
     pub m1_probe_needed: Vec<String>,
     pub m1_probe_verneed_count: usize,
-    pub finalize: FinalizeSummary,
+    pub finalize: AgentFinalizeSummary,
 }
 
 pub fn run_build_step2(
@@ -110,15 +111,24 @@ fn build_all_products(
     let base_root = work.join("base-root");
     fs::create_dir_all(&base_root)?;
 
+    let mut pacman_invocations = 0u64;
+    let mut cargo_invocations = 0u64;
     install_locked_base(
         &base_root,
         &in_dir.join("locked-arch"),
         &req.packages,
         &req.keyring_filename,
+        &mut pacman_invocations,
     )?;
 
-    let (m1_probe_bin, elf_interp, elf_needed, verneed_count) =
-        build_and_verify_m1_probe_in_base(req, in_dir, cargo_home_ro, &base_root, work)?;
+    let (m1_probe_bin, elf_interp, elf_needed, verneed_count) = build_and_verify_m1_probe_in_base(
+        &req.rust_toolchain,
+        in_dir,
+        cargo_home_ro,
+        &base_root,
+        work,
+        &mut cargo_invocations,
+    )?;
 
     let finalize = finalize_arch_base(&base_root, &req.expected_kernel_release, vendor_baseline)?;
 
@@ -170,7 +180,7 @@ fn build_all_products(
     })
 }
 
-async fn ingest_dir_to_repo(
+pub(crate) async fn ingest_dir_to_repo(
     repo: &Arc<Repository<Sha256HashValue>>,
     dir: &Path,
 ) -> Result<Sha256HashValue> {
@@ -198,7 +208,7 @@ async fn ingest_dir_to_repo(
     Ok(id)
 }
 
-fn normalize_dir_modes_0755(path: &Path) -> Result<()> {
+pub(crate) fn normalize_dir_modes_0755(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
         fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
@@ -209,7 +219,7 @@ fn normalize_dir_modes_0755(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn normalize_epoch0_tree(path: &Path) -> Result<()> {
+pub(crate) fn normalize_epoch0_tree(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)
         .with_context(|| format!("lstat {} for epoch-0 normalization", path.display()))?;
     if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
@@ -230,30 +240,30 @@ fn normalize_epoch0_tree(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn build_and_verify_m1_probe_in_base(
-    req: &BuildStep2Request,
-    in_dir: &Path,
-    cargo_home_ro: &Path,
-    base_root: &Path,
-    work: &Path,
-) -> Result<(PathBuf, String, Vec<String>, usize)> {
-    let tc_dir = work.join("toolchain");
-    let unpack_dir = work.join("tc-unpack");
-    fs::create_dir_all(&tc_dir)?;
-    fs::create_dir_all(&unpack_dir)?;
+pub(crate) fn ensure_unpacked_rust_toolchain(
+    rust_toolchain: &str,
+    dist_dir: &Path,
+    tc_dir: &Path,
+    unpack_dir: &Path,
+) -> Result<()> {
+    let cargo_bin = tc_dir.join("bin/cargo");
+    let rustc_bin = tc_dir.join("bin/rustc");
+    if cargo_bin.is_file() && rustc_bin.is_file() {
+        return Ok(());
+    }
+    let _ = fs::remove_dir_all(tc_dir);
+    let _ = fs::remove_dir_all(unpack_dir);
+    fs::create_dir_all(tc_dir)?;
+    fs::create_dir_all(unpack_dir)?;
 
-    let dist_dir = in_dir.join("locked-rustup");
     for comp in ["rustc", "cargo", "rust-std"] {
-        let tar_name = format!(
-            "{comp}-{}-x86_64-unknown-linux-gnu.tar.xz",
-            req.rust_toolchain
-        );
+        let tar_name = format!("{comp}-{rust_toolchain}-x86_64-unknown-linux-gnu.tar.xz");
         let tar_path = dist_dir.join(&tar_name);
         let out = Command::new("/usr/bin/tar")
             .args(["-xJf"])
             .arg(&tar_path)
             .arg("-C")
-            .arg(&unpack_dir)
+            .arg(unpack_dir)
             .output()
             .with_context(|| format!("unpacking {}", tar_path.display()))?;
         ensure!(
@@ -262,10 +272,7 @@ fn build_and_verify_m1_probe_in_base(
             tar_path.display(),
             String::from_utf8_lossy(&out.stderr)
         );
-        let subdir = unpack_dir.join(format!(
-            "{comp}-{}-x86_64-unknown-linux-gnu",
-            req.rust_toolchain
-        ));
+        let subdir = unpack_dir.join(format!("{comp}-{rust_toolchain}-x86_64-unknown-linux-gnu"));
         let inst = Command::new("/usr/bin/sh")
             .arg(subdir.join("install.sh"))
             .arg(format!("--prefix={}", tc_dir.display()))
@@ -278,6 +285,26 @@ fn build_and_verify_m1_probe_in_base(
             String::from_utf8_lossy(&inst.stderr)
         );
     }
+    let _ = fs::remove_dir_all(unpack_dir);
+    Ok(())
+}
+
+fn build_and_verify_m1_probe_in_base(
+    rust_toolchain: &str,
+    in_dir: &Path,
+    cargo_home_ro: &Path,
+    base_root: &Path,
+    work: &Path,
+    cargo_invocations: &mut u64,
+) -> Result<(PathBuf, String, Vec<String>, usize)> {
+    let tc_dir = work.join("toolchain");
+    let unpack_dir = work.join("tc-unpack");
+    ensure_unpacked_rust_toolchain(
+        rust_toolchain,
+        &in_dir.join("locked-rustup"),
+        &tc_dir,
+        &unpack_dir,
+    )?;
 
     let ch_dir = work.join("cargo-home");
     let target_dir = work.join("target-apps");
@@ -300,7 +327,7 @@ fn build_and_verify_m1_probe_in_base(
         ("src", ws_src.as_path(), true),
         ("target", target_dir.as_path(), false),
     ];
-    let res = run_chroot_cargo_build(base_root, &mnt_base, &sub_mounts);
+    let res = run_chroot_cargo_build(base_root, &mnt_base, &sub_mounts, cargo_invocations);
     let _ = fs::remove_dir_all(&mnt_base);
     let (interp, needed, verneed_count) = res?;
 
@@ -313,10 +340,11 @@ fn build_and_verify_m1_probe_in_base(
     Ok((bin, interp, needed, verneed_count))
 }
 
-fn run_chroot_cargo_build(
+pub(crate) fn run_chroot_cargo_build(
     base_root: &Path,
     mnt_base: &Path,
     sub_mounts: &[(&str, &Path, bool)],
+    cargo_invocations: &mut u64,
 ) -> Result<(String, Vec<String>, usize)> {
     let mut mounted: Vec<PathBuf> = Vec::new();
     let mount_res: Result<()> = (|| {
@@ -364,6 +392,7 @@ fn run_chroot_cargo_build(
     })();
 
     let build_res = mount_res.and_then(|()| {
+        *cargo_invocations += 1;
         let out = Command::new("/usr/bin/chroot")
             .arg(base_root)
             .args([
@@ -404,7 +433,7 @@ fn run_chroot_cargo_build(
 /// Validates ELF64 x86_64 architecture, PT_INTERP, zero `/nix/store`,
 /// dynamic loader resolution (`ldd -r` checking all relocations & symbols),
 /// and explicit `.gnu.version_r` (`VERNEED`) against target library `VERDEF`.
-fn verify_elf_abi_in_base(
+pub(crate) fn verify_elf_abi_in_base(
     base_root: &Path,
     guest_bin_path: &str,
 ) -> Result<(String, Vec<String>, usize)> {
@@ -569,7 +598,7 @@ fn strip_ldd_addr_suffix(field: &str) -> Option<&str> {
     }
 }
 
-fn verify_elf_verneed_in_base(base_root: &Path, readelf_out: &str) -> Result<usize> {
+pub(crate) fn verify_elf_verneed_in_base(base_root: &Path, readelf_out: &str) -> Result<usize> {
     let verneeds = parse_readelf_verneed(readelf_out);
     ensure!(
         !verneeds.is_empty(),

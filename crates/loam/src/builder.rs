@@ -21,6 +21,17 @@ const BUILDER_TIMEOUT: Duration = Duration::from_secs(300);
 /// Builds an FHS-linked workspace binary (`loam-init` or `loam-agent`) offline
 /// using strictly scratch-local `CARGO_HOME`, `CARGO_TARGET_DIR`, and `TMPDIR`.
 pub fn build_fhs_binary(package: &str, scratch_dir: &Path, tmpdir: &Path) -> Result<PathBuf> {
+    build_fhs_binary_counted(package, scratch_dir, tmpdir, None)
+}
+
+/// Same as `build_fhs_binary`, incrementing `cargo_counter` strictly at the
+/// actual host `cargo` spawn site (S3).
+pub fn build_fhs_binary_counted(
+    package: &str,
+    scratch_dir: &Path,
+    tmpdir: &Path,
+    cargo_counter: Option<&mut u64>,
+) -> Result<PathBuf> {
     let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
@@ -36,6 +47,9 @@ pub fn build_fhs_binary(package: &str, scratch_dir: &Path, tmpdir: &Path) -> Res
     reject_symlinks_recursive(&target_dir)?;
     reject_symlinks_recursive(tmpdir)?;
 
+    if let Some(counter) = cargo_counter {
+        *counter += 1;
+    }
     let status = Command::new("cargo")
         .current_dir(workspace_root)
         .env("CARGO_HOME", &cargo_home)

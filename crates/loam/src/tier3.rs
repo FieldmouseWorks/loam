@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -8,6 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use loam_core::app_ref::AppEntry;
 use loam_core::jcs::to_jcs_bytes;
+use loam_core::rpc::AgentFinalizeSummary;
 use loam_core::seed::{
     AppsProduct, AuthPolicy, BaseProduct, ConfigProduct, EROFS_IMAGE_FORMAT, SeedEvidence,
     SeedProducts, StateProduct, TrustExpectation, UnsignedSeedManifest, generate_ed25519_keypair,
@@ -16,6 +16,7 @@ use loam_core::seed::{
 use loam_core::vendor_units::VendorUnitsBaseline;
 use serde::{Deserialize, Serialize};
 
+use crate::appliance::stage_workspace_sources;
 use crate::builder::{
     EXPECTED_KERNEL_RELEASE, build_fhs_binary, create_builder_overlay, create_unique_subdir,
     run_builder_kvm_json, run_qemu_and_parse_json,
@@ -39,24 +40,12 @@ use crate::tier3_probe::{
     evaluate_tier3_rejection,
 };
 
-const STORE_SIZE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub(crate) const STORE_SIZE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const TIER3_HAPPY_TIMEOUT: Duration = Duration::from_secs(180);
 const TIER3_NEG_TIMEOUT: Duration = Duration::from_secs(60);
-const KEY_ID: &str = "m1-workspace-key-1";
+pub(crate) const KEY_ID: &str = "m1-workspace-key-1";
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct BuilderFinalizeSummary {
-    pub modules_dep_lines: usize,
-    pub tier3_modules: Vec<String>,
-    pub vendor_units_files: usize,
-    pub vendor_units_symlinks: usize,
-    pub vendor_units_edges: usize,
-    pub ld_so_cache_bytes: u64,
-    pub ld_so_cache_entries: usize,
-    pub ca_bundle_bytes: u64,
-    pub vendor_passwd_entries: usize,
-    pub vendor_group_entries: usize,
-}
+pub type BuilderFinalizeSummary = AgentFinalizeSummary;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct BuildStep2Report {
@@ -346,7 +335,7 @@ fn verify_builder_digests(
     Ok(())
 }
 
-fn ensure_host_signing_key(scratch_dir: &Path) -> Result<([u8; 32], [u8; 32])> {
+pub(crate) fn ensure_host_signing_key(scratch_dir: &Path) -> Result<([u8; 32], [u8; 32])> {
     let keys_dir = ensure_confined_dir(&scratch_dir.join("keys"))?;
     let key_path = confine_scratch_file(&keys_dir.join("m1-host.ed25519"))?;
     let pub_path = confine_scratch_file(&keys_dir.join("m1-host.pub"))?;
@@ -451,7 +440,9 @@ fn stage_builder_inputs(
         &serde_json::to_vec(vendor_baseline)?,
     )?;
 
-    stage_workspace_sources(&in_dir.join("workspace"))?;
+    let staged_ws = in_dir.join("workspace");
+    stage_workspace_sources(&staged_ws)?;
+    lock.validate_workspace_apps(&linked.apps, &staged_ws)?;
 
     stage_rendered_config_tree(rendered, &in_dir.join("config-tree"))?;
     Ok((app_ref.app.clone(), app_entry))
@@ -495,7 +486,7 @@ pub fn validate_lock_satisfies_base_packages(linked: &LinkedHost, lock: &SeedLoc
 /// Exposes ONLY the verified locked Arch repo DBs, packages, signatures, and
 /// locked rustup toolchain tarballs via zero-copy `linkat` hardlinks, verifying
 /// every staged destination's SHA-256 against the lock after linking (S5, R3-3).
-fn stage_locked_mirror_hardlinks(
+pub(crate) fn stage_locked_mirror_hardlinks(
     lock: &SeedLock,
     verified: &VerifiedSeedCache,
     in_dir: &Path,
@@ -596,50 +587,6 @@ fn stage_rendered_config_tree(rendered: &RenderedConfig, cfg_dir: &Path) -> Resu
             ensure_confined_dir(parent)?;
         }
         write_new_scratch_file_with_mode(&dst, &file.content, file.mode)?;
-    }
-    Ok(())
-}
-
-fn stage_workspace_sources(dst_ws: &Path) -> Result<()> {
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .context("locating workspace root")?;
-    let dst_ws = ensure_confined_dir(dst_ws)?;
-    for file in ["Cargo.toml", "Cargo.lock"] {
-        let data = fs::read(workspace_root.join(file))
-            .with_context(|| format!("reading workspace {file}"))?;
-        write_new_scratch_file(&dst_ws.join(file), &data)?;
-    }
-    for member in [
-        "loam-core",
-        "loam",
-        "loam-init",
-        "loam-agent",
-        "m1-probe-svc",
-    ] {
-        let src_crate = workspace_root.join("crates").join(member);
-        let dst_crate = ensure_confined_dir(&dst_ws.join("crates").join(member))?;
-        let toml_bytes = fs::read(src_crate.join("Cargo.toml"))?;
-        write_new_scratch_file(&dst_crate.join("Cargo.toml"), &toml_bytes)?;
-        copy_host_src_tree(&src_crate.join("src"), &dst_crate.join("src"))?;
-    }
-    Ok(())
-}
-
-fn copy_host_src_tree(src: &Path, dst: &Path) -> Result<()> {
-    let dst = ensure_confined_dir(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)?;
-        let target = dst.join(entry.file_name());
-        if meta.file_type().is_dir() {
-            copy_host_src_tree(&path, &target)?;
-        } else if meta.file_type().is_file() {
-            let bytes = fs::read(&path)?;
-            write_new_scratch_file(&target, &bytes)?;
-        }
     }
     Ok(())
 }
@@ -959,10 +906,20 @@ fn run_tier3_kvm_json<T: for<'de> Deserialize<'de>>(
     run_qemu_and_parse_json(cmd, timeout)
 }
 
-fn create_sparse_raw_disk(path: &Path, size_bytes: u64) -> Result<PathBuf> {
+pub(crate) fn create_sparse_raw_disk(path: &Path, size_bytes: u64) -> Result<PathBuf> {
     let (norm, file) = create_exclusive_scratch_file(path)?;
-    file.set_len(size_bytes)?;
-    file.sync_all()?;
+    let init_res: Result<()> = (|| {
+        file.set_len(size_bytes)
+            .with_context(|| format!("sizing sparse disk '{}'", norm.display()))?;
+        file.sync_all()
+            .with_context(|| format!("syncing sparse disk '{}'", norm.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = init_res {
+        drop(file);
+        let _ = crate::scratch::unlink_confined_scratch_file(&norm);
+        return Err(err);
+    }
     Ok(norm)
 }
 

@@ -15,6 +15,42 @@ pub const MANIFEST_SIGNING_DOMAIN: &[u8] = b"loam/manifest/v1\0";
 pub const EROFS_IMAGE_FORMAT: &str = "composefs-erofs-v1";
 pub const SIGNATURE_ALG_ED25519: &str = "ed25519";
 
+/// Signs `domain || payload` with raw 32-byte Ed25519 secret key bytes and
+/// returns the standard base64-encoded 64-byte signature.
+pub fn sign_domain_payload(domain: &[u8], payload: &[u8], secret_key_bytes: &[u8; 32]) -> String {
+    let mut msg = Vec::with_capacity(domain.len() + payload.len());
+    msg.extend_from_slice(domain);
+    msg.extend_from_slice(payload);
+    let signing_key = SigningKey::from_bytes(secret_key_bytes);
+    BASE64.encode(signing_key.sign(&msg).to_bytes())
+}
+
+/// Verifies a base64 Ed25519 signature over `domain || payload` against raw
+/// 32-byte public key bytes.
+pub fn verify_domain_payload(
+    domain: &[u8],
+    payload: &[u8],
+    signature_b64: &str,
+    public_key_bytes: &[u8; 32],
+) -> Result<()> {
+    let sig_raw = BASE64
+        .decode(signature_b64)
+        .context("decoding base64 Ed25519 signature")?;
+    let sig_arr: [u8; 64] = sig_raw
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Ed25519 signature must be 64 bytes"))?;
+    let signature = Signature::from_bytes(&sig_arr);
+    let verifying_key =
+        VerifyingKey::from_bytes(public_key_bytes).context("invalid Ed25519 public key")?;
+    let mut msg = Vec::with_capacity(domain.len() + payload.len());
+    msg.extend_from_slice(domain);
+    msg.extend_from_slice(payload);
+    verifying_key
+        .verify_strict(&msg, &signature)
+        .context("Ed25519 signature verification failed")?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnsignedSeedManifest {

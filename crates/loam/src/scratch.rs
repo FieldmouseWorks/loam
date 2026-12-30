@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
@@ -6,7 +7,8 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{
-    AtFlags, Mode, OFlags, fchmod, linkat, mkdirat, open, openat, renameat, unlinkat,
+    AtFlags, FileType, Mode, OFlags, fchmod, linkat, mkdirat, open, openat, renameat, statat,
+    unlinkat,
 };
 use rustix::io::Errno;
 
@@ -22,7 +24,11 @@ pub fn confine_scratch_path(path: &Path) -> Result<PathBuf> {
 /// component with `O_DIRECTORY | O_NOFOLLOW` (creating missing segments via
 /// `mkdirat`), and returns both the normalized path and race-free directory fd.
 pub fn ensure_confined_dir_fd(dir: &Path) -> Result<(PathBuf, OwnedFd)> {
-    let norm = confine_path_under(Path::new(MANDATED_SCRATCH_ROOT), dir, false)?;
+    ensure_confined_dir_fd_under(Path::new(MANDATED_SCRATCH_ROOT), dir)
+}
+
+fn ensure_confined_dir_fd_under(root: &Path, dir: &Path) -> Result<(PathBuf, OwnedFd)> {
+    let norm = confine_path_under(root, dir, false)?;
     let mut cur_fd = open(
         "/",
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
@@ -160,8 +166,15 @@ fn walk_no_symlinks(dir: &Path) -> Result<()> {
 }
 
 fn split_confined_file(file_path: &Path) -> Result<(PathBuf, PathBuf, &OsStr)> {
+    split_confined_file_under(Path::new(MANDATED_SCRATCH_ROOT), file_path)
+}
+
+fn split_confined_file_under<'a>(
+    root_dir: &Path,
+    file_path: &'a Path,
+) -> Result<(PathBuf, PathBuf, &'a OsStr)> {
     let norm = normalize_absolute_no_traversal(file_path)?;
-    let root = normalize_absolute_no_traversal(Path::new(MANDATED_SCRATCH_ROOT))?;
+    let root = normalize_absolute_no_traversal(root_dir)?;
     ensure!(
         norm.starts_with(&root) && norm != root,
         "file path '{}' escapes mandated scratch root '{}'",
@@ -381,6 +394,227 @@ pub fn write_new_scratch_file_with_mode(
     file.sync_all()
         .with_context(|| format!("fsyncing '{}'", norm.display()))?;
     Ok(norm)
+}
+
+/// Writes bytes atomically to a confined scratch file using an exclusive
+/// temporary file created via `openat(O_EXCL | O_NOFOLLOW)` inside the pinned
+/// parent directory descriptor, synced, and committed via `renameat` (immune
+/// to parent-directory replacement races and preserves any existing target on
+/// error) (S8).
+pub fn write_atomic_scratch_file(file_path: &Path, data: &[u8]) -> Result<PathBuf> {
+    let mut committed = write_atomic_scratch_file_group(&[(file_path, data)])?;
+    Ok(committed.remove(0))
+}
+
+/// Stages and `fsync`s ALL files in `entries` to exclusive temporary files
+/// inside their pinned confined parent directories BEFORE committing any target
+/// via `renameat`. Before each replacement, any pre-existing regular target is
+/// preserved via a same-directory hardlink backup so a failure on any later
+/// entry restores every previously replaced file and unlinks newly created ones
+/// (S8).
+pub fn write_atomic_scratch_file_group(entries: &[(&Path, &[u8])]) -> Result<Vec<PathBuf>> {
+    write_atomic_file_group_under(Path::new(MANDATED_SCRATCH_ROOT), entries)
+}
+
+struct StagedAtomicEntry {
+    norm: PathBuf,
+    parent_fd: OwnedFd,
+    tmp_name: String,
+    backup_name: Option<String>,
+    final_name: String,
+}
+
+fn write_atomic_file_group_under(root: &Path, entries: &[(&Path, &[u8])]) -> Result<Vec<PathBuf>> {
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut staged = stage_atomic_entries(root, entries, pid, nanos)?;
+    commit_atomic_entries(&mut staged, pid, nanos)?;
+    Ok(staged.into_iter().map(|item| item.norm).collect())
+}
+
+fn stage_atomic_entries(
+    root: &Path,
+    entries: &[(&Path, &[u8])],
+    pid: u32,
+    nanos: u128,
+) -> Result<Vec<StagedAtomicEntry>> {
+    let mut seen = BTreeSet::<PathBuf>::new();
+    let mut staged: Vec<StagedAtomicEntry> = Vec::with_capacity(entries.len());
+    let stage_res: Result<()> = (|| {
+        for (idx, (file_path, data)) in entries.iter().enumerate() {
+            let (norm, parent, name) = split_confined_file_under(root, file_path)?;
+            ensure!(
+                seen.insert(norm.clone()),
+                "duplicate atomic destination '{}'",
+                norm.display()
+            );
+            let final_name = name
+                .to_str()
+                .context("non-UTF-8 confined filename")?
+                .to_string();
+            let (_parent_norm, parent_fd) = ensure_confined_dir_fd_under(root, &parent)?;
+            let tmp_name = format!(".loam-atomic.{pid}.{nanos}.{idx}.tmp");
+            let fd = openat(
+                &parent_fd,
+                &tmp_name,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )
+            .with_context(|| format!("creating atomic temp file for '{}'", norm.display()))?;
+            let write_res: Result<()> = (|| {
+                let mut file = File::from(fd);
+                file.write_all(data).with_context(|| {
+                    format!("writing atomic temp file for '{}'", norm.display())
+                })?;
+                file.sync_all().with_context(|| {
+                    format!("fsyncing atomic temp file for '{}'", norm.display())
+                })?;
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                let _ = unlinkat(&parent_fd, &tmp_name, AtFlags::empty());
+                return Err(err);
+            }
+            staged.push(StagedAtomicEntry {
+                norm,
+                parent_fd,
+                tmp_name,
+                backup_name: None,
+                final_name,
+            });
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = stage_res {
+        for item in &staged {
+            let _ = unlinkat(&item.parent_fd, &item.tmp_name, AtFlags::empty());
+        }
+        return Err(err);
+    }
+    Ok(staged)
+}
+
+fn commit_atomic_entries(staged: &mut [StagedAtomicEntry], pid: u32, nanos: u128) -> Result<()> {
+    let mut committed_count = 0usize;
+    let commit_res: Result<()> = (|| {
+        for (idx, item) in staged.iter_mut().enumerate() {
+            match statat(&item.parent_fd, &item.final_name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => {
+                    ensure!(
+                        FileType::from_raw_mode(st.st_mode) == FileType::RegularFile,
+                        "refusing atomic replacement of non-regular path '{}'",
+                        item.norm.display()
+                    );
+                    let backup_name = format!(".loam-backup.{pid}.{nanos}.{idx}.tmp");
+                    linkat(
+                        &item.parent_fd,
+                        &item.final_name,
+                        &item.parent_fd,
+                        &backup_name,
+                        AtFlags::empty(),
+                    )
+                    .with_context(|| {
+                        format!(
+                            "preserving previous '{}' before atomic replacement",
+                            item.norm.display()
+                        )
+                    })?;
+                    item.backup_name = Some(backup_name);
+                }
+                Err(Errno::NOENT) => {}
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "inspecting '{}' before atomic replacement",
+                            item.norm.display()
+                        )
+                    });
+                }
+            }
+            if let Err(err) = renameat(
+                &item.parent_fd,
+                &item.tmp_name,
+                &item.parent_fd,
+                &item.final_name,
+            ) {
+                if let Some(bak) = item.backup_name.take() {
+                    let _ = unlinkat(&item.parent_fd, &bak, AtFlags::empty());
+                }
+                return Err(err)
+                    .with_context(|| format!("atomically committing '{}'", item.norm.display()));
+            }
+            committed_count = idx + 1;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = commit_res {
+        for rem in &staged[committed_count..] {
+            let _ = unlinkat(&rem.parent_fd, &rem.tmp_name, AtFlags::empty());
+        }
+        for prev in staged[..committed_count].iter_mut().rev() {
+            if let Some(bak) = prev.backup_name.take() {
+                let _ = renameat(&prev.parent_fd, &bak, &prev.parent_fd, &prev.final_name);
+            } else {
+                let _ = unlinkat(&prev.parent_fd, &prev.final_name, AtFlags::empty());
+            }
+        }
+        return Err(err);
+    }
+
+    for item in staged.iter_mut() {
+        if let Some(bak) = item.backup_name.take() {
+            let _ = unlinkat(&item.parent_fd, &bak, AtFlags::empty());
+        }
+    }
+    Ok(())
+}
+
+/// Publishes a newly initialized scratch file `src` to `dst` without replacing
+/// any existing file at `dst` (`linkat` returns `EEXIST` if `dst` already
+/// exists), then unlinks `src` via pinned `unlinkat` (R2-2).
+pub fn publish_new_scratch_file_no_replace(src: &Path, dst: &Path) -> Result<PathBuf> {
+    let (norm_src, src_parent, src_name) = split_confined_file(src)?;
+    let (_sp, src_dir_fd) = open_existing_confined_dir_fd(&src_parent)?;
+    let (norm_dst, dst_parent, dst_name) = split_confined_file(dst)?;
+    let (_dp, dst_dir_fd) = ensure_confined_dir_fd(&dst_parent)?;
+    linkat(
+        &src_dir_fd,
+        src_name,
+        &dst_dir_fd,
+        dst_name,
+        AtFlags::empty(),
+    )
+    .with_context(|| {
+        format!(
+            "publishing new scratch file '{}' -> '{}' without replacing existing",
+            norm_src.display(),
+            norm_dst.display()
+        )
+    })?;
+    let _ = unlinkat(&src_dir_fd, src_name, AtFlags::empty());
+    Ok(norm_dst)
+}
+
+/// Unlinks a confined regular scratch file via pinned `unlinkat` (ignores `ENOENT`).
+pub fn unlink_confined_scratch_file(path: &Path) -> Result<()> {
+    let (norm, parent, name) = split_confined_file(path)?;
+    let (_p, parent_fd) = match open_existing_confined_dir_fd(&parent) {
+        Ok(v) => v,
+        Err(err) if err.downcast_ref::<Errno>() == Some(&Errno::NOENT) => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    match unlinkat(&parent_fd, name, AtFlags::empty()) {
+        Ok(()) | Err(Errno::NOENT) => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("unlinking '{}'", norm.display())),
+    }
 }
 
 /// Copies a verified source file into a brand-new exclusive scratch destination
@@ -607,5 +841,88 @@ mod tests {
         assert!(!cargo_toml.is_empty());
         assert!(read_confined_fixture_file(&fixtures_dir, "/etc/passwd").is_err());
         assert!(read_confined_fixture_file(&fixtures_dir, "../Cargo.toml").is_err());
+    }
+
+    #[test]
+    fn atomic_file_group_restores_previous_outputs_when_later_commit_fails() {
+        struct DirCleanup(PathBuf);
+        impl Drop for DirCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let target_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .canonicalize()
+            .expect("workspace target dir exists");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let test_root = target_dir.join(format!("loam-atomic-test-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&test_root).unwrap();
+        let _cleanup = DirCleanup(test_root.clone());
+
+        let att = test_root.join("build-attestation.json");
+        let fresh = test_root.join("newly-created.json");
+        let report_dir = test_root.join("build-report.json");
+        let seed = test_root.join("seed.json");
+        fs::write(&att, b"old-attestation").unwrap();
+        fs::create_dir(&report_dir).unwrap();
+        fs::write(&seed, b"old-seed").unwrap();
+
+        // Committing entry 0 (existing) and entry 1 (new) succeeds, then entry 2
+        // fails because `build-report.json` is an existing directory. Previous
+        // outputs MUST be restored and the newly created file removed (S8).
+        let err = write_atomic_file_group_under(
+            &test_root,
+            &[
+                (&att, b"new-attestation"),
+                (&fresh, b"ephemeral"),
+                (&report_dir, b"new-report"),
+                (&seed, b"new-seed"),
+            ],
+        )
+        .expect_err("directory destination must fail atomic group commit");
+        assert!(
+            err.to_string().contains("non-regular"),
+            "unexpected error: {err:#}"
+        );
+
+        assert_eq!(fs::read(&att).unwrap(), b"old-attestation");
+        assert!(!fresh.exists(), "newly created entry must be rolled back");
+        assert!(report_dir.is_dir(), "pre-existing directory must remain");
+        assert_eq!(fs::read(&seed).unwrap(), b"old-seed");
+
+        // Zero temp or backup files may remain behind.
+        let leftover: Vec<String> = fs::read_dir(&test_root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".loam-"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
+
+        // Happy path: removing the blocking directory allows the whole group to
+        // replace existing files and create new ones cleanly.
+        fs::remove_dir(&report_dir).unwrap();
+        write_atomic_file_group_under(
+            &test_root,
+            &[
+                (&att, b"new-attestation"),
+                (&report_dir, b"new-report"),
+                (&seed, b"new-seed"),
+            ],
+        )
+        .expect("happy-path atomic group commit");
+        assert_eq!(fs::read(&att).unwrap(), b"new-attestation");
+        assert_eq!(fs::read(&report_dir).unwrap(), b"new-report");
+        assert_eq!(fs::read(&seed).unwrap(), b"new-seed");
+        let leftover: Vec<String> = fs::read_dir(&test_root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".loam-"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
     }
 }
