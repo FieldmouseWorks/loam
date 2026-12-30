@@ -1,11 +1,13 @@
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use loam::lock::SpikeLock;
 use loam::schema::HostManifest;
 use loam::scratch::MANDATED_SCRATCH_ROOT;
+use loam::seed_lock::SeedLock;
 use loam::spike0::run_spike0;
+use loam::tier3::run_tier3_boot_suite;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -22,7 +24,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage:\n  loam check <manifest.toml> [--json]\n  loam fetch-lock <lock.toml> [--cache <dir>] [--json]\n  loam test --tier spike0 --lock <lock.toml> [--scratch <dir>] [--json]"
+        "usage:\n  loam check <manifest.toml> [--json]\n  loam fetch-lock <lock.toml> [--cache <dir>] [--json]\n  loam test --tier spike0|boot --lock <lock.toml> [--manifest <host.toml>] [--scratch <dir>] [--json]"
     );
 }
 
@@ -118,8 +120,17 @@ fn run_fetch_lock(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
-    let res = SpikeLock::from_file(&lock_path)
-        .and_then(|(lock, sha)| lock.fetch_to_cache(&cache_dir, sha));
+    let res = std::fs::read_to_string(&lock_path)
+        .map_err(anyhow::Error::from)
+        .and_then(|text| {
+            if text.contains("[builder]") {
+                let (lock, sha, lock_dir) = SeedLock::from_file(&lock_path)?;
+                lock.fetch_to_cache(&cache_dir, &lock_dir, sha)
+            } else {
+                let (lock, sha) = SpikeLock::from_file(&lock_path)?;
+                lock.fetch_to_cache(&cache_dir, sha)
+            }
+        });
     match res {
         Ok(report) => {
             if json_mode {
@@ -143,6 +154,7 @@ fn run_test(args: &[String]) -> ExitCode {
     let mut json_mode = false;
     let mut tier: Option<String> = None;
     let mut lock_path: Option<PathBuf> = None;
+    let mut manifest_path = PathBuf::from("fixtures/m1-host.toml");
     let mut scratch_dir = PathBuf::from(MANDATED_SCRATCH_ROOT);
 
     let mut i = 0;
@@ -157,6 +169,12 @@ fn run_test(args: &[String]) -> ExitCode {
                 i += 1;
                 lock_path = args.get(i).map(PathBuf::from);
             }
+            "--manifest" => {
+                i += 1;
+                if let Some(m) = args.get(i) {
+                    manifest_path = PathBuf::from(m);
+                }
+            }
             "--scratch" => {
                 i += 1;
                 let Some(dir) = args.get(i) else {
@@ -164,6 +182,9 @@ fn run_test(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 };
                 scratch_dir = PathBuf::from(dir);
+            }
+            other if !other.starts_with("--") => {
+                manifest_path = PathBuf::from(other);
             }
             other => {
                 eprintln!("unexpected argument: {other}");
@@ -173,16 +194,23 @@ fn run_test(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    if tier.as_deref() != Some("spike0") {
-        eprintln!("unsupported or missing --tier (currently supported: spike0)");
-        return ExitCode::from(2);
-    }
     let Some(lock_path) = lock_path else {
-        eprintln!("--lock <lock.toml> is required for --tier spike0");
+        eprintln!("--lock <lock.toml> is required for `loam test`");
         return ExitCode::from(2);
     };
 
-    match run_spike0(&lock_path, &scratch_dir) {
+    match tier.as_deref() {
+        Some("spike0") => run_test_spike0(&lock_path, &scratch_dir, json_mode),
+        Some("boot") => run_test_boot(&manifest_path, &lock_path, &scratch_dir, json_mode),
+        _ => {
+            eprintln!("unsupported or missing --tier (supported: spike0, boot)");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_test_spike0(lock_path: &Path, scratch_dir: &Path, json_mode: bool) -> ExitCode {
+    match run_spike0(lock_path, scratch_dir) {
         Ok(report) => {
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&report).expect("json"));
@@ -212,6 +240,47 @@ fn run_test(args: &[String]) -> ExitCode {
         }
         Err(err) => {
             emit_error(json_mode, "E_SPIKE0", &format!("{err:#}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_test_boot(
+    manifest_path: &Path,
+    lock_path: &Path,
+    scratch_dir: &Path,
+    json_mode: bool,
+) -> ExitCode {
+    match run_tier3_boot_suite(manifest_path, lock_path, scratch_dir) {
+        Ok(report) => {
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&report).expect("json"));
+            } else {
+                println!(
+                    "tier3-boot: ok={} seed={} cases={}/{}",
+                    report.ok,
+                    report.seed_sha256,
+                    report.cases.iter().filter(|c| c.passed).count(),
+                    report.cases.len()
+                );
+                for case in &report.cases {
+                    println!(
+                        "  [{}] {} (phase={:?}, kind={:?})",
+                        if case.passed { "PASS" } else { "FAIL" },
+                        case.name,
+                        case.failed_phase,
+                        case.error_kind
+                    );
+                }
+            }
+            if report.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => {
+            emit_error(json_mode, "E_TIER3", &format!("{err:#}"));
             ExitCode::FAILURE
         }
     }

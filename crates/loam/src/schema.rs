@@ -123,7 +123,6 @@ impl HostManifest {
 
     pub fn validate_basic(&self) -> Vec<Diagnostic> {
         let mut diags = Vec::new();
-
         if self.schema != SUPPORTED_SCHEMA {
             diags.push(Diagnostic {
                 code: "E_SCHEMA_VERSION",
@@ -133,7 +132,6 @@ impl HostManifest {
                 ),
             });
         }
-
         if self.host.target != CANONICAL_TARGET {
             diags.push(Diagnostic {
                 code: "E_UNSUPPORTED_TARGET",
@@ -143,7 +141,6 @@ impl HostManifest {
                 ),
             });
         }
-
         if self.base.distribution != "arch" {
             diags.push(Diagnostic {
                 code: "E_UNSUPPORTED_DISTRO",
@@ -154,6 +151,12 @@ impl HostManifest {
             });
         }
 
+        self.validate_accounts(&mut diags);
+        self.validate_runners_and_apps(&mut diags);
+        diags
+    }
+
+    fn validate_accounts(&self, diags: &mut Vec<Diagnostic>) {
         let mut seen_gids = BTreeSet::new();
         for (group, &gid) in &self.accounts.groups {
             if gid <= VENDOR_MAX_SYSTEM_ID {
@@ -196,7 +199,9 @@ impl HostManifest {
                 });
             }
         }
+    }
 
+    fn validate_runners_and_apps(&self, diags: &mut Vec<Diagnostic>) {
         let mut seen_runners = BTreeSet::new();
         for runner in &self.runners {
             if !seen_runners.insert(runner.name.as_str()) {
@@ -216,7 +221,28 @@ impl HostManifest {
             }
         }
 
-        diags
+        for (app_name, spec) in &self.apps {
+            if let Err(err) =
+                loam_core::app_ref::validate_confined_rel_path(&spec.binary, "apps.binary")
+            {
+                diags.push(Diagnostic {
+                    code: "E_INVALID_APP_BINARY",
+                    message: format!("app '{app_name}' invalid binary '{}': {err}", spec.binary),
+                });
+            }
+        }
+
+        if let Some(svc) = &self.modules.app_service
+            && !self.apps.contains_key(&svc.app)
+        {
+            diags.push(Diagnostic {
+                code: "E_UNKNOWN_APP",
+                message: format!(
+                    "modules.app_service references undeclared app '{}'",
+                    svc.app
+                ),
+            });
+        }
     }
 }
 
@@ -250,5 +276,36 @@ mod tests {
             diags.iter().any(|d| d.code == "E_UID_VENDOR_OVERLAP"),
             "expected E_UID_VENDOR_OVERLAP, got {diags:?}"
         );
+    }
+
+    #[test]
+    fn app_binary_traversal_and_unknown_app_rejected() {
+        let bad_bin = M1_FIXTURE.replace("bin/m1-probe-svc", "../escape/bin/svc");
+        let diags = HostManifest::from_toml_str(&bad_bin)
+            .expect("parses")
+            .validate_basic();
+        assert!(
+            diags.iter().any(|d| d.code == "E_INVALID_APP_BINARY"),
+            "expected E_INVALID_APP_BINARY, got {diags:?}"
+        );
+
+        let bad_ref = M1_FIXTURE.replace("app = \"m1-probe\"", "app = \"nonexistent\"");
+        let diags = HostManifest::from_toml_str(&bad_ref)
+            .expect("parses")
+            .validate_basic();
+        assert!(
+            diags.iter().any(|d| d.code == "E_UNKNOWN_APP"),
+            "expected E_UNKNOWN_APP, got {diags:?}"
+        );
+    }
+
+    #[test]
+    fn vendor_units_fixture_parses_and_validates() {
+        let raw = include_str!("../../../fixtures/vendor-units.lock.toml");
+        let baseline: loam_core::vendor_units::VendorUnitsBaseline =
+            toml::from_str(raw).expect("vendor-units.lock.toml must parse");
+        baseline.validate().expect("vendor baseline must validate");
+        assert!(baseline.files.len() >= 400);
+        assert!(baseline.symlinks.len() >= 100);
     }
 }

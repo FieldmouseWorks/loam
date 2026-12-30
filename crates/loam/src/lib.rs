@@ -1,6 +1,10 @@
+pub mod builder;
 pub mod initrd;
 pub mod lock;
 pub mod pgp;
 pub mod schema;
 pub mod scratch;
+pub mod seed_lock;
 pub mod spike0;
+pub mod tier3;
+pub mod tier3_probe;

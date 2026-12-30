@@ -10,7 +10,10 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+composefs.workspace = true
 hex.workspace = true
+loam-core.workspace = true
+openssl.workspace = true
 rustix.workspace = true
 sequoia-openpgp.workspace = true
 serde.workspace = true

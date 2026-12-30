@@ -5,7 +5,7 @@ use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, open, openat, renameat, unlinkat};
+use rustix::fs::{AtFlags, Mode, OFlags, linkat, mkdirat, open, openat, renameat, unlinkat};
 use rustix::io::Errno;
 
 pub const MANDATED_SCRATCH_ROOT: &str = "/data/scratch/loam-m1";
@@ -381,6 +381,104 @@ pub fn copy_to_new_scratch_file(src: &Path, dst: &Path) -> Result<PathBuf> {
     Ok(norm_dst)
 }
 
+/// Hardlinks an existing verified scratch file to a brand-new confined scratch
+/// destination using `linkat` over `O_DIRECTORY | O_NOFOLLOW`-pinned descriptors.
+pub fn hardlink_to_new_scratch_file(src: &Path, dst: &Path) -> Result<PathBuf> {
+    let (norm_src, src_parent, src_name) = split_confined_file(src)?;
+    let (_src_p, src_dir_fd) = open_existing_confined_dir_fd(&src_parent)?;
+    // Verify source is a regular file without following symlinks.
+    let src_file = open_readonly_scratch_file(&norm_src)?;
+    drop(src_file);
+
+    let (norm_dst, dst_parent, dst_name) = split_confined_file(dst)?;
+    let (_dst_p, dst_dir_fd) = ensure_confined_dir_fd(&dst_parent)?;
+    linkat(
+        &src_dir_fd,
+        src_name,
+        &dst_dir_fd,
+        dst_name,
+        AtFlags::empty(),
+    )
+    .with_context(|| {
+        format!(
+            "linkat '{}' -> '{}'",
+            norm_src.display(),
+            norm_dst.display()
+        )
+    })?;
+    Ok(norm_dst)
+}
+
+/// Reads a regular supplemental fixture file confined strictly beneath
+/// `base_dir` via `openat` (`O_DIRECTORY | O_NOFOLLOW` on every segment and
+/// `O_RDONLY | O_NOFOLLOW` on the leaf), rejecting absolute paths, `..`,
+/// symlinks, and non-regular files.
+pub fn read_confined_fixture_file(base_dir: &Path, rel_path: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
+
+    let base_dir = if base_dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        base_dir
+    };
+    let rel = loam_core::app_ref::validate_confined_rel_path(rel_path, "fixture path")?;
+    let mut dir_fd = open(
+        base_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("opening fixture base dir '{}'", base_dir.display()))?;
+
+    let comps: Vec<&OsStr> = rel
+        .components()
+        .map(|c| match c {
+            Component::Normal(s) => Ok(s),
+            other => bail!("unexpected fixture path component {other:?}"),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(!comps.is_empty(), "empty fixture path '{rel_path}'");
+
+    for dir_seg in &comps[..comps.len() - 1] {
+        dir_fd = openat(
+            &dir_fd,
+            *dir_seg,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .with_context(|| {
+            format!(
+                "opening confined fixture subdir '{}' under '{}'",
+                dir_seg.to_string_lossy(),
+                base_dir.display()
+            )
+        })?;
+    }
+    let leaf = comps[comps.len() - 1];
+    let fd = openat(
+        &dir_fd,
+        leaf,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| {
+        format!(
+            "opening confined fixture file '{}' under '{}' without symlinks",
+            rel_path,
+            base_dir.display()
+        )
+    })?;
+    let mut file = File::from(fd);
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file(),
+        "fixture path '{rel_path}' under '{}' is not a regular file",
+        base_dir.display()
+    );
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
 pub fn confine_path_under(root: &Path, path: &Path, check_filesystem: bool) -> Result<PathBuf> {
     let norm_root = normalize_absolute_no_traversal(root)?;
     let norm_path = normalize_absolute_no_traversal(path)?;
@@ -482,5 +580,17 @@ mod tests {
             confine_path_under(root, Path::new("/data/scratch/loam-m1/../other"), false).is_err()
         );
         assert!(confine_path_under(root, Path::new("relative/cache"), false).is_err());
+    }
+
+    #[test]
+    fn read_confined_fixture_rejects_traversal_and_absolute_paths() {
+        let fixtures_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        let ok = read_confined_fixture_file(&fixtures_dir, "arch-boxes.asc").unwrap();
+        assert!(!ok.is_empty());
+        // Empty parent dir (as returned by Path::new("Cargo.toml").parent()) normalizes to `.`.
+        let cargo_toml = read_confined_fixture_file(Path::new(""), "Cargo.toml").unwrap();
+        assert!(!cargo_toml.is_empty());
+        assert!(read_confined_fixture_file(&fixtures_dir, "/etc/passwd").is_err());
+        assert!(read_confined_fixture_file(&fixtures_dir, "../Cargo.toml").is_err());
     }
 }

@@ -1,0 +1,643 @@
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, ensure};
+use composefs::erofs::writer::{ValidatedFileSystem, mkfs_erofs};
+use composefs::fs::read_filesystem_filtered;
+use composefs::fsverity::{Algorithm, FsVerityHashValue, Sha256HashValue};
+use composefs::repository::{Repository, RepositoryConfig};
+use loam_core::app_ref::validate_confined_rel_path;
+use loam_core::jcs::to_jcs_bytes;
+use loam_core::seed::sha256_hex;
+use loam_core::vendor_units::VendorUnitsBaseline;
+use rustix::fs::{AtFlags, CWD, Mode, OFlags, Timespec, Timestamps, openat, utimensat};
+use rustix::mount::{MountFlags, UnmountFlags, mount, mount_remount, unmount};
+use serde::{Deserialize, Serialize};
+
+use crate::finalize::{FinalizeSummary, copy_tree, finalize_arch_base};
+use crate::pacman::{LockedPkgSpec, install_locked_base};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildStep2Request {
+    pub target: String,
+    pub expected_kernel_release: String,
+    pub keyring_filename: String,
+    pub packages: Vec<LockedPkgSpec>,
+    pub rust_toolchain: String,
+    pub app_name: String,
+    pub app_binary_rel: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BuildStep2Report {
+    pub ok: bool,
+    pub base_erofs_verity_digest: String,
+    pub base_abi_id: String,
+    pub apps_erofs_verity_digest: String,
+    pub config_erofs_verity_digest: String,
+    pub m1_probe_elf_interp: String,
+    pub m1_probe_needed: Vec<String>,
+    pub m1_probe_verneed_count: usize,
+    pub finalize: FinalizeSummary,
+}
+
+pub fn run_build_step2(
+    in_dir: &Path,
+    cargo_home_ro: &Path,
+    store_dev: &Path,
+) -> Result<BuildStep2Report> {
+    let req_bytes =
+        fs::read(in_dir.join("build-request.json")).context("reading build-request.json")?;
+    let req: BuildStep2Request =
+        serde_json::from_slice(&req_bytes).context("parsing build-request.json")?;
+    let baseline_bytes = fs::read(in_dir.join("vendor-units-baseline.json"))
+        .context("reading vendor-units-baseline.json")?;
+    let vendor_baseline: VendorUnitsBaseline =
+        serde_json::from_slice(&baseline_bytes).context("parsing vendor-units-baseline.json")?;
+
+    let mkfs = Command::new("/usr/bin/mke2fs")
+        .args(["-t", "ext4", "-O", "verity", "-b", "4096", "-F"])
+        .arg(store_dev)
+        .output()
+        .context("running mke2fs -t ext4 -O verity")?;
+    ensure!(
+        mkfs.status.success(),
+        "mke2fs failed ({}): {}",
+        mkfs.status,
+        String::from_utf8_lossy(&mkfs.stderr)
+    );
+
+    let store_mnt = Path::new("/mnt/store");
+    fs::create_dir_all(store_mnt)?;
+    mount(store_dev, store_mnt, "ext4", MountFlags::empty(), None)
+        .with_context(|| format!("mounting {}", store_dev.display()))?;
+
+    let build_res = build_all_products(&req, &vendor_baseline, in_dir, cargo_home_ro, store_mnt);
+    rustix::fs::sync();
+    let umount_res = unmount(store_mnt, UnmountFlags::empty()).context("unmounting /mnt/store");
+    let report = build_res?;
+    umount_res?;
+    Ok(report)
+}
+
+fn build_all_products(
+    req: &BuildStep2Request,
+    vendor_baseline: &VendorUnitsBaseline,
+    in_dir: &Path,
+    cargo_home_ro: &Path,
+    store_mnt: &Path,
+) -> Result<BuildStep2Report> {
+    let repo_path = store_mnt.join("repo");
+    let (repo, created) = Repository::<Sha256HashValue>::init_path(
+        CWD,
+        &repo_path,
+        RepositoryConfig::new(Algorithm::for_hash::<Sha256HashValue>()),
+    )
+    .context("initializing composefs repository")?;
+    ensure!(created, "expected fresh composefs repository");
+    repo.require_verity()?;
+    let repo = Arc::new(repo);
+
+    let work = Path::new("/tmp/loam-work");
+    let _ = fs::remove_dir_all(work);
+    let base_root = work.join("base-root");
+    fs::create_dir_all(&base_root)?;
+
+    install_locked_base(
+        &base_root,
+        &in_dir.join("locked-arch"),
+        &req.packages,
+        &req.keyring_filename,
+    )?;
+
+    let (m1_probe_bin, elf_interp, elf_needed, verneed_count) =
+        build_and_verify_m1_probe_in_base(req, in_dir, cargo_home_ro, &base_root, work)?;
+
+    let finalize = finalize_arch_base(&base_root, &req.expected_kernel_release, vendor_baseline)?;
+
+    // Normalize all finalized base/usr timestamps to epoch-0 so wall-clock
+    // build times never leak into base.erofs_verity_digest (I1).
+    normalize_epoch0_tree(&base_root.join("usr"))?;
+
+    let app_root_rel = validate_confined_rel_path(&req.app_name, "app_name")?;
+    let app_bin_rel = validate_confined_rel_path(&req.app_binary_rel, "app_binary_rel")?;
+    let apps_root = work.join("apps-root");
+    let probe_dst = apps_root.join(&app_root_rel).join(&app_bin_rel);
+    fs::create_dir_all(probe_dst.parent().expect("parent"))?;
+    fs::copy(&m1_probe_bin, &probe_dst)?;
+    fs::set_permissions(&probe_dst, fs::Permissions::from_mode(0o755))?;
+    normalize_epoch0_tree(&apps_root)?;
+
+    let config_root = work.join("config-root");
+    copy_tree(&in_dir.join("config-tree"), &config_root)?;
+    normalize_epoch0_tree(&config_root)?;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .context("creating tokio runtime for composefs ingestion")?;
+
+    let base_digest = rt.block_on(ingest_dir_to_repo(&repo, &base_root.join("usr")))?;
+    let apps_digest = rt.block_on(ingest_dir_to_repo(&repo, &apps_root))?;
+    let config_digest = rt.block_on(ingest_dir_to_repo(&repo, &config_root))?;
+
+    let base_erofs_verity_digest = format!("fsverity-sha256:{}", base_digest.to_hex());
+    let abi_payload = to_jcs_bytes(&serde_json::json!({
+        "base_erofs_verity_digest": base_erofs_verity_digest,
+        "target": req.target,
+    }))?;
+    let base_abi_id = format!("sha256:{}", sha256_hex(&abi_payload));
+
+    Ok(BuildStep2Report {
+        ok: true,
+        base_erofs_verity_digest,
+        base_abi_id,
+        apps_erofs_verity_digest: format!("fsverity-sha256:{}", apps_digest.to_hex()),
+        config_erofs_verity_digest: format!("fsverity-sha256:{}", config_digest.to_hex()),
+        m1_probe_elf_interp: elf_interp,
+        m1_probe_needed: elf_needed,
+        m1_probe_verneed_count: verneed_count,
+        finalize,
+    })
+}
+
+async fn ingest_dir_to_repo(
+    repo: &Arc<Repository<Sha256HashValue>>,
+    dir: &Path,
+) -> Result<Sha256HashValue> {
+    let dirfd = openat(
+        CWD,
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("opening {} for composefs ingestion", dir.display()))?;
+    let fs = read_filesystem_filtered(
+        dirfd,
+        PathBuf::from("."),
+        Some(Arc::clone(repo)),
+        |name: &OsStr| !name.as_bytes().starts_with(b"trusted.overlay."),
+    )
+    .await
+    .with_context(|| format!("reading filesystem tree {}", dir.display()))?;
+
+    let validated = ValidatedFileSystem::new(fs).context("validating composefs tree")?;
+    let erofs = mkfs_erofs(&validated);
+    let id = repo
+        .write_image(None, &erofs)
+        .with_context(|| format!("writing composefs EROFS image for {}", dir.display()))?;
+    Ok(id)
+}
+
+fn normalize_epoch0_tree(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("lstat {} for epoch-0 normalization", path.display()))?;
+    if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+        for entry in fs::read_dir(path)? {
+            normalize_epoch0_tree(&entry?.path())?;
+        }
+    }
+    let zero = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let ts = Timestamps {
+        last_access: zero,
+        last_modification: zero,
+    };
+    utimensat(CWD, path, &ts, AtFlags::SYMLINK_NOFOLLOW)
+        .with_context(|| format!("utimensat epoch-0 on {}", path.display()))?;
+    Ok(())
+}
+
+fn build_and_verify_m1_probe_in_base(
+    req: &BuildStep2Request,
+    in_dir: &Path,
+    cargo_home_ro: &Path,
+    base_root: &Path,
+    work: &Path,
+) -> Result<(PathBuf, String, Vec<String>, usize)> {
+    let tc_dir = work.join("toolchain");
+    let unpack_dir = work.join("tc-unpack");
+    fs::create_dir_all(&tc_dir)?;
+    fs::create_dir_all(&unpack_dir)?;
+
+    let dist_dir = in_dir.join("locked-rustup");
+    for comp in ["rustc", "cargo", "rust-std"] {
+        let tar_name = format!(
+            "{comp}-{}-x86_64-unknown-linux-gnu.tar.xz",
+            req.rust_toolchain
+        );
+        let tar_path = dist_dir.join(&tar_name);
+        let out = Command::new("/usr/bin/tar")
+            .args(["-xJf"])
+            .arg(&tar_path)
+            .arg("-C")
+            .arg(&unpack_dir)
+            .output()
+            .with_context(|| format!("unpacking {}", tar_path.display()))?;
+        ensure!(
+            out.status.success(),
+            "tar -xJf {} failed: {}",
+            tar_path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let subdir = unpack_dir.join(format!(
+            "{comp}-{}-x86_64-unknown-linux-gnu",
+            req.rust_toolchain
+        ));
+        let inst = Command::new("/usr/bin/sh")
+            .arg(subdir.join("install.sh"))
+            .arg(format!("--prefix={}", tc_dir.display()))
+            .arg("--disable-ldconfig")
+            .output()
+            .with_context(|| format!("installing {comp}"))?;
+        ensure!(
+            inst.status.success(),
+            "install.sh for {comp} failed: {}",
+            String::from_utf8_lossy(&inst.stderr)
+        );
+    }
+
+    let ch_dir = work.join("cargo-home");
+    let target_dir = work.join("target-apps");
+    fs::create_dir_all(ch_dir.join("registry/src"))?;
+    fs::create_dir_all(ch_dir.join("registry/cache"))?;
+    fs::create_dir_all(&target_dir)?;
+    copy_tree(
+        &cargo_home_ro.join("registry/index"),
+        &ch_dir.join("registry/index"),
+    )
+    .context("staging writable cargo registry index")?;
+
+    let mnt_base = base_root.join("mnt/loam-build");
+    let cache_reg = cargo_home_ro.join("registry/cache");
+    let ws_src = in_dir.join("workspace");
+    let sub_mounts = [
+        ("tc", tc_dir.as_path(), true),
+        ("cargo-home", ch_dir.as_path(), false),
+        ("cargo-home/registry/cache", cache_reg.as_path(), true),
+        ("src", ws_src.as_path(), true),
+        ("target", target_dir.as_path(), false),
+    ];
+    let res = run_chroot_cargo_build(base_root, &mnt_base, &sub_mounts);
+    let _ = fs::remove_dir_all(&mnt_base);
+    let (interp, needed, verneed_count) = res?;
+
+    let bin = target_dir.join("release/m1-probe-svc");
+    ensure!(
+        bin.is_file(),
+        "built m1-probe-svc missing at {}",
+        bin.display()
+    );
+    Ok((bin, interp, needed, verneed_count))
+}
+
+fn run_chroot_cargo_build(
+    base_root: &Path,
+    mnt_base: &Path,
+    sub_mounts: &[(&str, &Path, bool)],
+) -> Result<(String, Vec<String>, usize)> {
+    let mut mounted: Vec<PathBuf> = Vec::new();
+    let mount_res: Result<()> = (|| {
+        for (src, rel, fstype, flags) in [
+            (
+                "proc",
+                "proc",
+                "proc",
+                MountFlags::NOSUID | MountFlags::NOEXEC | MountFlags::NODEV,
+            ),
+            (
+                "tmpfs",
+                "tmp",
+                "tmpfs",
+                MountFlags::NOSUID | MountFlags::NODEV,
+            ),
+        ] {
+            let dst = base_root.join(rel);
+            fs::create_dir_all(&dst)?;
+            mount(src, &dst, fstype, flags, None)?;
+            mounted.push(dst);
+        }
+        let dev_dst = base_root.join("dev");
+        fs::create_dir_all(&dev_dst)?;
+        mount(
+            "/dev",
+            &dev_dst,
+            "",
+            MountFlags::BIND | MountFlags::REC,
+            None,
+        )?;
+        mounted.push(dev_dst);
+
+        for (name, src, ro) in sub_mounts {
+            let dst = mnt_base.join(name);
+            fs::create_dir_all(&dst)?;
+            mount(*src, &dst, "", MountFlags::BIND, None)
+                .with_context(|| format!("bind-mounting {} -> {}", src.display(), dst.display()))?;
+            if *ro {
+                let _ = mount_remount(&dst, MountFlags::BIND | MountFlags::RDONLY, c"");
+            }
+            mounted.push(dst);
+        }
+        Ok(())
+    })();
+
+    let build_res = mount_res.and_then(|()| {
+        let out = Command::new("/usr/bin/chroot")
+            .arg(base_root)
+            .args([
+                "/usr/bin/env",
+                "-i",
+                "PATH=/mnt/loam-build/tc/bin:/usr/bin",
+                "CARGO_HOME=/mnt/loam-build/cargo-home",
+                "CARGO_TARGET_DIR=/mnt/loam-build/target",
+                "TMPDIR=/tmp",
+                "/mnt/loam-build/tc/bin/cargo",
+                "build",
+                "--release",
+                "--frozen",
+                "--offline",
+                "--manifest-path",
+                "/mnt/loam-build/src/Cargo.toml",
+                "-p",
+                "m1-probe-svc",
+            ])
+            .output()
+            .context("running chroot cargo build for m1-probe-svc")?;
+        ensure!(
+            out.status.success(),
+            "chroot cargo build failed ({}):\nstdout: {}\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        verify_elf_abi_in_base(base_root, "/mnt/loam-build/target/release/m1-probe-svc")
+    });
+
+    for dst in mounted.into_iter().rev() {
+        let _ = unmount(&dst, UnmountFlags::DETACH);
+    }
+    build_res
+}
+
+/// Validates ELF64 x86_64 architecture, PT_INTERP, zero `/nix/store`,
+/// dynamic loader resolution (`ldd -r` checking all relocations & symbols),
+/// and explicit `.gnu.version_r` (`VERNEED`) against target library `VERDEF`.
+fn verify_elf_abi_in_base(
+    base_root: &Path,
+    guest_bin_path: &str,
+) -> Result<(String, Vec<String>, usize)> {
+    let out = Command::new("/usr/bin/chroot")
+        .arg(base_root)
+        .args(["/usr/bin/readelf", "-h", "-l", "-d", "-V", guest_bin_path])
+        .output()
+        .context("running chroot readelf on m1-probe-svc")?;
+    ensure!(
+        out.status.success(),
+        "readelf failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    ensure!(
+        !stdout.contains("/nix/store"),
+        "built m1-probe-svc contains /nix/store reference"
+    );
+    ensure!(
+        stdout.contains("Class:") && stdout.contains("ELF64"),
+        "binary is not ELF64"
+    );
+    ensure!(
+        stdout.contains("2's complement, little endian"),
+        "binary is not little-endian ELF"
+    );
+    ensure!(
+        stdout.contains("Advanced Micro Devices X86-64"),
+        "binary is not x86_64 ELF"
+    );
+
+    let mut interp = None;
+    let mut needed = Vec::new();
+    for line in stdout.lines() {
+        if let Some(rest) = line.split("Requesting program interpreter: ").nth(1) {
+            interp = Some(rest.trim_end_matches(']').trim().to_string());
+        }
+        if line.contains("(NEEDED)")
+            && let Some(start) = line.find('[')
+            && let Some(end) = line.rfind(']')
+        {
+            let lib = &line[start + 1..end];
+            ensure!(
+                !lib.contains('/'),
+                "DT_NEEDED must be a bare soname without '/': '{lib}'"
+            );
+            needed.push(lib.to_string());
+        }
+        ensure!(
+            !line.contains("(RPATH)") && !line.contains("(RUNPATH)"),
+            "unexpected RPATH/RUNPATH in app binary: {line}"
+        );
+    }
+    let interp = interp.context("missing PT_INTERP on m1-probe-svc")?;
+    ensure!(
+        interp == "/lib64/ld-linux-x86-64.so.2",
+        "unexpected PT_INTERP '{interp}'"
+    );
+
+    verify_elf_ldd_in_base(base_root, guest_bin_path, &needed)?;
+    let verneed_count = verify_elf_verneed_in_base(base_root, &stdout)?;
+    Ok((interp, needed, verneed_count))
+}
+
+fn verify_elf_ldd_in_base(base_root: &Path, guest_bin_path: &str, needed: &[String]) -> Result<()> {
+    let ldd = Command::new("/usr/bin/chroot")
+        .arg(base_root)
+        .args(["/usr/bin/ldd", "-r", guest_bin_path])
+        .output()
+        .context("running chroot ldd -r on m1-probe-svc")?;
+    let ldd_out = String::from_utf8_lossy(&ldd.stdout);
+    let ldd_err = String::from_utf8_lossy(&ldd.stderr);
+    ensure!(
+        ldd.status.success()
+            && !ldd_out.contains("not found")
+            && !ldd_out.contains("undefined symbol")
+            && !ldd_err.contains("undefined symbol")
+            && !ldd_err.contains("not found"),
+        "ldd -r ABI check failed ({}):\nstdout: {ldd_out}\nstderr: {ldd_err}",
+        ldd.status
+    );
+    let mut resolved_guest_paths = Vec::new();
+    let mut seen_ldd_names = BTreeSet::new();
+    for line in ldd_out.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Only skip the exact unmapped kernel vDSO entry (never a mapped `=>` dependency).
+        if !trimmed.contains(" => ")
+            && let Some(lhs) = strip_ldd_addr_suffix(trimmed)
+            && lhs == "linux-vdso.so.1"
+        {
+            continue;
+        }
+        if let Some((lhs, rhs)) = trimmed.split_once(" => ") {
+            let soname = lhs.trim();
+            let resolved = strip_ldd_addr_suffix(rhs.trim())
+                .with_context(|| format!("unexpected ldd mapping format: '{trimmed}'"))?;
+            ensure!(
+                resolved.starts_with('/'),
+                "ldd entry '{trimmed}' did not resolve to an absolute library path"
+            );
+            seen_ldd_names.insert(soname.to_string());
+            if let Some(base_name) = soname.rsplit('/').next() {
+                seen_ldd_names.insert(base_name.to_string());
+            }
+            resolved_guest_paths.push(resolved.to_string());
+        } else {
+            let direct = strip_ldd_addr_suffix(trimmed)
+                .with_context(|| format!("unexpected unresolved ldd line: '{trimmed}'"))?;
+            ensure!(
+                direct.starts_with('/'),
+                "unexpected non-absolute ldd line: '{trimmed}'"
+            );
+            if let Some(fname) = direct.rsplit('/').next() {
+                seen_ldd_names.insert(fname.to_string());
+            }
+            resolved_guest_paths.push(direct.to_string());
+        }
+    }
+    for req in needed {
+        ensure!(
+            seen_ldd_names.contains(req),
+            "DT_NEEDED '{req}' was not accounted for in ldd output"
+        );
+    }
+    ensure!(
+        !resolved_guest_paths.is_empty(),
+        "ldd reported zero resolved libraries"
+    );
+    let rp = Command::new("/usr/bin/chroot")
+        .arg(base_root)
+        .args(["/usr/bin/realpath", "-e", "--"])
+        .args(&resolved_guest_paths)
+        .output()
+        .context("resolving ldd library paths inside base_root")?;
+    ensure!(
+        rp.status.success(),
+        "chroot realpath -e failed for ldd libraries ({}): {}",
+        rp.status,
+        String::from_utf8_lossy(&rp.stderr)
+    );
+    for resolved in String::from_utf8_lossy(&rp.stdout).lines() {
+        ensure!(
+            resolved.starts_with("/usr/lib/"),
+            "ldd resolved library outside /usr/lib/: '{resolved}'"
+        );
+    }
+    Ok(())
+}
+
+/// Strips the trailing ` (0x<hex>)` load-address suffix from an `ldd` field
+/// without truncating paths that contain spaces.
+fn strip_ldd_addr_suffix(field: &str) -> Option<&str> {
+    let without_paren = field.strip_suffix(')')?;
+    let (head, addr) = without_paren.rsplit_once(" (0x")?;
+    if !addr.is_empty() && addr.bytes().all(|b| b.is_ascii_hexdigit()) && !head.is_empty() {
+        Some(head)
+    } else {
+        None
+    }
+}
+
+fn verify_elf_verneed_in_base(base_root: &Path, readelf_out: &str) -> Result<usize> {
+    let verneeds = parse_readelf_verneed(readelf_out);
+    ensure!(
+        !verneeds.is_empty(),
+        "expected non-empty ELF VERNEED entries on dynamically linked binary"
+    );
+    for (lib, ver) in &verneeds {
+        let lib_guest = format!("/usr/lib/{lib}");
+        let v_out = Command::new("/usr/bin/chroot")
+            .arg(base_root)
+            .args(["/usr/bin/readelf", "-V", &lib_guest])
+            .output()
+            .with_context(|| format!("running readelf -V on {lib_guest}"))?;
+        ensure!(
+            v_out.status.success(),
+            "readelf -V {lib_guest} failed: {}",
+            String::from_utf8_lossy(&v_out.stderr)
+        );
+        let lib_verdefs = parse_readelf_verdef(&String::from_utf8_lossy(&v_out.stdout));
+        ensure!(
+            lib_verdefs.contains(ver),
+            "target base library {lib_guest} lacks required ELF symbol version '{ver}'"
+        );
+    }
+    Ok(verneeds.len())
+}
+
+fn parse_readelf_verneed(readelf_v: &str) -> BTreeSet<(String, String)> {
+    let mut out = BTreeSet::new();
+    let mut in_verneed = false;
+    let mut current_file: Option<String> = None;
+    for line in readelf_v.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Version needs section") {
+            in_verneed = true;
+            current_file = None;
+            continue;
+        }
+        if trimmed.starts_with("Version ") && !trimmed.starts_with("Version needs section") {
+            in_verneed = false;
+            continue;
+        }
+        if !in_verneed {
+            continue;
+        }
+        if let Some(rest) = trimmed.split("File: ").nth(1) {
+            current_file = Some(rest.split_whitespace().next().unwrap_or("").to_string());
+        } else if let Some(rest) = trimmed.split("Name: ").nth(1)
+            && let Some(file) = &current_file
+        {
+            let ver = rest.split_whitespace().next().unwrap_or("");
+            if !ver.is_empty() {
+                out.insert((file.clone(), ver.to_string()));
+            }
+        }
+    }
+    out
+}
+
+fn parse_readelf_verdef(readelf_v: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut in_verdef = false;
+    for line in readelf_v.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Version definition section") {
+            in_verdef = true;
+            continue;
+        }
+        if trimmed.starts_with("Version ") && !trimmed.starts_with("Version definition section") {
+            in_verdef = false;
+            continue;
+        }
+        if !in_verdef {
+            continue;
+        }
+        if let Some(rest) = trimmed.split("Name: ").nth(1) {
+            let ver = rest.split_whitespace().next().unwrap_or("");
+            if !ver.is_empty() {
+                out.insert(ver.to_string());
+            }
+        }
+    }
+    out
+}

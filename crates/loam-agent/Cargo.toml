@@ -9,5 +9,13 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+anyhow.workspace = true
 composefs.workspace = true
+hex.workspace = true
+loam-core.workspace = true
 openssl.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true

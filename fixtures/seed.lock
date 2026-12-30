@@ -1,0 +1,1407 @@
+# Pinned Arch Linux Archive (2026-12-28) full M1 base closure, signed Arch
+# builder QCOW2 appliance, and offline rustup 1.100.1 minimal mirror.
+format = 1
+target = "x86_64-linux-gnu"
+
+[builder]
+appliance_image_url = "https://geo.mirror.pkgbuild.com/images/v20261215.640028/Arch-Linux-x86_64-basic-20261215.640028.qcow2"
+appliance_image_filename = "Arch-Linux-x86_64-basic-20261215.640028.qcow2"
+appliance_image_sha256 = "88c9f42aeb42f14f851371cd64e49764fa470970c2397eb3ad89372a33308ae4"
+appliance_image_sig_sha256 = "e1a35a92fb6be0e823008547970e47325232ee91fb5606b198a54385dcfcdf57"
+appliance_signing_key_fpr = "656E4C5AC1CC3B86E539D97E343635A6859A9174"
+appliance_signing_key_file = "arch-boxes.asc"
+composefs_rs_version = "0.10.1"
+compiler_version = "0.1.0"
+
+[arch_archive]
+snapshot_date = "2026-12-28"
+base_url = "https://archive.archlinux.org/repos/2026/12/28"
+keyring_package = "archlinux-keyring"
+trusted_master_keys = [
+  "2AC0A42EFB0B5CBC7A0402ED4DC95B6D7BE9892E",
+  "3572FA2A1B067F22C58AF155F8B821B42A6FDCD7",
+  "69E6471E3AE065297529832E6BA0F5A2037F4F41",
+  "99B6618472A3B3B814185BAED7D3D823B88BDB9B",
+  "D8AFDDA07A5B6EDFA7D8CCDAD6D055F927843F1C",
+]
+
+[[historical_keyring]]
+filename = "archlinux-keyring-20260206-1-any.pkg.tar.zst"
+url = "https://archive.archlinux.org/packages/a/archlinux-keyring/archlinux-keyring-20260206-1-any.pkg.tar.zst"
+sha256 = "c3838da4ffa02fb11b243065f8863b8b3a562cdd32846033c50f5ee2d8603b44"
+pgpsig_sha256 = "4bcc81bd9d07265d5606d9a0cc1d07439621bd24e76b40939c3675f78240cef0"
+
+[[historical_keyring]]
+filename = "archlinux-keyring-20250430-1-any.pkg.tar.zst"
+url = "https://archive.archlinux.org/packages/a/archlinux-keyring/archlinux-keyring-20250430-1-any.pkg.tar.zst"
+sha256 = "733cf098bdf94e34749c1772bf10beb5444a9dffd5af174900e50154bba7a337"
+pgpsig_sha256 = "0330949ba9b401ce6409b558276840c14b6da3591de3b1bf9459e2de22c8789c"
+
+[[historical_keyring]]
+filename = "archlinux-keyring-20240709-1-any.pkg.tar.zst"
+url = "https://archive.archlinux.org/packages/a/archlinux-keyring/archlinux-keyring-20240709-1-any.pkg.tar.zst"
+sha256 = "a6f573fc97fc21b55504a4d75d010257792847a5b87f19edff4ffb662f6f53a2"
+pgpsig_sha256 = "dff30874780a999d73651a0cf462f24afda459413fdb1b2a856c9f4cc5061b8b"
+
+[[historical_keyring]]
+filename = "archlinux-keyring-20230704-1-any.pkg.tar.zst"
+url = "https://archive.archlinux.org/packages/a/archlinux-keyring/archlinux-keyring-20230704-1-any.pkg.tar.zst"
+sha256 = "6a3d2acaa396c4bd72fe3f61a3256d881e3fc2cf326113cf331f168e36dd9a3c"
+pgpsig_sha256 = "49f96934fdaf8dd3b446bc87a1ca840d33635c9f7b064577d66e9df14b47075f"
+
+[[repo]]
+name = "core"
+arch = "x86_64"
+db_sha256 = "0afbb43cfc04b4d676e626015756d2f7af6dc87c418e4f00c5d622859e9396c2"
+
+[[repo]]
+name = "extra"
+arch = "x86_64"
+db_sha256 = "a441de0333e4eebb7574e5847198b621e0ed0cf7515e4fee439cd1c33f349ace"
+
+[rustup_offline_fixture]
+dist_base_url = "https://static.rust-lang.org/dist"
+rustup_init_url = "https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init"
+rustup_init_sha256 = "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13"
+dist_date = "2026-11-27"
+toolchain = "1.100.1"
+channel_toml_sha256 = "5b7037aed7436905b9c8ebc5af92554df9e045408a294a8f08f216ff7687d273"
+channel_toml_sidecar_sha256 = "753fc34bc4b9e3d9aae7e75e2d6fb988b37408dd29e40e6abe854d7038f7009a"
+
+[[rustup_offline_fixture.component]]
+name = "cargo"
+filename = "cargo-1.100.1-x86_64-unknown-linux-gnu.tar.xz"
+sha256 = "f0a81f7ea2e3238e85fadb3b9f5bc03111ed368697a04dd350567f6ed836d638"
+
+[[rustup_offline_fixture.component]]
+name = "rust-std"
+filename = "rust-std-1.100.1-x86_64-unknown-linux-gnu.tar.xz"
+sha256 = "27c6ff8ce7d6a968dc98c74e0c214a92a1e7b61d7c2b027189040bc649a4bdc1"
+
+[[rustup_offline_fixture.component]]
+name = "rustc"
+filename = "rustc-1.100.1-x86_64-unknown-linux-gnu.tar.xz"
+sha256 = "e8e8f0a79da23a7526aea34f2da59e96ea8f51e4ef5e5a3831f71f41e63a495e"
+
+[[package]]
+repo = "core"
+name = "acl"
+arch = "x86_64"
+version = "2.4.0-1"
+filename = "acl-2.4.0-1-x86_64.pkg.tar.zst"
+sha256 = "dca9ec50cf51243b86a67367a55e78b1851d31240b1edaf9c011f8511765d999"
+pgpsig_sha256 = "da2da116693aa407ff94235d04670a3f255d6dab300458c073bec8cbdb25e549"
+
+[[package]]
+repo = "core"
+name = "archlinux-keyring"
+arch = "any"
+version = "20261204-1"
+filename = "archlinux-keyring-20261204-1-any.pkg.tar.zst"
+sha256 = "adddf1ca7b3f89731c9821b6dad9f69c438a407bc977ff43c16f7d0cfc1d3303"
+pgpsig_sha256 = "de0f8513282b6d6e451afd83ea5e8a7910c327cc572c6d47d6ed5d7680680da0"
+
+[[package]]
+repo = "core"
+name = "attr"
+arch = "x86_64"
+version = "2.6.0-1"
+filename = "attr-2.6.0-1-x86_64.pkg.tar.zst"
+sha256 = "0db32b421f67000950f7b55b531291ce8c13985c5444425b22dce94d485daed1"
+pgpsig_sha256 = "e696478b468b9f48ec2a40562300274f0e5311c984d573bcdf49c7e2e77bea69"
+
+[[package]]
+repo = "core"
+name = "audit"
+arch = "x86_64"
+version = "4.2.2-1"
+filename = "audit-4.2.2-1-x86_64.pkg.tar.zst"
+sha256 = "139966b68255f8b47a8b4d6a1c26da8ccae8ad3fc0851ea25c12a93c28fdda51"
+pgpsig_sha256 = "2e46b47fd62301ba17a2a6240ec03eb9d1b8857711c65178ed4b7bb35e9751cc"
+
+[[package]]
+repo = "core"
+name = "base"
+arch = "any"
+version = "3-4"
+filename = "base-3-4-any.pkg.tar.zst"
+sha256 = "26a5ab01cc190f0e03d5c8fc7882584f746680f135add66076bea6df1aa3b372"
+pgpsig_sha256 = "b04b8ab9a768aa9e27dcd92f341e035e60f72bf51ebbd589ea5a1f610ae5c833"
+
+[[package]]
+repo = "core"
+name = "bash"
+arch = "x86_64"
+version = "5.3.20-1"
+filename = "bash-5.3.20-1-x86_64.pkg.tar.zst"
+sha256 = "73a67dc509ed4a6dd64e4c7eca2895643f48083940f49431782ce78c4d4619e1"
+pgpsig_sha256 = "3f9eeacf7bff152be34b6181bc8dcb656c4fef6bf2b576b842a63dfd877871d7"
+
+[[package]]
+repo = "core"
+name = "binutils"
+arch = "x86_64"
+version = "2.47-4"
+filename = "binutils-2.47-4-x86_64.pkg.tar.zst"
+sha256 = "d9508ad848fd6c31473ac0925cf8c3ec0d2a71bbbb5c7e39274186338a285660"
+pgpsig_sha256 = "4f2967176571f08a5911fbb93fe361517bc4a87e65017a2bcdc4188d095b12ea"
+
+[[package]]
+repo = "core"
+name = "brotli"
+arch = "x86_64"
+version = "1.2.1-1"
+filename = "brotli-1.2.1-1-x86_64.pkg.tar.zst"
+sha256 = "dff80818057da76e93c90045f7d9eef0469c35caa03b153cae02ba47bd3c4db2"
+pgpsig_sha256 = "a6dfa31b78f089e965de666687cddb34f26618e389bca0930dab1383cacdbaad"
+
+[[package]]
+repo = "core"
+name = "bzip2"
+arch = "x86_64"
+version = "1.0.8-6"
+filename = "bzip2-1.0.8-6-x86_64.pkg.tar.zst"
+sha256 = "8779003d659c441b952095c19907603a738c1366f25cc51be3fd139fa4e95748"
+pgpsig_sha256 = "ff3df6a767771006e974e4eced7c7330e6c37b954bafe9aa62934a241ba5eba6"
+
+[[package]]
+repo = "core"
+name = "ca-certificates"
+arch = "any"
+version = "20240618-1"
+filename = "ca-certificates-20240618-1-any.pkg.tar.zst"
+sha256 = "982005bd5ecc998c05f561b57bb58b4457407779727e3c3d59e926d34a8b0712"
+pgpsig_sha256 = "77cdfb670ec973dbb28e220d442c5e7df50b4e8e7661d75ca8f4e12c4cb92617"
+
+[[package]]
+repo = "core"
+name = "ca-certificates-mozilla"
+arch = "x86_64"
+version = "3.135-1"
+filename = "ca-certificates-mozilla-3.135-1-x86_64.pkg.tar.zst"
+sha256 = "6855410cb54b00984cf9bc99778193cb503cc0f6f1364c74fa25c841c3d75911"
+pgpsig_sha256 = "c5895548e40a7293498448c0ea600c296d01377aaf82cf9d2d5b9cd33fa26086"
+
+[[package]]
+repo = "core"
+name = "ca-certificates-utils"
+arch = "any"
+version = "20240618-1"
+filename = "ca-certificates-utils-20240618-1-any.pkg.tar.zst"
+sha256 = "aabd5b2b7030716ccdd465d607e734e851fe4a01adf8293a3968fe22eb89ce9b"
+pgpsig_sha256 = "d52b63127afe8ef0c8fcfaac2fef2b2b0b899d69548b210880d05c868cd45fc6"
+
+[[package]]
+repo = "core"
+name = "coreutils"
+arch = "x86_64"
+version = "9.12-3"
+filename = "coreutils-9.12-3-x86_64.pkg.tar.zst"
+sha256 = "cc26997b36bff4a8e175f7daaf060551b74cc6332e034fa1e4267f988b934ed3"
+pgpsig_sha256 = "df36b4e88735bf1383c5234fde5b215b751e892ca223e04ffcedb49b9ce58d1b"
+
+[[package]]
+repo = "core"
+name = "cryptsetup"
+arch = "x86_64"
+version = "2.8.9-1"
+filename = "cryptsetup-2.8.9-1-x86_64.pkg.tar.zst"
+sha256 = "23db777b92977e48a9445db5fa2b4571868b9f3e849f7bca106c98c71fcb4ee5"
+pgpsig_sha256 = "dfe93451e8bf0789ce79ce2e70116bdbabaa70a82fa7bdd1b34d23bb334a3e82"
+
+[[package]]
+repo = "core"
+name = "curl"
+arch = "x86_64"
+version = "8.24.0-1"
+filename = "curl-8.24.0-1-x86_64.pkg.tar.zst"
+sha256 = "47ea3d48dea2c604f4e5f88d6cd9bd14b5ae58c60303b7011c1d032f33fb4833"
+pgpsig_sha256 = "4749caec9c187872d4c11d235c5558c3d3d4bf52827c8c421f0677aa272809ee"
+
+[[package]]
+repo = "core"
+name = "db5.3"
+arch = "x86_64"
+version = "5.3.28-7"
+filename = "db5.3-5.3.28-7-x86_64.pkg.tar.zst"
+sha256 = "abac3474e766fa8a36fcae945f5e8c8e818665fc41a56daff92db81cd176d389"
+pgpsig_sha256 = "6d924ad6b7de7e882484cd7478956df824fcd88612c70ce48a90a5c8eafba499"
+
+[[package]]
+repo = "core"
+name = "dbus"
+arch = "x86_64"
+version = "1.16.6-1"
+filename = "dbus-1.16.6-1-x86_64.pkg.tar.zst"
+sha256 = "9a6b116cae600de895dbd64c01a6ab3fd8b6c6ba448e1050568149d646efc7dd"
+pgpsig_sha256 = "b9ee56ee4834524f102e4bb490c095e7c940e2d99fe61ea0de102707ef4bbe5d"
+
+[[package]]
+repo = "core"
+name = "dbus-broker"
+arch = "x86_64"
+version = "37-3"
+filename = "dbus-broker-37-3-x86_64.pkg.tar.zst"
+sha256 = "c3a915bb57188e6a43b9df25c0bf11f87528bc20ac50718b1772ce917c6d6117"
+pgpsig_sha256 = "c5c9cb0232472a7b6b5b762d6cdba54e47fed914dce47ddeea974fa0483620e3"
+
+[[package]]
+repo = "core"
+name = "dbus-broker-units"
+arch = "x86_64"
+version = "37-3"
+filename = "dbus-broker-units-37-3-x86_64.pkg.tar.zst"
+sha256 = "f3f73e7c8169f54e3e5447d266917ae7454bd984fc0ede0f85e2ca60e21d97df"
+pgpsig_sha256 = "8656813dbcd20c11104e34c77d5d5ad8c67cb17521117c7d39b7a00b93724163"
+
+[[package]]
+repo = "core"
+name = "dbus-units"
+arch = "x86_64"
+version = "37-3"
+filename = "dbus-units-37-3-x86_64.pkg.tar.zst"
+sha256 = "b3c4dee19391724893993ed993522846368bb38257daae4182de980255a995cc"
+pgpsig_sha256 = "2147fa3c43a6bbcdce48c782e7157b4b82e3a40a130008fe41e5bc69e48c4088"
+
+[[package]]
+repo = "core"
+name = "device-mapper"
+arch = "x86_64"
+version = "2.03.44-1"
+filename = "device-mapper-2.03.44-1-x86_64.pkg.tar.zst"
+sha256 = "8cdc3e90c1ad75ea0c3e563645ac519b5517ee5dd0f817fb39e54f16d79678b1"
+pgpsig_sha256 = "45bdd5973e8aa0ff94434e8d3620c7e947e29c655b4586cd464d981511462381"
+
+[[package]]
+repo = "core"
+name = "diffutils"
+arch = "x86_64"
+version = "3.12-2"
+filename = "diffutils-3.12-2-x86_64.pkg.tar.zst"
+sha256 = "53830e09d46ceccde48a0fc1dcee026902e2a639a1b8a5e2a091d2a9d90b6967"
+pgpsig_sha256 = "1ee58a31caa30784e8bc0f157542599c1fae3380fd0b4d8290d720598db6e685"
+
+[[package]]
+repo = "core"
+name = "e2fsprogs"
+arch = "x86_64"
+version = "1.47.4-1"
+filename = "e2fsprogs-1.47.4-1-x86_64.pkg.tar.zst"
+sha256 = "a78971bbbe0ae89d15a0cbbc952e64462edc5a6f991c1bb9cefd0539ca548bd4"
+pgpsig_sha256 = "32ea0aa46f7f3e822d0ef6533e6a3d13bdfbd935a678cd2b46f38b97ce49d1ec"
+
+[[package]]
+repo = "core"
+name = "expat"
+arch = "x86_64"
+version = "2.11.0-1"
+filename = "expat-2.11.0-1-x86_64.pkg.tar.zst"
+sha256 = "56376e57f46331bf7ebee2e0ccf2773a0683e3fff6fbd92c36613e665f4ca715"
+pgpsig_sha256 = "df2a903fc8bce6f0490a087e8ae9aca99698f8869ad6dcba0315b0461325ea8e"
+
+[[package]]
+repo = "core"
+name = "file"
+arch = "x86_64"
+version = "5.48-1"
+filename = "file-5.48-1-x86_64.pkg.tar.zst"
+sha256 = "b77fe84e1dda2f32fcd11a004347c0a0c6bb9806376533c78abd78b4ea779af2"
+pgpsig_sha256 = "713a2352d74f85bb5f5a412067750b4972929e23337659662377b77e73e408d4"
+
+[[package]]
+repo = "core"
+name = "filesystem"
+arch = "any"
+version = "2025.10.12-1"
+filename = "filesystem-2025.10.12-1-any.pkg.tar.zst"
+sha256 = "6b6c3fee7432204840d3b6afc9bc1a68c28f591a47fb220071715c40cca956df"
+pgpsig_sha256 = "8939636bff7fd45d24e529c95ad12517ed9ca0ae47b9775f26d0711c96e7e25a"
+
+[[package]]
+repo = "core"
+name = "findutils"
+arch = "x86_64"
+version = "4.11.0-1"
+filename = "findutils-4.11.0-1-x86_64.pkg.tar.zst"
+sha256 = "76ac56a7f03039d163306701e5c02777b9b7170ad5388e66e46c363dd2792edf"
+pgpsig_sha256 = "e39dd34af937bf7dcb6af38ec80cb876cdd3d36a15455c8de00c7f79f75bf618"
+
+[[package]]
+repo = "core"
+name = "gawk"
+arch = "x86_64"
+version = "5.4.2-1"
+filename = "gawk-5.4.2-1-x86_64.pkg.tar.zst"
+sha256 = "236fd4eabe4c9f3dd87de602a1e926c07e04141a9a79b27e2ac56fa4d5135b35"
+pgpsig_sha256 = "b0065081e9831016ab86b84ffe585b46863b663fb1278fe7628e7ff1a524e7e6"
+
+[[package]]
+repo = "core"
+name = "gcc"
+arch = "x86_64"
+version = "16.2.1+r23+gd564253eb6c8-1"
+filename = "gcc-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst"
+sha256 = "1d79371ccf3138e3c172dd83b51560687b65ab824c1ad7e9cb41b7857ed9c55f"
+pgpsig_sha256 = "5d6e7ded46d04b620b43106f2e91449d41543ed0f1c4ab51cc1a8f73763c5b72"
+
+[[package]]
+repo = "core"
+name = "gdbm"
+arch = "x86_64"
+version = "1.26-2"
+filename = "gdbm-1.26-2-x86_64.pkg.tar.zst"
+sha256 = "7bb8768fc7f617c580ae4c7902aed5413984a8374915da42beeecbb085c2a29e"
+pgpsig_sha256 = "525aa7bcff1cd5a2533d7e9148514d35dc9484cfa8a37b8ca0717f3cf07bbcac"
+
+[[package]]
+repo = "core"
+name = "gettext"
+arch = "x86_64"
+version = "1.0-2"
+filename = "gettext-1.0-2-x86_64.pkg.tar.zst"
+sha256 = "bf1bd9d2f096f1446a645a89a26663371ab6ef78a8ed4b1c3f006b60569a2e28"
+pgpsig_sha256 = "f73ce63a5eb2ce5e6846c80b869adcc6547223dabb3aad0f7f5dda5b33138933"
+
+[[package]]
+repo = "core"
+name = "glib2"
+arch = "x86_64"
+version = "2.90.3-1"
+filename = "glib2-2.90.3-1-x86_64.pkg.tar.zst"
+sha256 = "9345b4bcdd72b86b4a829f3b18f97e46ecfa26a44fbfc96a3aa95856100f0f54"
+pgpsig_sha256 = "de791a07aebb224d50aa21213a4e35ee66acd142f52080c5fb5122b303ae0c06"
+
+[[package]]
+repo = "core"
+name = "glibc"
+arch = "x86_64"
+version = "2.44+r95+ga19add984c22-1"
+filename = "glibc-2.44+r95+ga19add984c22-1-x86_64.pkg.tar.zst"
+sha256 = "be03bd0d30cc6acd155a542bb4f8cf42f095903598ebacf683b0af939df5743e"
+pgpsig_sha256 = "3e4b0a42d7b4e6e37f7fbb0bd73a726a945a546f67b41b31139a7454a78a6d2b"
+
+[[package]]
+repo = "core"
+name = "gmp"
+arch = "x86_64"
+version = "6.3.0-3"
+filename = "gmp-6.3.0-3-x86_64.pkg.tar.zst"
+sha256 = "2969061e117d2a8c19d89427b0b88e1c956a6269bc0602087d41aecd15097064"
+pgpsig_sha256 = "aee8cc17d53da0f259f8d464ce7ec464bae84c5661ac4b500296f395f9a70b57"
+
+[[package]]
+repo = "core"
+name = "gnulib-l10n"
+arch = "any"
+version = "20241231-1"
+filename = "gnulib-l10n-20241231-1-any.pkg.tar.zst"
+sha256 = "86e6ea818cb331171018bef6e4486c1176064655e0d459bcecc9cc9c2bb74a2c"
+pgpsig_sha256 = "93d221e4dd995d6583b8c541ee48f3483110c85c676899432fb4533c8eb129b5"
+
+[[package]]
+repo = "core"
+name = "gnupg"
+arch = "x86_64"
+version = "2.4.9-4"
+filename = "gnupg-2.4.9-4-x86_64.pkg.tar.zst"
+sha256 = "5c52520b4856eea5e12fc9f70eab9eafb5586725cce8ffc1ae3746cfce115dc1"
+pgpsig_sha256 = "3eea194e6bbec0c0e6e78869f7369d85a5c6ec445a3e9f6fb47f145ec8701998"
+
+[[package]]
+repo = "core"
+name = "gnutls"
+arch = "x86_64"
+version = "3.8.14-1"
+filename = "gnutls-3.8.14-1-x86_64.pkg.tar.zst"
+sha256 = "2afa42b2de696940f51663982ffb77e45e5a9297ef1f426f737bcc12d015766b"
+pgpsig_sha256 = "29f1da4de46f9f264afb3641c4829083d214ffcc983fbad065418769062f53f9"
+
+[[package]]
+repo = "core"
+name = "gpgme"
+arch = "x86_64"
+version = "2.3.1-1"
+filename = "gpgme-2.3.1-1-x86_64.pkg.tar.zst"
+sha256 = "b3899143ff1caf8d6ddc1957d6ad0a664a6e9bb2b8da75d322c977130d11f1a4"
+pgpsig_sha256 = "9cba6177a402f08d623f19833a66f8ad70bd991170d0d9773f3ea6cb536ce111"
+
+[[package]]
+repo = "core"
+name = "grep"
+arch = "x86_64"
+version = "3.12-2"
+filename = "grep-3.12-2-x86_64.pkg.tar.zst"
+sha256 = "9dd8a5dad99e8d388b1fb1406919de218d30c7e49924f615a12d3f2deaaecfe2"
+pgpsig_sha256 = "4f9eec95225d793bd22477c340c4209ab08ae8b97221116ebc8080c4a70e0e9c"
+
+[[package]]
+repo = "core"
+name = "gzip"
+arch = "x86_64"
+version = "1.15-1"
+filename = "gzip-1.15-1-x86_64.pkg.tar.zst"
+sha256 = "4a2d1fd90458bf9751b9aca418f8e8ae6d570cb4a406bd7dc646ad7162a720fa"
+pgpsig_sha256 = "67a1f9dc686e9206e13243241c931d19cc50e48210abbc0ecdb5f420ad051404"
+
+[[package]]
+repo = "core"
+name = "hwdata"
+arch = "any"
+version = "0.414-1"
+filename = "hwdata-0.414-1-any.pkg.tar.zst"
+sha256 = "381dfdc09868564c894c50e1649c8ef26db0f8a0997b3ef8ae300029248d5fce"
+pgpsig_sha256 = "238abe9cbef94878ad60c5958a2453bd08bd3fb0d01b7e5ae586a5eceeeaf92b"
+
+[[package]]
+repo = "core"
+name = "iana-etc"
+arch = "any"
+version = "20260617-1"
+filename = "iana-etc-20260617-1-any.pkg.tar.zst"
+sha256 = "f451da19de46e77177d959239e03b6ee837c93966ac72ca0b80a1e9a32abeb67"
+pgpsig_sha256 = "f9ff9653772fb84c915cc1b2968aeb97a9abd9883395c5c048c5ee6d8055cf1d"
+
+[[package]]
+repo = "core"
+name = "icu"
+arch = "x86_64"
+version = "78.3-1"
+filename = "icu-78.3-1-x86_64.pkg.tar.zst"
+sha256 = "118fe41efa6c550f3fe67893946dcea2c6cbb5272299a6ddf4160fb17f3e4bb0"
+pgpsig_sha256 = "f93029e13d7688093f8c4df591b6a63a7bb0c8e906be60ec11a2690b75ef72cd"
+
+[[package]]
+repo = "core"
+name = "iproute2"
+arch = "x86_64"
+version = "7.4.0-1"
+filename = "iproute2-7.4.0-1-x86_64.pkg.tar.zst"
+sha256 = "3b47ebf7b7991afb8a9580efcd90931e15d1b91384759b94571606c4c87b5c4d"
+pgpsig_sha256 = "316810e55cbe68ec3b98273e63dc6f052492a27c8b9346bd84d3bd4427ab4191"
+
+[[package]]
+repo = "core"
+name = "iptables"
+arch = "x86_64"
+version = "1:1.8.13-1"
+filename = "iptables-1:1.8.13-1-x86_64.pkg.tar.zst"
+sha256 = "c827ed573b29dd488317da6b61be22c5d12154378b6bceda35ced834e8bbbc94"
+pgpsig_sha256 = "7ed72ce25b9f17d784c8804c8ef427e99d98dd8d1419340b420068e6a37d6818"
+
+[[package]]
+repo = "core"
+name = "iputils"
+arch = "x86_64"
+version = "20250605-1"
+filename = "iputils-20250605-1-x86_64.pkg.tar.zst"
+sha256 = "7b7ef18785a9fb7767ecf793a9c87b474eec64440a55258f5c127861100d3933"
+pgpsig_sha256 = "85c8f049fa423c72a51b6dbf8700f674cfe4323ee0d9b3ae599dbe4aec2f43ec"
+
+[[package]]
+repo = "core"
+name = "jansson"
+arch = "x86_64"
+version = "2.15.1-1"
+filename = "jansson-2.15.1-1-x86_64.pkg.tar.zst"
+sha256 = "ff1ff9da9ec0520b30cc4add6160ba5a171d9a478408863a2d99b61f5bb9866b"
+pgpsig_sha256 = "dfbbeb1e20c20d6c53c4cd9e5b5bc3ad5ddebaa057f1ab0797d8d92cf400a944"
+
+[[package]]
+repo = "core"
+name = "json-c"
+arch = "x86_64"
+version = "0.19-1"
+filename = "json-c-0.19-1-x86_64.pkg.tar.zst"
+sha256 = "a2ebb9395bfc18a29abd21b6dd756519114e4e6241d6321588ada285ded4d63f"
+pgpsig_sha256 = "f95976479ebd904c0d76a74826f7913148f2c7ecfeb15b1ffaa6ac4b374e17eb"
+
+[[package]]
+repo = "core"
+name = "kbd"
+arch = "x86_64"
+version = "2.10.0-1"
+filename = "kbd-2.10.0-1-x86_64.pkg.tar.zst"
+sha256 = "9322a5fb74f43341835d22d3ea0cf1d88d91eb4c98ab9fcb816955e2159b4b41"
+pgpsig_sha256 = "814cdb34807782ac6315ff8de40222af19cf1883cf49601801d8f34943d5f831"
+
+[[package]]
+repo = "core"
+name = "keyutils"
+arch = "x86_64"
+version = "1.6.3-4"
+filename = "keyutils-1.6.3-4-x86_64.pkg.tar.zst"
+sha256 = "e3e5d4226bb7d213a6baddb997bf679a2b1106d95b5c2845b79bf8df1c3ef5fe"
+pgpsig_sha256 = "1d9019b6225c2ae2d801b61b178db0bea9b54959e84441adee59a1436354efa1"
+
+[[package]]
+repo = "core"
+name = "kmod"
+arch = "x86_64"
+version = "34.4-1"
+filename = "kmod-34.4-1-x86_64.pkg.tar.zst"
+sha256 = "f1d909a336480a198b679733c83a59d2aebcfe29e6b4c91687caa50e11a894f7"
+pgpsig_sha256 = "77d7c18bd71bca272b1d41c53df7fdf01e7affcd9fd37fe5bc17805f221378f7"
+
+[[package]]
+repo = "core"
+name = "krb5"
+arch = "x86_64"
+version = "1.22.5-1"
+filename = "krb5-1.22.5-1-x86_64.pkg.tar.zst"
+sha256 = "d1e30f7122e0d2a11e559997e71d75bbd24bda5c9ce91f4c113f59b472e50479"
+pgpsig_sha256 = "b9db0821d8a268458437ad5d1fd6bec87193f6c2844adeefffc9c7fd7894db33"
+
+[[package]]
+repo = "core"
+name = "leancrypto"
+arch = "x86_64"
+version = "1.9.1-1"
+filename = "leancrypto-1.9.1-1-x86_64.pkg.tar.zst"
+sha256 = "0494b72775287ab8a9f87dbb9a579cdde1e39fbb855e9040cf7bae793f04339f"
+pgpsig_sha256 = "499b7cc621320bce17d1eff4db6c3be3f49804c84909d158bb033f9b9de92ad1"
+
+[[package]]
+repo = "core"
+name = "libarchive"
+arch = "x86_64"
+version = "3.8.12-2"
+filename = "libarchive-3.8.12-2-x86_64.pkg.tar.zst"
+sha256 = "8296d436be5b07eb89e861fefb2369b3f6681c4b77a12b0bd025273459f85756"
+pgpsig_sha256 = "6af6d70e4c1b718cd2e2dc58ed38c927dd73a74f235d9049a334557c95835fcb"
+
+[[package]]
+repo = "core"
+name = "libasan"
+arch = "x86_64"
+version = "16.2.1+r23+gd564253eb6c8-1"
+filename = "libasan-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst"
+sha256 = "7f6c602ea97c01b67cf8261b87afa1a47c1eb383ded769aaef71475e781defdc"
+pgpsig_sha256 = "89eab8295fea81178c4433c23bc2cc82ed6381795953aee05ed2344ab7960396"
+
+[[package]]
+repo = "core"
+name = "libassuan"
+arch = "x86_64"
+version = "3.0.0-1"
+filename = "libassuan-3.0.0-1-x86_64.pkg.tar.zst"
+sha256 = "1843d675b324c9d549f3413dcbe653ec86876ac2898fc94423926ed30eab25a1"
+pgpsig_sha256 = "f8d4c1c6d838aa465bac7e47f1e71e0f0e6f61f087b4d8a5a19b2d540b9f74f9"
+
+[[package]]
+repo = "core"
+name = "libbpf"
+arch = "x86_64"
+version = "1.8.0-1"
+filename = "libbpf-1.8.0-1-x86_64.pkg.tar.zst"
+sha256 = "3f14dc1512ca84ceffdf73f5019313c3c0afc462ed6cc4a150d06963509bad4c"
+pgpsig_sha256 = "f399a5c12615b04bd28f3ddac48e94cc2c1c8b6cbb605af5c91e655f5ec58321"
+
+[[package]]
+repo = "core"
+name = "libcap"
+arch = "x86_64"
+version = "2.78-1"
+filename = "libcap-2.78-1-x86_64.pkg.tar.zst"
+sha256 = "3e984fe1d323b1c5a5fc60fef005776a4882fbca913d6fe3c41ad11128929ed1"
+pgpsig_sha256 = "ea04b0e2c6ed14aa62978b0048b17e01d55ace6959ab088edf006af209ebb6ee"
+
+[[package]]
+repo = "core"
+name = "libcap-ng"
+arch = "x86_64"
+version = "1.0-1"
+filename = "libcap-ng-1.0-1-x86_64.pkg.tar.zst"
+sha256 = "df8b527046626a5d7365c63d02d5183ac6ed8ea6d190f7a3ab65c624e29a2d35"
+pgpsig_sha256 = "3c29845becf91ea3e8a5dd684145684862b5d3f5422a6c48e1461ea77f099f10"
+
+[[package]]
+repo = "core"
+name = "libelf"
+arch = "x86_64"
+version = "0.197-1"
+filename = "libelf-0.197-1-x86_64.pkg.tar.zst"
+sha256 = "f8341a1e281ffd294d81891c95dfcd7cbcf9b5527b160d4b54848ec79a19abc1"
+pgpsig_sha256 = "8c1cd68bb070304887d80268bc220a449d4cd189ac92c0d0d382c39480dbed22"
+
+[[package]]
+repo = "core"
+name = "libevent"
+arch = "x86_64"
+version = "2.1.13-3"
+filename = "libevent-2.1.13-3-x86_64.pkg.tar.zst"
+sha256 = "23d4c0165431fd26ae4b58f0799c1ae184e8cbac12407aee060256f49d2ded3c"
+pgpsig_sha256 = "95887882b8c551d0bd1dc5d125a2023d0e2c1c48b2704684c934916080e3be8a"
+
+[[package]]
+repo = "core"
+name = "libffi"
+arch = "x86_64"
+version = "3.8.3-1"
+filename = "libffi-3.8.3-1-x86_64.pkg.tar.zst"
+sha256 = "d6711cc887a99b09f6d925f38a22290c44d3742bc897a8c1f2102c4d8025bc40"
+pgpsig_sha256 = "811635f7d28f295958dbbbd032b61c498e8d5c1e025a88ffea2025b2a54b70e9"
+
+[[package]]
+repo = "core"
+name = "libgcc"
+arch = "x86_64"
+version = "16.2.1+r23+gd564253eb6c8-1"
+filename = "libgcc-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst"
+sha256 = "7367dad49fc3229bde804816d412ab77306d433b1f92e4126b8b3ba3502c67d6"
+pgpsig_sha256 = "46cc24a39bec852df9b2047c57c47947b6bf15ecb1b11dcbe2740c308d04efba"
+
+[[package]]
+repo = "core"
+name = "libgcrypt"
+arch = "x86_64"
+version = "1.12.5-1"
+filename = "libgcrypt-1.12.5-1-x86_64.pkg.tar.zst"
+sha256 = "311845e6284e842d9a9d42fc9784ab45b3c5e609ccfd09d7bd25e526c8e68fa1"
+pgpsig_sha256 = "4fdf95f87d070433b742fc7143508e3532fe80d75e6abb4fe352355d6a809920"
+
+[[package]]
+repo = "core"
+name = "libgomp"
+arch = "x86_64"
+version = "16.2.1+r23+gd564253eb6c8-1"
+filename = "libgomp-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst"
+sha256 = "ffad807ed2ea36a29fe6da70dd77a6c476f1a1d5357cbec0b2481dbc84f303f4"
+pgpsig_sha256 = "fa4bd2bbd2bfe9c4c2e4f06b7879e8809b3f550a9eb55bb6957dd7562fa92c44"
+
+[[package]]
+repo = "core"
+name = "libgpg-error"
+arch = "x86_64"
+version = "1.62-1"
+filename = "libgpg-error-1.62-1-x86_64.pkg.tar.zst"
+sha256 = "3e59b981d1353581e5faa66f3831f7e2e0aabd1b514c12aad3d60a4c18612f58"
+pgpsig_sha256 = "6e9d51be0743560a5baf4305e7914c304b0fe1b3e262696f791f8d29ea01f535"
+
+[[package]]
+repo = "core"
+name = "libhwasan"
+arch = "x86_64"
+version = "16.2.1+r23+gd564253eb6c8-1"
+filename = "libhwasan-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst"
+sha256 = "299ad02f954643c8b0fb919b0d545ebba34816f0facc673399f79252b33ec018"
+pgpsig_sha256 = "0bed7e1f8494de20233794114830a225134b02129b978ac0942681c9bfa2429f"
+
+[[package]]
+repo = "core"
+name = "libidn2"
+arch = "x86_64"
+version = "2.3.8-1"
+filename = "libidn2-2.3.8-1-x86_64.pkg.tar.zst"
+sha256 = "1749bdd4c395913df18c57fdd42820d3de88738b7163b7aa254d13e3da7b1d9d"
+pgpsig_sha256 = "f0b60ed61fcf4d22afd0da0afd28327b116f0ff6f3d0b7e147d2e74080954805"
+
+[[package]]
+repo = "core"
+name = "libisl"
+arch = "x86_64"
+version = "0.28-1"
+filename = "libisl-0.28-1-x86_64.pkg.tar.zst"
+sha256 = "e72fd1165d674f440ff9882b514c999423098a5852ea41fa692db65f391c98c1"
+pgpsig_sha256 = "104503cf4b110a2e53021de8d85ebba051244c423281985b0fd63de9000f6c0a"
+
+[[package]]
+repo = "core"
+name = "libksba"
+arch = "x86_64"
+version = "1.8.1-1"
+filename = "libksba-1.8.1-1-x86_64.pkg.tar.zst"
+sha256 = "6aa88da7314b620af39ae619625b6ffac55f347c1a977cec3c4a0e4bc6f6a79d"
+pgpsig_sha256 = "a09d43844d28bcc00981d5395913f0dcbeb16e64b603156093a279732d705624"
+
+[[package]]
+repo = "core"
+name = "libldap"
+arch = "x86_64"
+version = "2.7.2-3"
+filename = "libldap-2.7.2-3-x86_64.pkg.tar.zst"
+sha256 = "645c593527caeb6cb5b3505c9a62f6b1725f250d7dec5f9db105b02dfcf0c899"
+pgpsig_sha256 = "42456013abec66afa8880311be2518961cced83b2cfd7b567392c4b03bc273b1"
+
+[[package]]
+repo = "core"
+name = "liblsan"
+arch = "x86_64"
+version = "16.2.1+r23+gd564253eb6c8-1"
+filename = "liblsan-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst"
+sha256 = "11b69f544a6f3d1c58d5612ebc336837e76567f2413b96900a6eb33d5de06e21"
+pgpsig_sha256 = "b26785e6b75eb226f6e3d94f5126df95fa34ffbe280c8865cfdbc74fef1090dd"
+
+[[package]]
+repo = "core"
+name = "libmakepkg-dropins"
+arch = "any"
+version = "20-2"
+filename = "libmakepkg-dropins-20-2-any.pkg.tar.zst"
+sha256 = "78c4e32d3140d11d2fd7d1bac6bcfdbdd34d3b59b56620f987fd28fd4334648e"
+pgpsig_sha256 = "e86d49d633f0398ac6b8013e0b3fe2804b88b68c79bde95f7d3ff512af681125"
+
+[[package]]
+repo = "core"
+name = "libmnl"
+arch = "x86_64"
+version = "1.0.5-2"
+filename = "libmnl-1.0.5-2-x86_64.pkg.tar.zst"
+sha256 = "1ee554fe2637bbee1da61f0bdbd3f9d1dd89ddbb9809cd5ef012540a748ff4a0"
+pgpsig_sha256 = "785af185aeead92c65a29ba9e2facee7eb4c4f053000cc0d7334430bc5a29b23"
+
+[[package]]
+repo = "core"
+name = "libmpc"
+arch = "x86_64"
+version = "1.4.1-1"
+filename = "libmpc-1.4.1-1-x86_64.pkg.tar.zst"
+sha256 = "880bdba957ebe5136449c7b61821e92628d7bdd43f370e5a0818d229372d3851"
+pgpsig_sha256 = "4bdb0ec0256b9ffab7c89951458d424d68397ae84740899abb9813be788f48e0"
+
+[[package]]
+repo = "core"
+name = "libnetfilter_conntrack"
+arch = "x86_64"
+version = "1.1.1-1"
+filename = "libnetfilter_conntrack-1.1.1-1-x86_64.pkg.tar.zst"
+sha256 = "9315ab4571be5d9764367f2e3d56004a127a7dfe6fbbfb1850c05efb674a8bdb"
+pgpsig_sha256 = "fc74469dbae09fc183238f506dade92abac352b1394f9e6ca030c11f875944c3"
+
+[[package]]
+repo = "core"
+name = "libnfnetlink"
+arch = "x86_64"
+version = "1.0.2-2"
+filename = "libnfnetlink-1.0.2-2-x86_64.pkg.tar.zst"
+sha256 = "b06f0d8f2723ac33155bf4f584d88906c5be68d3c3c8b4f3f0694a5874672727"
+pgpsig_sha256 = "2f241dbdbf3fcc09be3f6573e9d693da582fb3e9451ea1cebbcd5d7d044d214b"
+
+[[package]]
+repo = "core"
+name = "libnftnl"
+arch = "x86_64"
+version = "1.3.2-1"
+filename = "libnftnl-1.3.2-1-x86_64.pkg.tar.zst"
+sha256 = "99114ae2579be7e4cdd553209394572c75751e3af9a3581d742f59a558f08620"
+pgpsig_sha256 = "5759c410faa529b962b4f8566288a721da2e92f27e10ab6e4a417547c7582658"
+
+[[package]]
+repo = "core"
+name = "libnghttp2"
+arch = "x86_64"
+version = "1.72.0-1"
+filename = "libnghttp2-1.72.0-1-x86_64.pkg.tar.zst"
+sha256 = "44e56fae53cd8ceacccf057db82bb1b07377b5501fe7a97707c06fc11cf1ac98"
+pgpsig_sha256 = "d4baa3b15eb1b0c8635a58dcfe1f97bf23dab9e6e7181bc69b1a9543161166a7"
+
+[[package]]
+repo = "core"
+name = "libnghttp3"
+arch = "x86_64"
+version = "1.20.0-1"
+filename = "libnghttp3-1.20.0-1-x86_64.pkg.tar.zst"
+sha256 = "8dd1116b97261118f0606950e0722f19df9d288c6210d42eb826ff9043e65531"
+pgpsig_sha256 = "33414a381563078479e3172d3eb3bbeadd6f0a3da447a11e50962f2ab4bcd3cf"
+
+[[package]]
+repo = "core"
+name = "libngtcp2"
+arch = "x86_64"
+version = "1.27.0-1"
+filename = "libngtcp2-1.27.0-1-x86_64.pkg.tar.zst"
+sha256 = "ce99b563a4d7255a481671cace45dfca2f0c745baabece880f82806c56b02b98"
+pgpsig_sha256 = "a21e7a463e919ff84b86d40ff2d22fccc86f666ba655d8926927b8b488655e4e"
+
+[[package]]
+repo = "core"
+name = "libnl"
+arch = "x86_64"
+version = "3.12.0-2"
+filename = "libnl-3.12.0-2-x86_64.pkg.tar.zst"
+sha256 = "b70d8a8cbeda1f9a7c6565a805c7751bbbf0b302c399259b977eaeff647d9d4c"
+pgpsig_sha256 = "b30e341a7263b0466a7715ead8bec3de183c12d779c45764d9826b305492bb47"
+
+[[package]]
+repo = "core"
+name = "libnsl"
+arch = "x86_64"
+version = "2.0.1-2"
+filename = "libnsl-2.0.1-2-x86_64.pkg.tar.zst"
+sha256 = "4ba7b85b42fbda5a1f07e15b8f91c60faa4c5f9168cc27d49fcd20e3a3be8bd8"
+pgpsig_sha256 = "12514339d934bf96135478f200977a5f2fa955e7c443a30952611084741696c8"
+
+[[package]]
+repo = "core"
+name = "libp11-kit"
+arch = "x86_64"
+version = "0.26.6-1"
+filename = "libp11-kit-0.26.6-1-x86_64.pkg.tar.zst"
+sha256 = "d7aeee5e9f20e0af6d682c853ab9cf8fdc60f1140b222e23dc03be8e26e70669"
+pgpsig_sha256 = "a11464348b16c1ec203460582afc2392b1ef39b2cdbce860045eddb013b6bf18"
+
+[[package]]
+repo = "core"
+name = "libpcap"
+arch = "x86_64"
+version = "1.11.1-1"
+filename = "libpcap-1.11.1-1-x86_64.pkg.tar.zst"
+sha256 = "70482ef1b1a33f0b465f7eba7b7aea3fc7fdd0f3f5b3ef3f442fdbbbfda763dd"
+pgpsig_sha256 = "e9a9dee46770c85dcc0eb3d0a07631464c9512be72d2046ea082da3a436d4fec"
+
+[[package]]
+repo = "core"
+name = "libpsl"
+arch = "x86_64"
+version = "0.21.5-2"
+filename = "libpsl-0.21.5-2-x86_64.pkg.tar.zst"
+sha256 = "e07925c2487bd7deffdd57808b19561e80a4cb25a33e51dbd94efb673bc81944"
+pgpsig_sha256 = "a7c132152c77c1081517963da336e4a578b69eac26c7d8466ba21cf82cdb3429"
+
+[[package]]
+repo = "core"
+name = "libsasl"
+arch = "x86_64"
+version = "2.1.28-6"
+filename = "libsasl-2.1.28-6-x86_64.pkg.tar.zst"
+sha256 = "9b75f4798f35f6fb41a581a0903df8d275953ad8be417495ca2fa21f83dff1af"
+pgpsig_sha256 = "f4e087f71c3332960559c3b1f33aa544997819132fc88abab1e1621eabdbc9b7"
+
+[[package]]
+repo = "core"
+name = "libseccomp"
+arch = "x86_64"
+version = "2.6.2-1"
+filename = "libseccomp-2.6.2-1-x86_64.pkg.tar.zst"
+sha256 = "c9d02d05cdb05cf10096dda3ebaabcf0c7a63bef360886a50427e7fea9ecb3e8"
+pgpsig_sha256 = "1ff101a1858b976bf7450f10214d91d7047e906b1e23563de20aa806139e01dc"
+
+[[package]]
+repo = "core"
+name = "libsecret"
+arch = "x86_64"
+version = "0.21.8.2-1"
+filename = "libsecret-0.21.8.2-1-x86_64.pkg.tar.zst"
+sha256 = "311a982a109a3814ebc8f467215f9c92660b85833e1c65b6da16ba21d6f406ad"
+pgpsig_sha256 = "d88963189061038267d0c5a665268389565b0bdf7f47f09428a94c12f9ae73c1"
+
+[[package]]
+repo = "core"
+name = "libssh2"
+arch = "x86_64"
+version = "1.11.1-8"
+filename = "libssh2-1.11.1-8-x86_64.pkg.tar.zst"
+sha256 = "bffde249160fa014b6adb2ee46babb1978d3188d51e24a4de0d83689d7c1887f"
+pgpsig_sha256 = "6066f4951bcd487b51da2194eca86b55ececedba03d1c0110036a34cc8bb6e6e"
+
+[[package]]
+repo = "core"
+name = "libstdc++"
+arch = "x86_64"
+version = "16.2.1+r23+gd564253eb6c8-1"
+filename = "libstdc++-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst"
+sha256 = "15dc6bd2f3a2ee17fcd79a14325e9e0037722a592b2bdc55e1665d92112eaa51"
+pgpsig_sha256 = "2b33cf5ff95d0a669aceae8bb88abd2c3374f2e4ee4ea4402b771df4c483f719"
+
+[[package]]
+repo = "core"
+name = "libtasn1"
+arch = "x86_64"
+version = "4.21.0-1"
+filename = "libtasn1-4.21.0-1-x86_64.pkg.tar.zst"
+sha256 = "00e50489d3c00951380d578cf89ebd7d7a38d97269e7ca9ccc9cde146f1e21da"
+pgpsig_sha256 = "1fe8e06cf820063427f179f7d9bb33127fe30e13ad0d243450ea5cec06ff11d1"
+
+[[package]]
+repo = "core"
+name = "libtirpc"
+arch = "x86_64"
+version = "1.3.8-1"
+filename = "libtirpc-1.3.8-1-x86_64.pkg.tar.zst"
+sha256 = "4861eac60e6daffdf02366a09fc559ffe456e987410362793cd7faf91be22b30"
+pgpsig_sha256 = "99ba4c3784f24a396f65e9a8bed43a13d589477ecd31c6af323d4a41ac999560"
+
+[[package]]
+repo = "core"
+name = "libtsan"
+arch = "x86_64"
+version = "16.2.1+r23+gd564253eb6c8-1"
+filename = "libtsan-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst"
+sha256 = "8dd48336bb11dd0d15b9f5d0560166838802b21e3d279db25d6da96df19e0437"
+pgpsig_sha256 = "9028fc2090a8a75fc733779b1ce63496a94cc8865f7522f3fd089e7db0d1190e"
+
+[[package]]
+repo = "core"
+name = "libubsan"
+arch = "x86_64"
+version = "16.2.1+r23+gd564253eb6c8-1"
+filename = "libubsan-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst"
+sha256 = "eba85316fdf63265285624baa22724fbb93e15901696f99d2c2cbde2162ad71d"
+pgpsig_sha256 = "f47cc27546160de44d77862bcfa2357360fc3843f057cc2675bc3c992b86baf8"
+
+[[package]]
+repo = "core"
+name = "libunistring"
+arch = "x86_64"
+version = "1.5-1"
+filename = "libunistring-1.5-1-x86_64.pkg.tar.zst"
+sha256 = "9c3d80e025bad5e7ae89df3d6af60296768ba62fb132c720aa5dfe677feae663"
+pgpsig_sha256 = "b347ab8cba1e85bb8af70801b437d16828b1edb1c12f9993465485157f8007be"
+
+[[package]]
+repo = "core"
+name = "libusb"
+arch = "x86_64"
+version = "1.0.30-1"
+filename = "libusb-1.0.30-1-x86_64.pkg.tar.zst"
+sha256 = "8b75816afbb316dc92110d9ac542df3e20d9550fe949a1a1402b25366c0a2c6d"
+pgpsig_sha256 = "d7cc60fdf92601e05e65ab097e6761641d4615060207560b2e4e633ec42fa74d"
+
+[[package]]
+repo = "core"
+name = "libverto"
+arch = "x86_64"
+version = "0.3.2-6"
+filename = "libverto-0.3.2-6-x86_64.pkg.tar.zst"
+sha256 = "d0965b1b256e330e300c2bc3c699afa24f2d800dc476541039d452b606309496"
+pgpsig_sha256 = "4e3fff809bbd5f488886655e6a274521b5c2f65643c2e55b056fcb3c7d297e54"
+
+[[package]]
+repo = "core"
+name = "libxcrypt"
+arch = "x86_64"
+version = "4.5.2-1"
+filename = "libxcrypt-4.5.2-1-x86_64.pkg.tar.zst"
+sha256 = "7d324b88963786491391468203701efd2c812798a9c3fbcc4ff8a4ddb2d9f276"
+pgpsig_sha256 = "2f0abf1574489e64789e10d3c3aa97b7c1f9c7385e4d79e4c4c5cba1a10fb842"
+
+[[package]]
+repo = "core"
+name = "libxml2"
+arch = "x86_64"
+version = "2.15.4-1"
+filename = "libxml2-2.15.4-1-x86_64.pkg.tar.zst"
+sha256 = "a6b5c30f51a7ca7c85348de8e83280e6825a8f3e193cc6916ecd8e695d4a24bb"
+pgpsig_sha256 = "8f8fbec0c9d4f0d93200f44ed347bd3a6aac5c6540af0cbb814a6e2dd9394045"
+
+[[package]]
+repo = "core"
+name = "licenses"
+arch = "any"
+version = "20240728-1"
+filename = "licenses-20240728-1-any.pkg.tar.zst"
+sha256 = "47e9f4ad914da21f6326cc4eb84a788043523191f80d8e661b936b25d7fa1879"
+pgpsig_sha256 = "2bbc4c61f974d4d5c3f064a6eb77364ff14629f37a0e4ef81f03dbe98b2920cd"
+
+[[package]]
+repo = "core"
+name = "linux-api-headers"
+arch = "x86_64"
+version = "7.4-1"
+filename = "linux-api-headers-7.4-1-x86_64.pkg.tar.zst"
+sha256 = "c73d62767215cff7326e97e1663e031a39c0394757e8dc126cf305052d862939"
+pgpsig_sha256 = "a7941ee769513bade5bb3c26f62a4122e9a321ca5890dee2bfaab30ba790a5f3"
+
+[[package]]
+repo = "core"
+name = "linux-lts"
+arch = "x86_64"
+version = "6.18.71-2"
+filename = "linux-lts-6.18.71-2-x86_64.pkg.tar.zst"
+sha256 = "96c82cf332798ce46b5abf664b57b70dee78a263b6cac3e1bd15e141b16046c5"
+pgpsig_sha256 = "5e5092ff495b9e1a3e396d414ac54339e42a51375108552748e375479290cbed"
+
+[[package]]
+repo = "core"
+name = "lz4"
+arch = "x86_64"
+version = "1:1.11.1-1"
+filename = "lz4-1:1.11.1-1-x86_64.pkg.tar.zst"
+sha256 = "38ba71e406d8aae5bf90423959163e7a60933a0c0a540e84f32fdee02ca769e3"
+pgpsig_sha256 = "3f777db0613c75e8690873eb0d7fcbb9c62ac77a2c61d6cb3038f13c7a2dcdfa"
+
+[[package]]
+repo = "core"
+name = "mkinitcpio"
+arch = "any"
+version = "42.2-1"
+filename = "mkinitcpio-42.2-1-any.pkg.tar.zst"
+sha256 = "7c412bc5f45a145e11794d85d0c7945f038452a29655af4d4d433db1ae9db972"
+pgpsig_sha256 = "a9b32c08423a64cfa0fc3945a05512fd6d3641748255b5b9f167ab31f2b3482a"
+
+[[package]]
+repo = "core"
+name = "mkinitcpio-busybox"
+arch = "x86_64"
+version = "1.36.1-1"
+filename = "mkinitcpio-busybox-1.36.1-1-x86_64.pkg.tar.zst"
+sha256 = "573182e5dc39f49146d73e201bb2193372cc514e3a0fd09128205717a4fb558d"
+pgpsig_sha256 = "85389c6644744b0531b649f1ce788368af0734272feb5a2819ee41327f170397"
+
+[[package]]
+repo = "core"
+name = "mpfr"
+arch = "x86_64"
+version = "4.2.2-1"
+filename = "mpfr-4.2.2-1-x86_64.pkg.tar.zst"
+sha256 = "e765082b2c3260550887ccf34f6f0d24289fc5ca8c0949eb5c2e9937272ea80f"
+pgpsig_sha256 = "6618248ca1784abbd2d9116abc640ca6fb50e14b99ac3beea89ad71befd1ff3e"
+
+[[package]]
+repo = "core"
+name = "ncurses"
+arch = "x86_64"
+version = "6.6-2"
+filename = "ncurses-6.6-2-x86_64.pkg.tar.zst"
+sha256 = "9b80390fd681121443a45a51b74e2e2ade245ce22af8769915d63165b727e27c"
+pgpsig_sha256 = "1105f5b44b6b3f33fc8d62bab628c2c73b85a246646e79b174ef6ebbfe3df8a6"
+
+[[package]]
+repo = "core"
+name = "nettle"
+arch = "x86_64"
+version = "4.0-1"
+filename = "nettle-4.0-1-x86_64.pkg.tar.zst"
+sha256 = "679138a8405ca383aba7836d54fdc282db9394b7dc23c097b8965f70119adf13"
+pgpsig_sha256 = "f12ebb9488ac9190793201397136631c48134972ffe1e268b937864f5a42a099"
+
+[[package]]
+repo = "core"
+name = "npth"
+arch = "x86_64"
+version = "1.8-1"
+filename = "npth-1.8-1-x86_64.pkg.tar.zst"
+sha256 = "2f045edab9f7fd2c04667c5ba7f70c47da7b6fcfe87a99a857ab7ef5a12f39b4"
+pgpsig_sha256 = "09176d247c5d7d68a6feafebdf893c2e5dbe55bcde45ea1450f4d017815ec75c"
+
+[[package]]
+repo = "core"
+name = "openssl"
+arch = "x86_64"
+version = "4.1.1-1"
+filename = "openssl-4.1.1-1-x86_64.pkg.tar.zst"
+sha256 = "bcacca8db9a301e33791efa8405daddec9de78c3b046b9633d5d1516b1aa0dd1"
+pgpsig_sha256 = "de4b5be826285b10b74e4090f2eaaa80bc5703967349bf469d44fd94578d2beb"
+
+[[package]]
+repo = "core"
+name = "p11-kit"
+arch = "x86_64"
+version = "0.26.6-1"
+filename = "p11-kit-0.26.6-1-x86_64.pkg.tar.zst"
+sha256 = "64c16ca1b6eba940050eb774f9a69baaa739bb034d31b083bf1472e299b3081e"
+pgpsig_sha256 = "86aacbb5f3f2391c234999b72e7c91554bf23309a6b9bea8a11a7aa8290c61e9"
+
+[[package]]
+repo = "core"
+name = "pacman"
+arch = "x86_64"
+version = "7.1.0.r9.g54d9411-4"
+filename = "pacman-7.1.0.r9.g54d9411-4-x86_64.pkg.tar.zst"
+sha256 = "e7b847d2989de38ec17ce9e2ca2a7b585ca61604dda0c73bc285b44005b234b1"
+pgpsig_sha256 = "9bed4d04cab7c977a8e7f42a8745c7bc222b1b5d2643962a2e3a52c8ca851cb3"
+
+[[package]]
+repo = "core"
+name = "pacman-mirrorlist"
+arch = "any"
+version = "20260610-1"
+filename = "pacman-mirrorlist-20260610-1-any.pkg.tar.zst"
+sha256 = "f6008b33d950a4e4eb5930fe3852cceb0fe1fa5fdaff36125583201531fe4ae9"
+pgpsig_sha256 = "3e6c60299cfa759c4018faeff0fe2cc1df4000bfb1739b0a3bc9114a9570de48"
+
+[[package]]
+repo = "core"
+name = "pam"
+arch = "x86_64"
+version = "1.7.4-1"
+filename = "pam-1.7.4-1-x86_64.pkg.tar.zst"
+sha256 = "6fd2ce7610610e8010885e6a9c355cbbec1a68ba9dfd31030c5b678232ef4dcf"
+pgpsig_sha256 = "86ebc441d0ef8480f73d914926e66da0a8fe2133254b819f7a0b2a0cc1499b8c"
+
+[[package]]
+repo = "core"
+name = "pambase"
+arch = "any"
+version = "20260616-1"
+filename = "pambase-20260616-1-any.pkg.tar.zst"
+sha256 = "306265b486e3f7d2854d583202409cdd90f131368c92aa56f845822a5d2bbf65"
+pgpsig_sha256 = "9058ef8f2cea22f83d198b470a6ccb13faf8e59aa2443769ad1dc719d4c664ff"
+
+[[package]]
+repo = "core"
+name = "pciutils"
+arch = "x86_64"
+version = "3.15.0-1"
+filename = "pciutils-3.15.0-1-x86_64.pkg.tar.zst"
+sha256 = "994429cef5db515b020bc5125faab04a441677837ebc16f03da53aecca213915"
+pgpsig_sha256 = "fbc66e09f83e2003c1de8573b63d78736cfe15e6eb336647826b0c8734f41f72"
+
+[[package]]
+repo = "core"
+name = "pcre2"
+arch = "x86_64"
+version = "10.50-1"
+filename = "pcre2-10.50-1-x86_64.pkg.tar.zst"
+sha256 = "bf0822053028156773e490815bd16d67b0cdb28486ede23ef627daf19ae63c02"
+pgpsig_sha256 = "83914f9a50148e3a35bc705db04d6305d5e06ad4bb266809142975e8be868286"
+
+[[package]]
+repo = "core"
+name = "perl"
+arch = "x86_64"
+version = "5.44.0-1"
+filename = "perl-5.44.0-1-x86_64.pkg.tar.zst"
+sha256 = "f7170b9ac09dfc4d46decd5e953888a379215af0207e361bbd426efa53968c70"
+pgpsig_sha256 = "ab13249544e71e8f128494e2c24a0389b8ff4230319c37238ac71d08870ed740"
+
+[[package]]
+repo = "core"
+name = "pinentry"
+arch = "x86_64"
+version = "1.3.3-1"
+filename = "pinentry-1.3.3-1-x86_64.pkg.tar.zst"
+sha256 = "16dfcc18fc60f8c654687970a9b7253ce17a987c44119fe2ee37c760460fc557"
+pgpsig_sha256 = "6b86bbe881a31f3f61f5208a5445f6a6a7e28c163e7c65b84d3f6264c1108be0"
+
+[[package]]
+repo = "core"
+name = "pkgconf"
+arch = "x86_64"
+version = "3.0.11-1"
+filename = "pkgconf-3.0.11-1-x86_64.pkg.tar.zst"
+sha256 = "da534ddab613748216815fbe9b2dfe7cebe8fec913cbc2da90033e84cf7d7d54"
+pgpsig_sha256 = "152d5fe8b85908459fca979415b0fa313366157ea9ce322068465f7642d41051"
+
+[[package]]
+repo = "core"
+name = "popt"
+arch = "x86_64"
+version = "1.19-2"
+filename = "popt-1.19-2-x86_64.pkg.tar.zst"
+sha256 = "877635962b604efa79409c3d423f4fdffc4868776af3e0e804cc94a0b57ca151"
+pgpsig_sha256 = "e8fc1e82964776e0e7adb9e59372aaf66f23b905947a26e451adb6c908a24bff"
+
+[[package]]
+repo = "core"
+name = "procps-ng"
+arch = "x86_64"
+version = "4.0.8-1"
+filename = "procps-ng-4.0.8-1-x86_64.pkg.tar.zst"
+sha256 = "390b3f2a820e47f666a423aaf09ca5253d6b1ed07f99cd9f25231393f4443678"
+pgpsig_sha256 = "5eca0e6d3686fe9242436ac644d68e1f184c67c18527b5a447032713b496e2af"
+
+[[package]]
+repo = "core"
+name = "psmisc"
+arch = "x86_64"
+version = "23.7-2"
+filename = "psmisc-23.7-2-x86_64.pkg.tar.zst"
+sha256 = "b6722605ae0f2912d7498e87839c702275bfd9280b076e92e80474a847561bd4"
+pgpsig_sha256 = "c1cd5090c51f9d3fe480b108fdb14c24d9c66caa40ad25ba53ddd335cac51563"
+
+[[package]]
+repo = "core"
+name = "readline"
+arch = "x86_64"
+version = "8.3.6-1"
+filename = "readline-8.3.6-1-x86_64.pkg.tar.zst"
+sha256 = "016b2aeebfbe9dfb89283c52bb49487d95ea23a875d477da42d000a793613020"
+pgpsig_sha256 = "af09d1ae970195567187bf232e0cfdd24fa2a4a1652f6dc419f57a206e1dd9fd"
+
+[[package]]
+repo = "core"
+name = "sed"
+arch = "x86_64"
+version = "4.10-2"
+filename = "sed-4.10-2-x86_64.pkg.tar.zst"
+sha256 = "90733f34fe5791b554b935998df858350bcea53061257dba06829ce3533f8e01"
+pgpsig_sha256 = "244910461747529d48c4198b78c822762cd93cdf479103be6b4a5600a0703e63"
+
+[[package]]
+repo = "core"
+name = "shadow"
+arch = "x86_64"
+version = "4.20.5.arch1-1"
+filename = "shadow-4.20.5.arch1-1-x86_64.pkg.tar.zst"
+sha256 = "336e5d46881b10c06e02837e30c68ccd38848e36ee1701f4edf34a5617c4c21d"
+pgpsig_sha256 = "951c7ac53ca47aed0c14518462039084f6ed2a2fd2df233810eb92e31658d052"
+
+[[package]]
+repo = "core"
+name = "sqlite"
+arch = "x86_64"
+version = "3.55.0-1"
+filename = "sqlite-3.55.0-1-x86_64.pkg.tar.zst"
+sha256 = "782ab1c7cfbdc6dd710549652c644d01040158043f5c7720586e5a7abf93c277"
+pgpsig_sha256 = "d13b9026819747a28dc4bd0c67d18b65f774999a5aaf16b393dccce414104432"
+
+[[package]]
+repo = "core"
+name = "systemd"
+arch = "x86_64"
+version = "263-1"
+filename = "systemd-263-1-x86_64.pkg.tar.zst"
+sha256 = "fdd2544257b5371ff7dced3bee39bed752d41e0ceb60d750433a9a9fd01b8a45"
+pgpsig_sha256 = "40c6d6078743575570068290b8c1bbe4b58b3e4ff2f19ec18997431048180d0f"
+
+[[package]]
+repo = "core"
+name = "systemd-libs"
+arch = "x86_64"
+version = "263-1"
+filename = "systemd-libs-263-1-x86_64.pkg.tar.zst"
+sha256 = "d50c5f2ab2712359191ba70807e073334a2e1c9e3af9e608efce41ab492fc9f2"
+pgpsig_sha256 = "2e90d420c45a1ab669b5bd2688bb757a4fa80a2e3d4dddbf5a32f0eaf3f8c4bd"
+
+[[package]]
+repo = "core"
+name = "systemd-sysvcompat"
+arch = "x86_64"
+version = "263-1"
+filename = "systemd-sysvcompat-263-1-x86_64.pkg.tar.zst"
+sha256 = "b0e95864da9fa02951ef609deb4c985ea6d91d55ef615f41bcad198a6a360dec"
+pgpsig_sha256 = "0af342fc6a171dfccdb29baa942e71946affcf977e958a2e14ad823dd59eccae"
+
+[[package]]
+repo = "core"
+name = "tar"
+arch = "x86_64"
+version = "1.35-5"
+filename = "tar-1.35-5-x86_64.pkg.tar.zst"
+sha256 = "e8a3baa1b4bd754442f92c1c25794b9225700f931e1d2c175bb2e7d9a28725e7"
+pgpsig_sha256 = "997037089e82093ebea1cd02748fc5cfaa6ec0bd217d9931db679d0faac072b3"
+
+[[package]]
+repo = "core"
+name = "tpm2-tss"
+arch = "x86_64"
+version = "4.2.2s-2"
+filename = "tpm2-tss-4.2.2s-2-x86_64.pkg.tar.zst"
+sha256 = "04bae6177ed83b204bc4ff1e054b25eea8e820ac619809dcdaf67d97cff0e82a"
+pgpsig_sha256 = "5eea36c3ecb8a7d442748125dcbf113bf5e49ffb99a7dac6dc13f857ef1dc08d"
+
+[[package]]
+repo = "core"
+name = "tzdata"
+arch = "x86_64"
+version = "2026f-1"
+filename = "tzdata-2026f-1-x86_64.pkg.tar.zst"
+sha256 = "01436856cacfbac7eb539a25a91570f6c6a806d3bd2bfb2bcdf79e8bc49af5f4"
+pgpsig_sha256 = "5c8d49b7878e7f51b9dc3147278b62fc4c6546cdab5775e765916e1605206f15"
+
+[[package]]
+repo = "core"
+name = "util-linux"
+arch = "x86_64"
+version = "2.42.4-1"
+filename = "util-linux-2.42.4-1-x86_64.pkg.tar.zst"
+sha256 = "95b7096bf4b45274645f6bb96f5b5508af6ea80e5fccba29244abaa53a341962"
+pgpsig_sha256 = "3fbd1ba4d323e2bb047e39d1f3642744a86582d11ef502c3cc31469846e4c453"
+
+[[package]]
+repo = "core"
+name = "util-linux-libs"
+arch = "x86_64"
+version = "2.42.4-1"
+filename = "util-linux-libs-2.42.4-1-x86_64.pkg.tar.zst"
+sha256 = "56075bc7da9be4470da36a040195f98aac0afbc1edcc7e4f27e6d267dcaf9f37"
+pgpsig_sha256 = "bddb21c95e98285c7c424415e9995270f595bcf47b80689b1045d8ff81d4b3c9"
+
+[[package]]
+repo = "core"
+name = "xz"
+arch = "x86_64"
+version = "5.8.5-1"
+filename = "xz-5.8.5-1-x86_64.pkg.tar.zst"
+sha256 = "e2f16d6e1e8d9d72851f81b5a8a1e7c10a6340f6370227729384a6a569265228"
+pgpsig_sha256 = "9ef4d06764dd987ad2bdf5df7519cca1a0be7b3b6172e11f5665b1885fc19a4c"
+
+[[package]]
+repo = "core"
+name = "zlib"
+arch = "x86_64"
+version = "1:1.4-1"
+filename = "zlib-1:1.4-1-x86_64.pkg.tar.zst"
+sha256 = "a56796509f9b9e953e31b2fbeef5ae6bb61bff7e3e84cde3f4184581e9eb810c"
+pgpsig_sha256 = "368e7266fdf499c0c5a6775588eb85587ea30168f8ba3a42451e53d77e06e5e9"
+
+[[package]]
+repo = "core"
+name = "zstd"
+arch = "x86_64"
+version = "1.6.0-1"
+filename = "zstd-1.6.0-1-x86_64.pkg.tar.zst"
+sha256 = "db992d0d45957537d9839328060eea985cb30981622f3f9f71b70092ec203b7e"
+pgpsig_sha256 = "a0c21d51a2684d99ae4aa99cc056f9bb5a7daea1d6b1901c4982ca404c3d1dc3"
+
+[[package]]
+repo = "extra"
+name = "git"
+arch = "x86_64"
+version = "2.98.0-1"
+filename = "git-2.98.0-1-x86_64.pkg.tar.zst"
+sha256 = "ce7f9bce182d9788b353aca88ee11fc71a88042f8db57f77bf14a2d6d1ec125b"
+pgpsig_sha256 = "4ebe2a1d1f867708c79c694be1c7d4828ef2c4a5a40291f3434a01dd0c474229"
+
+[[package]]
+repo = "extra"
+name = "libsysprof-capture"
+arch = "x86_64"
+version = "51.0-1"
+filename = "libsysprof-capture-51.0-1-x86_64.pkg.tar.zst"
+sha256 = "4076158a6db4137615c241a7019309f8be3ceab9e5f91291385c4fb41a7c2921"
+pgpsig_sha256 = "f8abb60bfba64fb79493b5e214334c51c55e4f59b2aacb01789e8e12a19c9e07"
+
+[[package]]
+repo = "extra"
+name = "lmdb"
+arch = "x86_64"
+version = "0.9.35-1"
+filename = "lmdb-0.9.35-1-x86_64.pkg.tar.zst"
+sha256 = "50ae8083860e1ffadf4fab3c173a043fd97be41f5ceda7d2e77c528cd84d2386"
+pgpsig_sha256 = "82c1506e2e79a60816e87b4fb1dd06d0edd6cda2788b4a7f6425f72b4bfd4872"
+
+[[package]]
+repo = "extra"
+name = "nftables"
+arch = "x86_64"
+version = "1:1.1.7-3"
+filename = "nftables-1:1.1.7-3-x86_64.pkg.tar.zst"
+sha256 = "5a25cfdb19c370d01cfe81ce8c1e2e1fa9a2e05d51d1417578e8c425893a5b29"
+pgpsig_sha256 = "ba212826dd4228d60b23e0d7817b0f244f988bbdaad4e1d37ea09dbbe5716795"
+
+[[package]]
+repo = "extra"
+name = "perl-error"
+arch = "any"
+version = "0.17032-1"
+filename = "perl-error-0.17032-1-any.pkg.tar.zst"
+sha256 = "cf6ba24f25a04debc5c09b8a7d25d01ff5761e5675c57ae01ca11ccb940bf35c"
+pgpsig_sha256 = "ac913cbe7e3e757673ac0809285d6d2c236648d831416034c31119caeed8d3f0"
+
+[[package]]
+repo = "extra"
+name = "perl-mailtools"
+arch = "any"
+version = "2.22-3"
+filename = "perl-mailtools-2.22-3-any.pkg.tar.zst"
+sha256 = "d93f6c122fa2301c2bd02095b8aaf9c225b5f26f64bb25d2199bfa9a1d3f47ba"
+pgpsig_sha256 = "3bf340c8444991d8d8a16193da0f45f40245491adafeb82f8a82f1e2fb667ef8"
+
+[[package]]
+repo = "extra"
+name = "perl-timedate"
+arch = "any"
+version = "2.40-1"
+filename = "perl-timedate-2.40-1-any.pkg.tar.zst"
+sha256 = "aaa36e5406e45fb09aaf5337a897cca556fbdb307d0cddc421a7120ea8ccb482"
+pgpsig_sha256 = "bb1c4c2e4358e404c90ad55ba56be198368baf6647eb680c245ffce01a0ded34"
+
+[[package]]
+repo = "extra"
+name = "zlib-ng"
+arch = "x86_64"
+version = "2.3.3-1"
+filename = "zlib-ng-2.3.3-1-x86_64.pkg.tar.zst"
+sha256 = "52971dcf5ca5e763a070518da9d615be52ea8f645fd44ee323211b6251d1cc67"
+pgpsig_sha256 = "64e21f43c06cb7827f04e09a12fc99bfb3092c38433fd2cf3f0026f97560b306"

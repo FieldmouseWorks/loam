@@ -1,5 +1,6 @@
 mod spike0;
 mod sys;
+mod tier3;
 
 use anyhow::{Context, Result, bail};
 
@@ -25,7 +26,6 @@ fn main() {
 
 fn run() -> Result<()> {
     sys::mount_early_filesystems()?;
-    sys::load_storage_modules()?;
 
     let cmdline = sys::parse_cmdline()?;
     let mode = cmdline
@@ -35,10 +35,12 @@ fn run() -> Result<()> {
 
     match mode {
         "spike0-setup" => {
+            sys::load_storage_modules()?;
             let report = spike0::run_setup()?;
             spike0::emit_report(&report);
         }
         "spike0-verify" => {
+            sys::load_storage_modules()?;
             let expected = cmdline
                 .get("loam.expected")
                 .context("missing loam.expected on cmdline")?;
@@ -46,6 +48,7 @@ fn run() -> Result<()> {
             spike0::emit_report(&report);
         }
         "spike0-verify-explicit-only" => {
+            sys::load_storage_modules()?;
             let expected = cmdline
                 .get("loam.expected")
                 .context("missing loam.expected on cmdline")?;
@@ -53,8 +56,15 @@ fn run() -> Result<()> {
             spike0::emit_report(&report);
         }
         "spike0-tamper" => {
+            sys::load_storage_modules()?;
             let report = spike0::run_tamper(&cmdline)?;
             spike0::emit_report(&report);
+        }
+        "builder-boot" => {
+            tier3::run_builder_boot(&cmdline)?;
+        }
+        "tier3-boot" => {
+            tier3::run_tier3_boot(&cmdline)?;
         }
         other => bail!("unsupported loam.mode '{other}'"),
     }

@@ -279,7 +279,7 @@ impl SpikeLock {
     }
 }
 
-fn fetch_workspace_cargo_deps(cache_dir: &Path) -> Result<PathBuf> {
+pub(crate) fn fetch_workspace_cargo_deps(cache_dir: &Path) -> Result<PathBuf> {
     let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
@@ -349,7 +349,7 @@ pub fn verify_file_sha256(path: &Path, expected: &str) -> Result<()> {
     verify_reader_sha256(file, &norm.display().to_string(), expected)
 }
 
-fn ensure_cached_file(path: &Path, url: &str, expected_sha256: &str) -> Result<bool> {
+pub(crate) fn ensure_cached_file(path: &Path, url: &str, expected_sha256: &str) -> Result<bool> {
     let path = confine_scratch_file(path)?;
     if path.is_file() {
         let actual = sha256_file(&path)?;
@@ -427,7 +427,7 @@ fn ensure_cached_file(path: &Path, url: &str, expected_sha256: &str) -> Result<b
     Ok(true)
 }
 
-fn validate_sha256(value: &str, field: &str) -> Result<()> {
+pub(crate) fn validate_sha256(value: &str, field: &str) -> Result<()> {
     ensure!(
         value.len() == 64
             && value
@@ -438,7 +438,7 @@ fn validate_sha256(value: &str, field: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_pgp_fingerprint(value: &str) -> Result<()> {
+pub(crate) fn validate_pgp_fingerprint(value: &str) -> Result<()> {
     ensure!(
         value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid OpenPGP v4 fingerprint '{value}': expected 40 hex characters"
@@ -446,7 +446,7 @@ fn validate_pgp_fingerprint(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_path_segment(value: &str, field: &str) -> Result<()> {
+pub(crate) fn validate_path_segment(value: &str, field: &str) -> Result<()> {
     ensure!(
         !value.is_empty()
             && !value.contains('/')
