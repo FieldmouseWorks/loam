@@ -37,6 +37,7 @@ pub fn mount_early_filesystems() -> Result<()> {
         "/mnt/store",
         "/mnt/view",
         "/mnt/manifest",
+        "/mnt/persist",
         "/mnt/builder",
         "/sysroot",
     ] {

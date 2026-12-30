@@ -11,6 +11,7 @@ use loam::diag::{Diagnostic, redact_secrets_in_text};
 use loam::linker::compile_manifest_file;
 use loam::lock::SpikeLock;
 use loam::m1_suite::run_m1_all_tiers_suite;
+use loam::m2_boot::run_m2_boot_suite;
 use loam::render::render_config;
 use loam::scratch::MANDATED_SCRATCH_ROOT;
 use loam::seed_lock::SeedLock;
@@ -609,9 +610,16 @@ fn run_test(args: &[String]) -> ExitCode {
             };
             run_test_all(&manifest_path, &lock_path, &scratch_dir, json_mode)
         }
+        Some("m2-boot") => {
+            let Some(lock_path) = lock_path else {
+                eprintln!("--lock <lock.toml> is required for `--tier m2-boot`");
+                return ExitCode::from(2);
+            };
+            run_test_m2_boot(&manifest_path, &lock_path, &scratch_dir, json_mode)
+        }
         _ => {
             eprintln!(
-                "unsupported or missing --tier (supported: compiler, userspace, spike0, boot, all)"
+                "unsupported or missing --tier (supported: compiler, userspace, spike0, boot, m2-boot, all)"
             );
             ExitCode::from(2)
         }
@@ -750,6 +758,45 @@ fn run_test_all(
         }
         Err(err) => {
             emit_error(json_mode, "E_M1_SUITE", &format!("{err:#}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_test_m2_boot(
+    manifest_path: &Path,
+    lock_path: &Path,
+    scratch_dir: &Path,
+    json_mode: bool,
+) -> ExitCode {
+    match run_m2_boot_suite(manifest_path, lock_path, scratch_dir) {
+        Ok(report) => {
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&report).expect("json"));
+            } else {
+                println!(
+                    "m2-boot: ok={} cases={}/{}",
+                    report.ok,
+                    report.cases.iter().filter(|c| c.passed).count(),
+                    report.cases.len()
+                );
+                for case in &report.cases {
+                    println!(
+                        "  [{}] {}: {}",
+                        if case.passed { "PASS" } else { "FAIL" },
+                        case.name,
+                        case.detail
+                    );
+                }
+            }
+            if report.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => {
+            emit_error(json_mode, "E_M2_BOOT", &format!("{err:#}"));
             ExitCode::FAILURE
         }
     }

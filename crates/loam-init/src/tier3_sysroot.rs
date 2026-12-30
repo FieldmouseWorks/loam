@@ -6,17 +6,24 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use loam_core::app_ref::AppRef;
+use loam_core::durable::kernel_boot_id;
+use loam_core::jcs::to_jcs_bytes;
+use loam_core::manifests::{
+    BOOT_CONTEXT_SCHEMA, BOOT_CRITICAL_MASKS, BootContext, MOUNT_REGISTRY_SCHEMA,
+    VerifiedMountRecord, VerifiedMountRegistry,
+};
 use loam_core::seed::SeedManifest;
 use loam_core::systemd::{
     systemd_quote_exec_arg, validate_finite_stop_timeout, validate_runtime_socket,
     validate_service_message, validate_unit_name,
 };
 use rustix::fs::{Gid, Uid, chown};
-use rustix::mount::{MountFlags, mount};
+use rustix::mount::{MountFlags, mount, mount_remount};
 use serde::Deserialize;
 
+use crate::boot_mode::ResolvedBootAuth;
 use crate::sys;
-use crate::tier3::{InitFailure, MANIFEST_MNT, MountedProducts, SYSROOT};
+use crate::tier3::{InitFailure, MountedProducts, SYSROOT};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,6 +102,7 @@ pub(crate) fn init_sysroot_skeleton() -> Result<()> {
         "opt/loam",
         "opt/loam/apps",
         "opt/loam/configs",
+        "persist",
         "mnt",
     ] {
         fs::create_dir_all(Path::new(SYSROOT).join(rel))?;
@@ -126,10 +134,12 @@ pub(crate) fn init_sysroot_skeleton() -> Result<()> {
 }
 
 pub(crate) fn prepare_sysroot(
-    manifest: &SeedManifest,
+    auth: &ResolvedBootAuth,
     mounted: &MountedProducts,
     enable_e1: bool,
+    enable_m2_probe: bool,
 ) -> std::result::Result<(), InitFailure> {
+    let manifest = &auth.manifest;
     let sysroot = Path::new(SYSROOT);
     let vendor_etc = sysroot.join("usr/share/loam/vendor-etc");
     let etc = sysroot.join("etc");
@@ -165,7 +175,7 @@ pub(crate) fn prepare_sysroot(
         InitFailure::from_anyhow("project_config_etc", "project_config_error", insecure, e)
     })?;
 
-    stage_run_loam_current(mounted)
+    stage_run_loam_runtime(auth, mounted)
         .map_err(|e| InitFailure::from_anyhow("prepare_sysroot", "sysroot_error", insecure, e))?;
 
     let (resolved_in_sysroot, runtime_exec, stop_secs, abort_secs) =
@@ -180,18 +190,18 @@ pub(crate) fn prepare_sysroot(
     write_app_service_unit(sysroot, &app_svc, &runtime_exec, stop_secs, abort_secs)
         .map_err(|e| InitFailure::from_anyhow("write_app_unit", "write_unit_error", insecure, e))?;
 
-    let unit_dir = etc.join("systemd/system");
-    for masked in [
-        "systemd-sysusers.service",
-        "systemd-firstboot.service",
-        "serial-getty@ttyS0.service",
-        "getty@tty1.service",
-    ] {
-        symlink("/dev/null", unit_dir.join(masked)).map_err(|e| {
+    // Pre-PID-1 mandatory vendor masks in /run/systemd/system (M2_SPEC.md §3.4, R2-8).
+    let run_unit_dir = Path::new("/run/systemd/system");
+    fs::create_dir_all(run_unit_dir).map_err(|e| {
+        InitFailure::from_anyhow("prepare_sysroot", "sysroot_error", insecure, e.into())
+    })?;
+    for masked in BOOT_CRITICAL_MASKS {
+        symlink("/dev/null", run_unit_dir.join(masked)).map_err(|e| {
             InitFailure::from_anyhow("prepare_sysroot", "sysroot_error", insecure, e.into())
         })?;
     }
 
+    let unit_dir = etc.join("systemd/system");
     if enable_e1 {
         stage_tier3_e1_probe(
             mounted,
@@ -202,6 +212,10 @@ pub(crate) fn prepare_sysroot(
             &unit_dir,
         )
         .map_err(|e| InitFailure::from_anyhow("prepare_sysroot", "sysroot_error", insecure, e))?;
+    } else if enable_m2_probe {
+        stage_m2_boot_probe(auth, mounted, &app_svc, &runtime_exec, &unit_dir).map_err(|e| {
+            InitFailure::from_anyhow("prepare_sysroot", "sysroot_error", insecure, e)
+        })?;
     }
 
     Ok(())
@@ -278,23 +292,227 @@ fn project_config_etc(
     Ok((host_cfg, accounts, app_svc))
 }
 
-fn stage_run_loam_current(mounted: &MountedProducts) -> Result<()> {
+/// Materializes the unified M2 runtime layout under `/run/loam/` before
+/// `/run` is moved into `/sysroot/run`:
+/// - immutable `/run/loam/generations/<seed_sha256>/{apps,config,seed.json}`
+/// - symlink `/run/loam/current -> /run/loam/generations/<seed_sha256>` (S20)
+/// - read-only bind-mounted `/run/loam/trust/{pubkey.ed25519,expect.json,boot-context.json}`
+/// - `STATX_MNT_ID_UNIQUE` mount registry `/run/loam/mounts.json` (R2-11)
+fn stage_run_loam_runtime(auth: &ResolvedBootAuth, mounted: &MountedProducts) -> Result<()> {
     let run_loam = Path::new("/run/loam");
-    let run_cur = run_loam.join("current");
-    fs::create_dir_all(&run_cur)?;
-    fs::copy(
-        Path::new(MANIFEST_MNT).join("seed.json"),
-        run_loam.join("booted-seed.json"),
-    )?;
+    let gen_dir = run_loam.join("generations").join(&auth.seed_sha256);
+    fs::create_dir_all(&gen_dir)?;
+    fs::set_permissions(&gen_dir, fs::Permissions::from_mode(0o755))?;
+
+    let seed_dst = gen_dir.join("seed.json");
+    fs::write(&seed_dst, &auth.seed_bytes)?;
+    fs::set_permissions(&seed_dst, fs::Permissions::from_mode(0o444))?;
     symlink(
         format!("/opt/loam/apps/{}", mounted.apps_hex),
-        run_cur.join("apps"),
+        gen_dir.join("apps"),
     )?;
     symlink(
         format!("/opt/loam/configs/{}", mounted.config_hex),
-        run_cur.join("config"),
+        gen_dir.join("config"),
     )?;
-    symlink("/run/loam/booted-seed.json", run_cur.join("seed.json"))?;
+    symlink(
+        format!("/run/loam/generations/{}", auth.seed_sha256),
+        run_loam.join("current"),
+    )?;
+
+    let kboot = kernel_boot_id()?;
+    let boot_ctx = BootContext {
+        schema: BOOT_CONTEXT_SCHEMA,
+        boot_mode: auth.mode,
+        boot_selection: auth.selection,
+        boot_id: auth.boot_id.clone(),
+        kernel_boot_id: kboot.clone(),
+        booted_seed_sha256: auth.seed_sha256.clone(),
+        base_erofs_verity_digest: auth.manifest.products.base.erofs_verity_digest.clone(),
+        base_abi_id: auth.manifest.products.base.abi_id.clone(),
+        boot_critical_digest: auth.manifest.products.config.boot_critical_digest.clone(),
+        state_digest: auth.manifest.products.state.digest.clone(),
+        store_repo_path: "/run/loam/store/repo".to_string(),
+        persist_root: auth.persist_mounted.then(|| "/persist".to_string()),
+        consumed_trial_id: auth.consumed_trial_id.clone(),
+        boot_critical_masks: BOOT_CRITICAL_MASKS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+    };
+
+    let trust_dir = run_loam.join("trust");
+    fs::create_dir_all(&trust_dir)?;
+    fs::set_permissions(&trust_dir, fs::Permissions::from_mode(0o755))?;
+    let pk_dst = trust_dir.join("pubkey.ed25519");
+    fs::write(&pk_dst, auth.pubkey)?;
+    fs::set_permissions(&pk_dst, fs::Permissions::from_mode(0o444))?;
+    let exp_dst = trust_dir.join("expect.json");
+    fs::write(&exp_dst, to_jcs_bytes(&auth.expectation)?)?;
+    fs::set_permissions(&exp_dst, fs::Permissions::from_mode(0o444))?;
+    let ctx_dst = trust_dir.join("boot-context.json");
+    fs::write(&ctx_dst, to_jcs_bytes(&boot_ctx)?)?;
+    fs::set_permissions(&ctx_dst, fs::Permissions::from_mode(0o444))?;
+
+    // Bind-mount /run/loam/trust onto itself read-only before switch_root.
+    mount(&trust_dir, &trust_dir, "", MountFlags::BIND, None)
+        .context("bind-mounting /run/loam/trust")?;
+    mount_remount(
+        &trust_dir,
+        MountFlags::BIND
+            | MountFlags::RDONLY
+            | MountFlags::NOSUID
+            | MountFlags::NODEV
+            | MountFlags::NOEXEC,
+        "",
+    )
+    .context("remounting /run/loam/trust read-only")?;
+
+    let mut mounts = BTreeMap::new();
+    mounts.insert(
+        "/usr".to_string(),
+        VerifiedMountRecord {
+            kind: "base".to_string(),
+            erofs_verity_digest: format!("fsverity-sha256:{}", mounted.base_hex),
+            mnt_id_unique: mounted.base_mnt_id_unique,
+        },
+    );
+    mounts.insert(
+        format!("/opt/loam/apps/{}", mounted.apps_hex),
+        VerifiedMountRecord {
+            kind: "apps".to_string(),
+            erofs_verity_digest: format!("fsverity-sha256:{}", mounted.apps_hex),
+            mnt_id_unique: mounted.apps_mnt_id_unique,
+        },
+    );
+    mounts.insert(
+        format!("/opt/loam/configs/{}", mounted.config_hex),
+        VerifiedMountRecord {
+            kind: "config".to_string(),
+            erofs_verity_digest: format!("fsverity-sha256:{}", mounted.config_hex),
+            mnt_id_unique: mounted.config_mnt_id_unique,
+        },
+    );
+    let mount_reg = VerifiedMountRegistry {
+        schema: MOUNT_REGISTRY_SCHEMA,
+        kernel_boot_id: kboot,
+        mounts,
+    };
+    let reg_dst = run_loam.join("mounts.json");
+    fs::write(&reg_dst, to_jcs_bytes(&mount_reg)?)?;
+    fs::set_permissions(&reg_dst, fs::Permissions::from_mode(0o644))?;
+    Ok(())
+}
+
+fn stage_m2_boot_probe(
+    auth: &ResolvedBootAuth,
+    mounted: &MountedProducts,
+    app_svc: &ConfigAppService,
+    runtime_exec: &str,
+    unit_dir: &Path,
+) -> Result<()> {
+    let probe_dst = Path::new("/run/loam/m2-boot-probe.sh");
+    let script = r#"#!/usr/bin/bash
+set -euo pipefail
+KREL="$(uname -r)"
+PID1_COMM="$(cat /proc/1/comm 2>/dev/null || echo unknown)"
+STEP="init"
+emit_fail() {
+  local msg="failed at step ${STEP}"
+  printf '\nLOAM_REPORT_BEGIN\n{"ok":false,"mode":"m2-boot-probe","kernel_release":"%s","pid1_comm":"%s","failed_step":"%s","error":"%s"}\nLOAM_REPORT_END\n' \
+    "$KREL" "$PID1_COMM" "$STEP" "$msg"
+}
+trap 'if [ $? -ne 0 ]; then emit_fail; fi' EXIT
+
+STEP="check_current_symlink"
+[ -L /run/loam/current ]
+CUR_TARGET="$(readlink /run/loam/current)"
+[ "$CUR_TARGET" = "/run/loam/generations/${LOAM_BOOTED_SEED}" ]
+[ "$(readlink /run/loam/current/apps)" = "/opt/loam/apps/${LOAM_APPS_DIGEST}" ]
+[ "$(readlink /run/loam/current/config)" = "/opt/loam/configs/${LOAM_CONFIG_DIGEST}" ]
+[ -s /run/loam/current/seed.json ]
+
+STEP="check_trust_ro"
+TRUST_OPTS="$(awk '$2 == "/run/loam/trust" { print $4; exit }' /proc/mounts)"
+[[ ",$TRUST_OPTS," == *",ro,"* ]]
+if touch /run/loam/trust/should-fail 2>/dev/null; then
+  exit 1
+fi
+[ -s /run/loam/trust/pubkey.ed25519 ]
+[ -s /run/loam/trust/expect.json ]
+[ -s /run/loam/trust/boot-context.json ]
+
+STEP="check_mounts_registry"
+[ -s /run/loam/mounts.json ]
+grep -Fq '"/usr"' /run/loam/mounts.json
+grep -Fq '"mnt_id_unique":' /run/loam/mounts.json
+
+STEP="check_persist_rw"
+PERSIST_LINE="$(awk '$2 == "/persist" { print $3 " " $4; exit }' /proc/mounts)"
+[[ "$PERSIST_LINE" == ext4\ * ]]
+[[ ",${PERSIST_LINE#* }," == *",rw,"* ]]
+[ -s /persist/var/lib/loam/deployments/authorized.json ]
+
+STEP="check_pre_pid1_masks"
+[ "$(systemctl show -p LoadState --value systemd-sysusers.service)" = "masked" ]
+[ "$(systemctl show -p LoadState --value systemd-firstboot.service)" = "masked" ]
+
+STEP="check_probe_service"
+LOAM_PROBE_EXEC="$(cat /run/loam/probe-exec.txt)"
+for _ in $(seq 1 40); do
+  if systemctl is-active --quiet "$LOAM_PROBE_UNIT" && [ -S "$LOAM_PROBE_SOCKET" ]; then
+    break
+  fi
+  sleep 0.1
+done
+systemctl is-active --quiet "$LOAM_PROBE_UNIT"
+PROBE_MSG_JSON="$("$LOAM_PROBE_EXEC" --query "$LOAM_PROBE_SOCKET" --expect-message-file /run/loam/expected-message.txt)"
+BOOT_CTX_JSON="$(cat /run/loam/trust/boot-context.json)"
+AUTH_JSON="$(cat /persist/var/lib/loam/deployments/authorized.json)"
+MOUNTS_JSON="$(cat /run/loam/mounts.json)"
+
+trap - EXIT
+printf '\nLOAM_REPORT_BEGIN\n{"ok":true,"mode":"m2-boot-probe","kernel_release":"%s","pid1_comm":"%s","current_target":"%s","trust_ro":true,"persist_rw":true,"sysusers_masked":true,"probe_message":%s,"boot_context":%s,"authorized":%s,"mounts":%s}\nLOAM_REPORT_END\n' \
+  "$KREL" "$PID1_COMM" "$CUR_TARGET" "$PROBE_MSG_JSON" "$BOOT_CTX_JSON" "$AUTH_JSON" "$MOUNTS_JSON"
+"#;
+    fs::write(probe_dst, script)?;
+    fs::set_permissions(probe_dst, fs::Permissions::from_mode(0o755))?;
+    fs::write("/run/loam/expected-message.txt", &app_svc.message)?;
+    fs::write("/run/loam/probe-exec.txt", runtime_exec)?;
+
+    let probe_unit = format!(
+        "[Unit]\n\
+         Description=Loam M2 Step 2 Boot Auth Verification Probe\n\
+         After=multi-user.target {}\n\
+         SuccessAction=poweroff-immediate\n\
+         FailureAction=poweroff-immediate\n\
+         \n\
+         [Service]\n\
+         Type=oneshot\n\
+         Environment=LOAM_PROBE_UNIT={}\n\
+         Environment=LOAM_PROBE_SOCKET={}\n\
+         Environment=LOAM_BOOTED_SEED={}\n\
+         Environment=LOAM_APPS_DIGEST={}\n\
+         Environment=LOAM_CONFIG_DIGEST={}\n\
+         ExecStart=/run/loam/m2-boot-probe.sh\n\
+         StandardOutput=tty\n\
+         StandardError=tty\n\
+         TTYPath=/dev/ttyS0\n\
+         \n\
+         [Install]\n\
+         WantedBy=multi-user.target\n",
+        app_svc.unit_name,
+        app_svc.unit_name,
+        app_svc.socket,
+        auth.seed_sha256,
+        mounted.apps_hex,
+        mounted.config_hex
+    );
+    fs::write(unit_dir.join("loam-m2-boot-probe.service"), probe_unit)?;
+    symlink(
+        "../loam-m2-boot-probe.service",
+        unit_dir.join("multi-user.target.wants/loam-m2-boot-probe.service"),
+    )?;
     Ok(())
 }
 

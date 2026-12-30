@@ -699,6 +699,8 @@ fn build_unsigned_seed_with_evidence(
                 kernel_sha256: format!("sha256:{}", tier3_assets.vmlinuz_sha256),
                 initrd_sha256: format!("sha256:{}", tier3_assets.initrd_sha256),
                 abi_id: built.base_abi_id.clone(),
+                microcode_sha256: None,
+                cmdline_policy: None,
             },
             apps: AppsProduct {
                 erofs_verity_digest: built.apps_erofs_verity_digest.clone(),

@@ -1,7 +1,11 @@
 pub mod app_ref;
+pub mod boot_auth;
+pub mod durable;
 pub mod jcs;
+pub mod manifests;
 pub mod rpc;
 pub mod seed;
+pub mod state_contract;
 pub mod systemd;
 pub mod vendor_units;
 

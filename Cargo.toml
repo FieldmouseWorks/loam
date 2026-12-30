@@ -23,7 +23,7 @@ getrandom = "0.4"
 hex = "0.4"
 loam-core = { path = "crates/loam-core" }
 openssl = { version = "0.10", features = ["vendored"] }
-rustix = { version = "1.1", features = ["fs", "mount", "process", "system"] }
+rustix = { version = "1.1", features = ["fs", "mount", "process", "system", "time"] }
 # Used strictly for non-interactive public-key verification of Arch packages (no private-key ops).
 sequoia-openpgp = { version = "2.6", default-features = false, features = ["crypto-rust", "allow-experimental-crypto", "allow-variable-time-crypto"] }
 serde = { version = "1", features = ["derive"] }

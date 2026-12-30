@@ -545,15 +545,8 @@ fn check_seed_built_digest_guards(
 ) -> Result<(), String> {
     let empty_apps = BTreeSet::new();
     let empty_schemas = BTreeMap::new();
-    let matching_built = BuiltProductDigests {
-        base_erofs_verity_digest: prev_seed.products.base.erofs_verity_digest.clone(),
-        base_abi_id: prev_seed.products.base.abi_id.clone(),
-        kernel_sha256: prev_seed.products.base.kernel_sha256.clone(),
-        initrd_sha256: prev_seed.products.base.initrd_sha256.clone(),
-        apps_erofs_verity_digest: prev_seed.products.apps.erofs_verity_digest.clone(),
-        apps_requires_base: prev_seed.products.apps.requires_base.clone(),
-        config_erofs_verity_digest: r1.config_erofs_verity_digest.clone(),
-    };
+    let mut matching_built = BuiltProductDigests::from_seed(prev_seed);
+    matching_built.config_erofs_verity_digest = r1.config_erofs_verity_digest.clone();
     let bad_existing = BTreeMap::from([("/persist/var/lib/loam".into(), 99u32)]);
     let p_built_i7 = plan_against_seed(
         prev_seed,
@@ -637,6 +630,8 @@ fn synthetic_signed_seed_for(r: &RenderedConfig) -> Result<SeedManifest, String>
                 kernel_sha256: format!("sha256:{h}"),
                 initrd_sha256: format!("sha256:{h}"),
                 abi_id: format!("sha256:{h}"),
+                microcode_sha256: None,
+                cmdline_policy: None,
             },
             apps: AppsProduct {
                 erofs_verity_digest: format!("fsverity-sha256:{h}"),

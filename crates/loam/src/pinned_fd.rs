@@ -41,6 +41,25 @@ impl PinnedTempScratchFile {
         })
     }
 
+    /// Creates an unnamed `O_TMPFILE` R/W inode inside `parent_dir` populated
+    /// with `bytes`, fsynced and rewound to offset 0.
+    pub fn create_from_bytes(bytes: &[u8], parent_dir: &Path, label: &str) -> Result<Self> {
+        let (parent_norm, parent_fd) = ensure_confined_dir_fd(parent_dir)?;
+        let mut dst_file = open_unnamed_rw_inode(&parent_fd, &parent_norm, label)?;
+        dst_file
+            .write_all(bytes)
+            .with_context(|| format!("writing unnamed inode for '{label}'"))?;
+        dst_file
+            .sync_all()
+            .with_context(|| format!("fsyncing unnamed inode for '{label}'"))?;
+        dst_file
+            .seek(SeekFrom::Start(0))
+            .with_context(|| format!("rewinding unnamed inode for '{label}'"))?;
+        Ok(Self {
+            file: Some(dst_file),
+        })
+    }
+
     pub fn file(&self) -> Result<&File> {
         self.file
             .as_ref()
@@ -100,20 +119,29 @@ pub fn write_new_pinned_readonly_scratch_file(
 /// traversal, immune to parent or filename replacement races) and verifies
 /// `(st_dev, st_ino)` equality.
 pub fn open_readonly_inode_fd(file: &File) -> Result<File> {
+    reopen_inode_fd(file, OFlags::RDONLY | OFlags::CLOEXEC, "read-only")
+}
+
+/// Opens a fresh independent `O_RDWR | O_CLOEXEC` open file description to the
+/// exact same inode as `file` via `/proc/self/fd/<fd>`. Each child QEMU run
+/// receives its own open file description so kernel `F_OFD_SETLK` write locks
+/// acquired by QEMU are released as soon as that run's descriptors close,
+/// allowing sequential boots against the same mutable `O_TMPFILE` disk.
+pub fn open_readwrite_inode_fd(file: &File) -> Result<File> {
+    reopen_inode_fd(file, OFlags::RDWR | OFlags::CLOEXEC, "read-write")
+}
+
+fn reopen_inode_fd(file: &File, flags: OFlags, mode_label: &str) -> Result<File> {
     let proc_fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
-    let ro_fd = open(
-        &proc_fd_path,
-        OFlags::RDONLY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .with_context(|| format!("opening read-only inode handle via {proc_fd_path}"))?;
+    let fd = open(&proc_fd_path, flags, Mode::empty())
+        .with_context(|| format!("opening {mode_label} inode handle via {proc_fd_path}"))?;
     let orig_st = fstat(file).context("fstat pinned scratch file")?;
-    let ro_st = fstat(&ro_fd).context("fstat read-only pinned scratch file")?;
+    let new_st = fstat(&fd).with_context(|| format!("fstat {mode_label} pinned scratch file"))?;
     ensure!(
-        orig_st.st_dev == ro_st.st_dev && orig_st.st_ino == ro_st.st_ino,
-        "read-only reopen inode mismatch on pinned scratch file"
+        orig_st.st_dev == new_st.st_dev && orig_st.st_ino == new_st.st_ino,
+        "{mode_label} reopen inode mismatch on pinned scratch file"
     );
-    Ok(File::from(ro_fd))
+    Ok(File::from(fd))
 }
 
 /// Duplicates `file` into an inheritable descriptor (`FD_CLOEXEC` cleared) for
@@ -237,6 +265,20 @@ mod tests {
             std::fs::read_dir(&dir_path).unwrap().count(),
             entries_before
         );
+
+        let rw_h1 = open_readwrite_inode_fd(&rw).unwrap();
+        rustix::fs::flock(&rw_h1, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+        let rw_h2 = open_readwrite_inode_fd(&rw).unwrap();
+        assert!(
+            rustix::fs::flock(&rw_h2, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+                .is_err(),
+            "independent OFD must observe exclusive lock while first OFD is open"
+        );
+        drop(rw_h1);
+        rustix::fs::flock(&rw_h2, rustix::fs::FlockOperation::NonBlockingLockExclusive).expect(
+            "dropping first independent OFD must release its lock while base handle stays open",
+        );
+        drop(rw_h2);
 
         let mut pinned = PinnedTempScratchFile { file: Some(rw) };
         let mut ro = pinned.seal_readonly().unwrap();

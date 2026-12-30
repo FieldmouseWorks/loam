@@ -11,6 +11,9 @@ use anyhow::{Context, Result, bail};
 use composefs::fsverity::{FsVerityHashValue, Sha256HashValue};
 use composefs::mount::{MountOptions, mount_at};
 use composefs::repository::{IntegrityPolicy, Repository, VerityState};
+use loam_core::boot_auth::compute_boot_id;
+use loam_core::durable::statx_mnt_id_unique;
+use loam_core::manifests::{BootMode, BootSelection};
 use loam_core::seed::{
     AuthPolicy, SeedManifest, TrustExpectation, strip_digest_prefix, verify_seed,
 };
@@ -19,6 +22,9 @@ use rustix::mount::{MountFlags, mount, mount_move};
 use rustix::process::chroot;
 use serde::Serialize;
 
+use crate::boot_mode::{
+    PERSIST_MNT, ResolvedBootAuth, enforce_boot_state_contracts, verify_boot_from_persist,
+};
 use crate::spike0::{classify_error, emit_report, verify_mount_line};
 use crate::sys;
 use crate::tier3_sysroot::{init_sysroot_skeleton, prepare_sysroot};
@@ -92,8 +98,12 @@ impl InitFailure {
 
 pub(crate) struct MountedProducts {
     pub detected_insecure: bool,
+    pub base_hex: String,
     pub apps_hex: String,
     pub config_hex: String,
+    pub base_mnt_id_unique: u64,
+    pub apps_mnt_id_unique: u64,
+    pub config_mnt_id_unique: u64,
     pub apps_sysroot_path: PathBuf,
     pub config_sysroot_path: PathBuf,
 }
@@ -169,54 +179,99 @@ pub fn run_builder_boot(cmdline: &BTreeMap<String, String>) -> Result<()> {
     Ok(())
 }
 
-/// Runs Tier 3 cold-boot verification: verifies `seed.json` on `/dev/vdb`,
-/// mounts all three verity-protected `composefs` products from read-only
-/// `/dev/vda`, materializes `/sysroot/etc`, cold-reads verified product inputs,
-/// and `switch_root`s into Arch `systemd`. On any verification/mount/read
-/// failure, emits a structured `Tier3InitReport` and returns `Ok(())` so PID 1
-/// powers off cleanly.
+/// Runs Tier 3 / production cold-boot verification:
+/// - In `loam.seed=<seed_sha256>` direct-launch mode (M1): verifies `seed.json`
+///   on read-only `/dev/vdb`.
+/// - In `loam.boot=<boot_id>` production mode (M2+): resolves `authorized.json`
+///   on `/dev/vdb` (`/persist`), durably consumes single-use `pending_trial`
+///   when applicable, verifies Ed25519 signature + `compute_boot_id == loam.boot`,
+///   and enforces unconditional boot-time `I7` before `switch_root`.
+///
+/// On any verification/mount/read failure, flushes & unmounts `/mnt/persist`,
+/// emits a structured `Tier3InitReport`, and returns `Ok(())` so PID 1 powers
+/// off cleanly.
 pub fn run_tier3_boot(cmdline: &BTreeMap<String, String>) -> Result<()> {
     sys::load_modules_from_order_file(Path::new("/usr/lib/modules/load-order.txt"))?;
 
-    let expected_seed = match cmdline.get("loam.seed") {
-        Some(v) => v.as_str(),
-        None => {
+    let loam_boot = cmdline.get("loam.boot").map(String::as_str);
+    let loam_seed = cmdline.get("loam.seed").map(String::as_str);
+    let auth = match (loam_boot, loam_seed) {
+        (Some(_), Some(_)) => {
+            emit_failure(
+                "tier3-boot",
+                InitFailure::simple(
+                    "parse_cmdline",
+                    "conflicting_boot_selector",
+                    None,
+                    "both loam.boot and loam.seed specified on kernel cmdline".into(),
+                ),
+            );
+            return Ok(());
+        }
+        (None, None) => {
             emit_failure(
                 "tier3-boot",
                 InitFailure::simple(
                     "parse_cmdline",
                     "missing_loam_seed",
                     None,
-                    "missing loam.seed".into(),
+                    "missing loam.boot or loam.seed on kernel cmdline".into(),
                 ),
             );
             return Ok(());
         }
+        (Some(boot_id), None) => {
+            let fallback = cmdline.get("loam.fallback").map(String::as_str);
+            match verify_boot_from_persist(boot_id, fallback) {
+                Ok(a) => a,
+                Err(fail) => {
+                    let _ = sys::unmount_clean(PERSIST_MNT);
+                    emit_failure("tier3-boot", fail);
+                    return Ok(());
+                }
+            }
+        }
+        (None, Some(expected_seed)) => match verify_manifest_from_vdb(expected_seed) {
+            Ok(a) => a,
+            Err(fail) => {
+                emit_failure("tier3-boot", fail);
+                return Ok(());
+            }
+        },
     };
 
-    let manifest = match verify_manifest_from_vdb(expected_seed) {
+    let (mounted, repo) = match mount_three_products(&auth.manifest, false) {
         Ok(m) => m,
         Err(fail) => {
+            cleanup_failed_boot(auth.persist_mounted);
             emit_failure("tier3-boot", fail);
             return Ok(());
         }
     };
 
-    let mounted = match mount_three_products(&manifest, false) {
-        Ok(m) => m,
-        Err(fail) => {
-            emit_failure("tier3-boot", fail);
-            return Ok(());
-        }
-    };
+    if let Err(fail) = enforce_boot_state_contracts(&auth, &mounted, &repo) {
+        cleanup_failed_boot(auth.persist_mounted);
+        emit_failure("tier3-boot", fail);
+        return Ok(());
+    }
+    drop(repo);
 
     let enable_e1 = cmdline.get("loam.e1_probe").map(String::as_str) == Some("1");
-    if let Err(fail) = prepare_sysroot(&manifest, &mounted, enable_e1) {
+    let enable_m2_probe = cmdline.get("loam.m2_boot_probe").map(String::as_str) == Some("1");
+    if let Err(fail) = prepare_sysroot(&auth, &mounted, enable_e1, enable_m2_probe) {
+        cleanup_failed_boot(auth.persist_mounted);
         emit_failure("tier3-boot", fail);
         return Ok(());
     }
 
-    switch_root_to_systemd()
+    switch_root_to_systemd(auth.persist_mounted)
+}
+
+fn cleanup_failed_boot(persist_mounted: bool) {
+    rustix::fs::sync();
+    if persist_mounted {
+        let _ = sys::unmount_clean(PERSIST_MNT);
+    }
 }
 
 /// Read-only negative verification probe for `E7` Case 9b across `base`,
@@ -245,23 +300,23 @@ pub fn run_tier3_verify_explicit_only(cmdline: &BTreeMap<String, String>) -> Res
         }
     };
 
-    let manifest = match verify_manifest_from_vdb(expected_seed) {
-        Ok(m) => m,
+    let auth = match verify_manifest_from_vdb(expected_seed) {
+        Ok(a) => a,
         Err(fail) => {
             emit_failure(MODE, fail);
             return Ok(());
         }
     };
 
-    let res = mount_three_products(&manifest, true);
+    let res = mount_three_products(&auth.manifest, true).map(|(m, _)| m);
     if let Ok(apps_hex) = strip_digest_prefix(
-        &manifest.products.apps.erofs_verity_digest,
+        &auth.manifest.products.apps.erofs_verity_digest,
         "fsverity-sha256:",
     ) {
         let _ = sys::unmount_clean(&format!("{SYSROOT}/opt/loam/apps/{apps_hex}"));
     }
     if let Ok(cfg_hex) = strip_digest_prefix(
-        &manifest.products.config.erofs_verity_digest,
+        &auth.manifest.products.config.erofs_verity_digest,
         "fsverity-sha256:",
     ) {
         let _ = sys::unmount_clean(&format!("{SYSROOT}/opt/loam/configs/{cfg_hex}"));
@@ -285,13 +340,8 @@ pub fn run_tier3_verify_explicit_only(cmdline: &BTreeMap<String, String>) -> Res
     Ok(())
 }
 
-fn verify_manifest_from_vdb(expected_seed: &str) -> std::result::Result<SeedManifest, InitFailure> {
-    sys::wait_for_device(Path::new(MANIFEST_DEV), Duration::from_secs(10))
-        .and_then(|()| sys::mount_erofs_ro(MANIFEST_DEV, MANIFEST_MNT))
-        .map_err(|e| {
-            InitFailure::simple("mount_manifest", "mount_error", None, format!("{e:#}"))
-        })?;
-
+pub(crate) fn load_embedded_trust_anchor()
+-> std::result::Result<([u8; 32], TrustExpectation), InitFailure> {
     let pubkey_bytes = fs::read(TRUST_PUBKEY_PATH).map_err(|e| {
         InitFailure::simple(
             "load_trust_anchor",
@@ -324,6 +374,19 @@ fn verify_manifest_from_vdb(expected_seed: &str) -> std::result::Result<SeedMani
             format!("{e}"),
         )
     })?;
+    Ok((pubkey, expectation))
+}
+
+fn verify_manifest_from_vdb(
+    expected_seed: &str,
+) -> std::result::Result<ResolvedBootAuth, InitFailure> {
+    sys::wait_for_device(Path::new(MANIFEST_DEV), Duration::from_secs(10))
+        .and_then(|()| sys::mount_erofs_ro(MANIFEST_DEV, MANIFEST_MNT))
+        .map_err(|e| {
+            InitFailure::simple("mount_manifest", "mount_error", None, format!("{e:#}"))
+        })?;
+
+    let (pubkey, expectation) = load_embedded_trust_anchor()?;
 
     let seed_bytes = fs::read(Path::new(MANIFEST_MNT).join("seed.json"))
         .map_err(|e| InitFailure::simple("read_seed", "missing_seed_json", None, format!("{e}")))?;
@@ -352,14 +415,33 @@ fn verify_manifest_from_vdb(expected_seed: &str) -> std::result::Result<SeedMani
         }
     };
 
-    verify_seed(
+    let manifest = verify_seed(
         &seed_bytes,
         expected_seed,
         &pubkey,
         &expectation,
         auth_policy.as_ref(),
     )
-    .map_err(|e| InitFailure::simple("verify_seed", e.kind(), None, e.to_string()))
+    .map_err(|e| InitFailure::simple("verify_seed", e.kind(), None, e.to_string()))?;
+
+    let boot_id = compute_boot_id(&manifest).map_err(|e| {
+        InitFailure::simple("compute_boot_id", "boot_id_error", None, format!("{e:#}"))
+    })?;
+
+    Ok(ResolvedBootAuth {
+        mode: BootMode::Seed,
+        selection: BootSelection::DirectSeed,
+        boot_id,
+        seed_sha256: expected_seed.to_string(),
+        seed_bytes,
+        manifest,
+        pubkey,
+        expectation,
+        consumed_trial_id: None,
+        retained_slots: Vec::new(),
+        min_policy_epoch: auth_policy.map_or(1, |p| p.min_policy_epoch),
+        persist_mounted: false,
+    })
 }
 
 fn open_and_enforce_repo_policy(
@@ -409,7 +491,7 @@ fn open_and_enforce_repo_policy(
 fn mount_three_products(
     manifest: &SeedManifest,
     explicit_only_probe: bool,
-) -> std::result::Result<MountedProducts, InitFailure> {
+) -> std::result::Result<(MountedProducts, Repository<Sha256HashValue>), InitFailure> {
     let (repo, detected_insecure) = open_and_enforce_repo_policy(explicit_only_probe)?;
 
     init_sysroot_skeleton().map_err(|e| {
@@ -432,7 +514,8 @@ fn mount_three_products(
             Some(detected_insecure),
             format!("{e:#}"),
         )
-    })?;
+    })?
+    .to_string();
     let apps_hex = strip_digest_prefix(
         &manifest.products.apps.erofs_verity_digest,
         "fsverity-sha256:",
@@ -466,9 +549,11 @@ fn mount_three_products(
         .join("opt/loam/configs")
         .join(&config_hex);
 
-    mount_verified_product(&repo, base_hex, &usr_dst, "mount_base", detected_insecure)?;
-    mount_verified_product(&repo, &apps_hex, &apps_dst, "mount_apps", detected_insecure)?;
-    mount_verified_product(
+    let base_mnt_id_unique =
+        mount_verified_product(&repo, &base_hex, &usr_dst, "mount_base", detected_insecure)?;
+    let apps_mnt_id_unique =
+        mount_verified_product(&repo, &apps_hex, &apps_dst, "mount_apps", detected_insecure)?;
+    let config_mnt_id_unique = mount_verified_product(
         &repo,
         &config_hex,
         &cfg_dst,
@@ -476,13 +561,20 @@ fn mount_three_products(
         detected_insecure,
     )?;
 
-    Ok(MountedProducts {
-        detected_insecure,
-        apps_hex,
-        config_hex,
-        apps_sysroot_path: apps_dst,
-        config_sysroot_path: cfg_dst,
-    })
+    Ok((
+        MountedProducts {
+            detected_insecure,
+            base_hex,
+            apps_hex,
+            config_hex,
+            base_mnt_id_unique,
+            apps_mnt_id_unique,
+            config_mnt_id_unique,
+            apps_sysroot_path: apps_dst,
+            config_sysroot_path: cfg_dst,
+        },
+        repo,
+    ))
 }
 
 fn mount_verified_product(
@@ -491,7 +583,7 @@ fn mount_verified_product(
     target: &Path,
     phase: &'static str,
     detected_insecure: bool,
-) -> std::result::Result<(), InitFailure> {
+) -> std::result::Result<u64, InitFailure> {
     fs::create_dir_all(target).map_err(|e| {
         InitFailure::simple(
             phase,
@@ -530,13 +622,27 @@ fn mount_verified_product(
             format!("{e:#}"),
         )
     })?;
-    Ok(())
+    let mnt_id_unique = statx_mnt_id_unique(target, true).map_err(|e| {
+        InitFailure::simple(
+            phase,
+            "mount_id_error",
+            Some(detected_insecure),
+            format!("{e:#}"),
+        )
+    })?;
+    Ok(mnt_id_unique)
 }
 
-fn switch_root_to_systemd() -> Result<()> {
-    sys::unmount_clean(MANIFEST_MNT)?;
+fn switch_root_to_systemd(persist_mounted: bool) -> Result<()> {
+    if persist_mounted {
+        mount_move(PERSIST_MNT, format!("{SYSROOT}/persist"))
+            .context("moving /mnt/persist -> /sysroot/persist")?;
+    } else {
+        sys::unmount_clean(MANIFEST_MNT)?;
+    }
 
-    // Keep the underlying ext4-verity composefs store alive across switch_root.
+    // Keep the underlying ext4-verity composefs store alive across switch_root
+    // BEFORE moving /run -> /sysroot/run (S20).
     fs::create_dir_all("/run/loam/store")?;
     mount_move(STORE_MNT, "/run/loam/store").context("moving /mnt/store -> /run/loam/store")?;
 

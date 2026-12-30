@@ -1,10 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use loam_core::seed::SeedManifest;
+use loam_core::app_ref::AppEntry;
+use loam_core::boot_auth::{DEFAULT_CMDLINE_POLICY, compute_boot_id, compute_boot_id_from_fields};
+use loam_core::seed::{
+    AppsProduct, BaseProduct, ConfigProduct, EROFS_IMAGE_FORMAT, SEED_FORMAT, SeedManifest,
+    SeedProducts, StateProduct,
+};
+pub use loam_core::state_contract::{
+    StateContractSpec, StateContractViolation, check_state_contract_transition,
+};
 use serde::{Deserialize, Serialize};
 
-use crate::diag::redact_secrets_in_text;
-use crate::ir::{RestartPolicy, StateContractSpec, UnitExec, UnitSpec};
+use crate::classify_diff::{
+    classify_flags, collect_config_transition_reasons, collect_seed_built_reasons,
+    compute_restart_units_for_apps, compute_unit_actions, derive_changed_apps, partition_products,
+};
+use crate::ir::RestartPolicy;
 use crate::render::RenderedConfig;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,11 +35,18 @@ pub struct BuildReason {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StateContractViolation {
-    pub path: String,
-    pub rule: String,
-    pub detail: String,
+impl BuildReason {
+    pub(crate) fn new(
+        product: impl Into<String>,
+        field: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            product: product.into(),
+            field: field.into(),
+            detail: detail.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -50,170 +68,69 @@ pub struct PlanReport {
     pub runners: usize,
 }
 
-/// Optional already-built product digests supplied by `loam build` when
-/// classifying against a previously signed `seed.json`.
+/// Optional already-built product digests supplied by `loam build` or verified
+/// candidate `seed.json` when classifying against a previously signed `seed.json`.
 #[derive(Debug, Clone)]
 pub struct BuiltProductDigests {
+    pub policy_epoch: u64,
     pub base_erofs_verity_digest: String,
     pub base_abi_id: String,
     pub kernel_sha256: String,
     pub initrd_sha256: String,
+    pub microcode_sha256: Option<String>,
+    pub cmdline_policy: Option<String>,
     pub apps_erofs_verity_digest: String,
     pub apps_requires_base: String,
+    pub apps_entries: BTreeMap<String, AppEntry>,
     pub config_erofs_verity_digest: String,
 }
 
-/// Enforces `CANON.md` §7 (`I7`) state-contract forward & rollback safety across
-/// `previous`, any observed `existing_schemas` on disk, and every retained
-/// automatic fallback:
-/// - Forward safety: `existing_schema ∈ candidate.reads` (when the observed
-///   schema is unknown, conservatively covers `previous.reads ∪ previous.may_write`).
-/// - Rollback safety: `candidate.may_write ⊆ previous.reads` (and every fallback's `reads`).
-/// - Ownership / UID / GID stability & non-removal.
-pub fn check_state_contract_transition(
-    previous: &BTreeMap<String, StateContractSpec>,
-    candidate: &BTreeMap<String, StateContractSpec>,
-    existing_schemas: &BTreeMap<String, u32>,
-    retained_fallbacks: &[&BTreeMap<String, StateContractSpec>],
-) -> Vec<StateContractViolation> {
-    let mut violations = Vec::new();
-    for (path, prev) in previous {
-        let Some(cand) = candidate.get(path) else {
-            violations.push(StateContractViolation {
-                path: path.clone(),
-                rule: "contract_removed".into(),
-                detail: format!(
-                    "persistent state contract '{path}' removed in candidate; explicit migration required"
-                ),
-            });
-            continue;
-        };
-        check_single_state_contract(
-            path,
-            prev,
-            cand,
-            existing_schemas.get(path).copied(),
-            &mut violations,
-        );
-    }
-
-    // Also enforce forward safety for any existing on-disk schema path not in `previous` (S6).
-    for (path, &existing) in existing_schemas {
-        if previous.contains_key(path) {
-            continue;
-        }
-        match candidate.get(path) {
-            None => violations.push(StateContractViolation {
-                path: path.clone(),
-                rule: "contract_removed".into(),
-                detail: format!(
-                    "existing persisted data v{existing} at '{path}' has no state contract in candidate"
-                ),
-            }),
-            Some(cand) if !cand.reads.contains(&existing) => {
-                violations.push(StateContractViolation {
-                    path: path.clone(),
-                    rule: "forward_safety".into(),
-                    detail: format!(
-                        "existing schema v{existing} at '{path}' is not in candidate.reads {:?}",
-                        cand.reads
-                    ),
-                });
-            }
-            Some(_) => {}
+impl BuiltProductDigests {
+    pub fn from_seed(seed: &SeedManifest) -> Self {
+        Self {
+            policy_epoch: seed.policy_epoch,
+            base_erofs_verity_digest: seed.products.base.erofs_verity_digest.clone(),
+            base_abi_id: seed.products.base.abi_id.clone(),
+            kernel_sha256: seed.products.base.kernel_sha256.clone(),
+            initrd_sha256: seed.products.base.initrd_sha256.clone(),
+            microcode_sha256: seed.products.base.microcode_sha256.clone(),
+            cmdline_policy: seed.products.base.cmdline_policy.clone(),
+            apps_erofs_verity_digest: seed.products.apps.erofs_verity_digest.clone(),
+            apps_requires_base: seed.products.apps.requires_base.clone(),
+            apps_entries: seed.products.apps.entries.clone(),
+            config_erofs_verity_digest: seed.products.config.erofs_verity_digest.clone(),
         }
     }
-
-    // Enforce rollback & ownership safety against ALL retained fallbacks for EVERY
-    // candidate path, including paths absent from `previous` and reintroduced in
-    // `candidate` (R2-2, R3-2).
-    for (path, cand) in candidate {
-        for (fb_idx, fb_map) in retained_fallbacks.iter().enumerate() {
-            if let Some(fb) = fb_map.get(path) {
-                if cand.owner_user != fb.owner_user || cand.uid != fb.uid || cand.gid != fb.gid {
-                    violations.push(StateContractViolation {
-                        path: path.clone(),
-                        rule: "ownership_drift".into(),
-                        detail: format!(
-                            "state contract '{path}' changed ownership relative to fallback[{fb_idx}] from {} ({}:{}) to {} ({}:{})",
-                            fb.owner_user, fb.uid, fb.gid, cand.owner_user, cand.uid, cand.gid
-                        ),
-                    });
-                }
-                if !cand.may_write.is_subset(&fb.reads) {
-                    violations.push(StateContractViolation {
-                        path: path.clone(),
-                        rule: "rollback_safety".into(),
-                        detail: format!(
-                            "candidate.may_write {:?} at '{path}' is not a subset of fallback[{fb_idx}].reads {:?}",
-                            cand.may_write, fb.reads
-                        ),
-                    });
-                }
-            }
-        }
-    }
-
-    violations
 }
 
-fn check_single_state_contract(
-    path: &str,
-    prev: &StateContractSpec,
-    cand: &StateContractSpec,
-    existing_schema: Option<u32>,
-    violations: &mut Vec<StateContractViolation>,
-) {
-    if cand.owner_user != prev.owner_user || cand.uid != prev.uid || cand.gid != prev.gid {
-        violations.push(StateContractViolation {
-            path: path.into(),
-            rule: "ownership_drift".into(),
-            detail: format!(
-                "state contract '{path}' changed ownership from {} ({}:{}) to {} ({}:{})",
-                prev.owner_user, prev.uid, prev.gid, cand.owner_user, cand.uid, cand.gid
-            ),
-        });
-    }
-
-    // Forward safety: if exact on-disk schema is known, check existing ∈ cand.reads;
-    // otherwise conservatively cover every schema `prev` could read or write (S6).
-    if let Some(existing) = existing_schema {
-        if !cand.reads.contains(&existing) {
-            violations.push(StateContractViolation {
-                path: path.into(),
-                rule: "forward_safety".into(),
-                detail: format!(
-                    "existing schema v{existing} at '{path}' is not in candidate.reads {:?}",
-                    cand.reads
-                ),
-            });
+impl PlanReport {
+    #[allow(clippy::too_many_arguments)]
+    fn for_candidate(
+        cand: &RenderedConfig,
+        classification: TransitionClass,
+        reused_products: Vec<String>,
+        rebuilt_products: Vec<String>,
+        restart_units: Vec<String>,
+        deferred_next_start_units: Vec<String>,
+        reasons: Vec<BuildReason>,
+        state_violations: Vec<StateContractViolation>,
+    ) -> Self {
+        Self {
+            host: cand.host_name.clone(),
+            target: cand.target.clone(),
+            classification,
+            reused_products,
+            rebuilt_products,
+            restart_units,
+            deferred_next_start_units,
+            reasons,
+            state_violations,
+            config_tree_sha256: cand.config_tree_sha256.clone(),
+            config_erofs_verity_digest: cand.config_erofs_verity_digest.clone(),
+            boot_critical_digest: cand.boot_critical_digest.clone(),
+            state_digest: cand.state_digest.clone(),
+            runners: cand.boot_blockers.len(),
         }
-    } else {
-        let possible_existing: BTreeSet<u32> = prev.reads.union(&prev.may_write).copied().collect();
-        for v in possible_existing {
-            if !cand.reads.contains(&v) {
-                violations.push(StateContractViolation {
-                    path: path.into(),
-                    rule: "forward_safety".into(),
-                    detail: format!(
-                        "possible existing schema v{v} (from previous reads/may_write) at '{path}' is not in candidate.reads {:?}",
-                        cand.reads
-                    ),
-                });
-            }
-        }
-    }
-
-    // Rollback safety: candidate.may_write ⊆ previous.reads.
-    if !cand.may_write.is_subset(&prev.reads) {
-        violations.push(StateContractViolation {
-            path: path.into(),
-            rule: "rollback_safety".into(),
-            detail: format!(
-                "candidate.may_write {:?} at '{path}' is not a subset of previous.reads {:?}",
-                cand.may_write, prev.reads
-            ),
-        });
     }
 }
 
@@ -225,26 +142,20 @@ pub fn plan_initial(cand: &RenderedConfig) -> PlanReport {
         .filter(|u| u.restart_policy == RestartPolicy::RestartOnChange)
         .map(|u| u.name.clone())
         .collect();
-    PlanReport {
-        host: cand.host_name.clone(),
-        target: cand.target.clone(),
-        classification: TransitionClass::TrialBoot,
-        reused_products: Vec::new(),
-        rebuilt_products: vec!["base".into(), "apps".into(), "config".into()],
+    PlanReport::for_candidate(
+        cand,
+        TransitionClass::TrialBoot,
+        Vec::new(),
+        vec!["base".into(), "apps".into(), "config".into()],
         restart_units,
-        deferred_next_start_units: Vec::new(),
-        reasons: vec![BuildReason {
+        Vec::new(),
+        vec![BuildReason {
             product: "base".into(),
             field: "initial".into(),
             detail: "no prior deployment specified; full trial boot required".into(),
         }],
-        state_violations: Vec::new(),
-        config_tree_sha256: cand.config_tree_sha256.clone(),
-        config_erofs_verity_digest: cand.config_erofs_verity_digest.clone(),
-        boot_critical_digest: cand.boot_critical_digest.clone(),
-        state_digest: cand.state_digest.clone(),
-        runners: cand.boot_blockers.len(),
-    }
+        Vec::new(),
+    )
 }
 
 /// Compares two compiled & rendered host configs (with optional explicit
@@ -342,22 +253,16 @@ pub fn plan_between_configs(
         state_changed,
     );
 
-    PlanReport {
-        host: cand.host_name.clone(),
-        target: cand.target.clone(),
+    PlanReport::for_candidate(
+        cand,
         classification,
         reused_products,
         rebuilt_products,
         restart_units,
         deferred_next_start_units,
         reasons,
-        state_violations: Vec::new(),
-        config_tree_sha256: cand.config_tree_sha256.clone(),
-        config_erofs_verity_digest: cand.config_erofs_verity_digest.clone(),
-        boot_critical_digest: cand.boot_critical_digest.clone(),
-        state_digest: cand.state_digest.clone(),
-        runners: cand.boot_blockers.len(),
-    }
+        Vec::new(),
+    )
 }
 
 /// Classifies a compiled candidate against a previously signed `seed.json`.
@@ -398,7 +303,17 @@ pub fn plan_against_seed(
         return rejected_plan(cand, vec![err_reason]);
     }
 
-    // Enforce I7 BEFORE classifying any state transition (S2):
+    // Shared classification order (M2_SPEC.md §6.2, S5):
+    // 1. Host/target binding & prev_rendered authentication (above).
+    // 2. Built config digest consistency & candidate internal ABI compatibility
+    //    (built.apps_requires_base == built.base_abi_id) BEFORE I7!
+    if let Some(built) = cand_built
+        && let Some(rej) = validate_cand_built_prerequisites(cand, built)
+    {
+        return rej;
+    }
+
+    // 3. Enforce I7 BEFORE classifying any state transition (S2):
     // - with authenticated prev_rendered: compare prev_rendered.state_contracts -> cand
     // - without prev_rendered but unchanged state.digest: digest-matched cand.state_contracts
     //   ARE the previous contracts, so still check existing_schemas & retained_fallbacks
@@ -433,26 +348,20 @@ pub fn plan_against_seed(
         let boot_critical_changed =
             prev_seed.products.config.boot_critical_digest != cand.boot_critical_digest;
         if boot_critical_changed {
-            return PlanReport {
-                host: cand.host_name.clone(),
-                target: cand.target.clone(),
-                classification: TransitionClass::TrialBoot,
-                reused_products: Vec::new(),
-                rebuilt_products: vec!["base".into(), "apps".into(), "config".into()],
-                restart_units: Vec::new(),
-                deferred_next_start_units: Vec::new(),
-                reasons: vec![BuildReason {
+            return PlanReport::for_candidate(
+                cand,
+                TransitionClass::TrialBoot,
+                Vec::new(),
+                vec!["base".into(), "apps".into(), "config".into()],
+                Vec::new(),
+                Vec::new(),
+                vec![BuildReason {
                     product: "config".into(),
                     field: "config.boot_critical_digest".into(),
                     detail: "boot-critical digest differs from previous seed".into(),
                 }],
-                state_violations: Vec::new(),
-                config_tree_sha256: cand.config_tree_sha256.clone(),
-                config_erofs_verity_digest: cand.config_erofs_verity_digest.clone(),
-                boot_critical_digest: cand.boot_critical_digest.clone(),
-                state_digest: cand.state_digest.clone(),
-                runners: cand.boot_blockers.len(),
-            };
+                Vec::new(),
+            );
         }
         return rejected_plan(
             cand,
@@ -510,16 +419,128 @@ fn authenticate_prev_rendered_against_seed(
     None
 }
 
-fn plan_against_seed_built(
+struct SeedBuiltFlags {
+    base_changed: bool,
+    base_abi_changed: bool,
+    apps_changed: bool,
+    config_changed: bool,
+    boot_critical_changed: bool,
+    state_changed: bool,
+    boot_id_changed: bool,
+    products_equal: bool,
+    policy_epoch_changed: bool,
+}
+
+fn compute_seed_built_flags(
     prev_seed: &SeedManifest,
-    prev_rendered: Option<&RenderedConfig>,
     cand: &RenderedConfig,
     built: &BuiltProductDigests,
-    explicit_changed_apps: &BTreeSet<String>,
-) -> PlanReport {
-    // Reject stale or mismatched built config EROFS digest before classification (R2-3).
+) -> Result<SeedBuiltFlags, BuildReason> {
+    let prev_boot_id = compute_boot_id(prev_seed).map_err(|e| BuildReason {
+        product: "base".into(),
+        field: "boot_id".into(),
+        detail: format!("computing previous boot_id: {e}"),
+    })?;
+    let cand_cmdline_policy = built
+        .cmdline_policy
+        .as_deref()
+        .unwrap_or(DEFAULT_CMDLINE_POLICY);
+    let cand_boot_id = compute_boot_id_from_fields(
+        &cand.target,
+        &cand.host_name,
+        &built.kernel_sha256,
+        &built.initrd_sha256,
+        built.microcode_sha256.as_deref(),
+        cand_cmdline_policy,
+        &built.base_erofs_verity_digest,
+        &cand.boot_critical_digest,
+        &cand.state_digest,
+    )
+    .map_err(|e| BuildReason {
+        product: "base".into(),
+        field: "boot_id".into(),
+        detail: format!("computing candidate boot_id: {e}"),
+    })?;
+
+    // Compare computed boot IDs directly per M2_SPEC.md §6.2 (S5): never fold
+    // base.abi_id into boot_id_changed so same-boot_id ABI mismatches reach the
+    // running-ABI rejection gate rather than misclassifying as TrialBoot.
+    let boot_id_changed = prev_boot_id != cand_boot_id;
+
+    let cand_products = SeedProducts {
+        base: BaseProduct {
+            erofs_verity_digest: built.base_erofs_verity_digest.clone(),
+            image_format: EROFS_IMAGE_FORMAT.into(),
+            kernel_sha256: built.kernel_sha256.clone(),
+            initrd_sha256: built.initrd_sha256.clone(),
+            abi_id: built.base_abi_id.clone(),
+            microcode_sha256: built.microcode_sha256.clone(),
+            cmdline_policy: built.cmdline_policy.clone(),
+        },
+        apps: AppsProduct {
+            erofs_verity_digest: built.apps_erofs_verity_digest.clone(),
+            image_format: EROFS_IMAGE_FORMAT.into(),
+            requires_base: built.apps_requires_base.clone(),
+            entries: built.apps_entries.clone(),
+        },
+        config: ConfigProduct {
+            erofs_verity_digest: built.config_erofs_verity_digest.clone(),
+            image_format: EROFS_IMAGE_FORMAT.into(),
+            boot_critical_digest: cand.boot_critical_digest.clone(),
+        },
+        state: StateProduct {
+            digest: cand.state_digest.clone(),
+        },
+    };
+    let products_equal = prev_seed.matches_deployment_relevant(
+        SEED_FORMAT,
+        &cand.target,
+        &cand.host_name,
+        &cand_products,
+    );
+
+    let prev_cmdline_policy = prev_seed
+        .products
+        .base
+        .cmdline_policy
+        .as_deref()
+        .unwrap_or(DEFAULT_CMDLINE_POLICY);
+    let base_abi_changed = prev_seed.products.base.abi_id != cand_products.base.abi_id;
+    let base_changed = prev_seed.products.base.erofs_verity_digest
+        != cand_products.base.erofs_verity_digest
+        || prev_seed.products.base.kernel_sha256 != cand_products.base.kernel_sha256
+        || prev_seed.products.base.initrd_sha256 != cand_products.base.initrd_sha256
+        || base_abi_changed
+        || prev_seed.products.base.microcode_sha256 != cand_products.base.microcode_sha256
+        || prev_cmdline_policy != cand_cmdline_policy;
+    let boot_critical_changed =
+        prev_seed.products.config.boot_critical_digest != cand.boot_critical_digest;
+    let state_changed = prev_seed.products.state.digest != cand.state_digest;
+    // Separate deployment metadata representation equality from app invalidation (R2-3):
+    // apps are invalidated ONLY when apps product fields or base ABI actually change.
+    let apps_changed = base_abi_changed || prev_seed.products.apps != cand_products.apps;
+    let config_changed = prev_seed.products.config != cand_products.config;
+    let policy_epoch_changed = built.policy_epoch != prev_seed.policy_epoch;
+
+    Ok(SeedBuiltFlags {
+        base_changed,
+        base_abi_changed,
+        apps_changed,
+        config_changed,
+        boot_critical_changed,
+        state_changed,
+        boot_id_changed,
+        products_equal,
+        policy_epoch_changed,
+    })
+}
+
+fn validate_cand_built_prerequisites(
+    cand: &RenderedConfig,
+    built: &BuiltProductDigests,
+) -> Option<PlanReport> {
     if built.config_erofs_verity_digest != cand.config_erofs_verity_digest {
-        return rejected_plan(
+        return Some(rejected_plan(
             cand,
             vec![BuildReason {
                 product: "config".into(),
@@ -529,236 +550,200 @@ fn plan_against_seed_built(
                     built.config_erofs_verity_digest, cand.config_erofs_verity_digest
                 ),
             }],
-        );
+        ));
     }
-    let base_changed = prev_seed.products.base.erofs_verity_digest
-        != built.base_erofs_verity_digest
-        || prev_seed.products.base.kernel_sha256 != built.kernel_sha256
-        || prev_seed.products.base.initrd_sha256 != built.initrd_sha256
-        || prev_seed.products.base.abi_id != built.base_abi_id;
-    let active_base_abi = if base_changed {
-        built.base_abi_id.as_str()
-    } else {
-        prev_seed.products.base.abi_id.as_str()
-    };
-    if built.apps_requires_base != active_base_abi {
-        return rejected_plan(
+    if built.apps_requires_base != built.base_abi_id {
+        return Some(rejected_plan(
             cand,
             vec![BuildReason {
                 product: "apps".into(),
                 field: "apps.requires_base".into(),
                 detail: format!(
-                    "apps.requires_base '{}' != base.abi_id '{}' (I12)",
-                    built.apps_requires_base, active_base_abi
+                    "candidate apps.requires_base '{}' != candidate base.abi_id '{}' (I12)",
+                    built.apps_requires_base, built.base_abi_id
                 ),
             }],
-        );
+        ));
+    }
+    None
+}
+
+fn plan_equal_products_live_or_no_deploy(
+    prev_seed: &SeedManifest,
+    cand: &RenderedConfig,
+    built: &BuiltProductDigests,
+    policy_epoch_changed: bool,
+) -> PlanReport {
+    let (classification, reasons) = if policy_epoch_changed {
+        (
+            TransitionClass::Live,
+            vec![BuildReason {
+                product: "policy".into(),
+                field: "policy_epoch".into(),
+                detail: format!(
+                    "policy_epoch increased from {} to {} (policy-only live update)",
+                    prev_seed.policy_epoch, built.policy_epoch
+                ),
+            }],
+        )
+    } else {
+        (TransitionClass::NoDeploy, Vec::new())
+    };
+    PlanReport::for_candidate(
+        cand,
+        classification,
+        vec!["base".into(), "apps".into(), "config".into()],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        reasons,
+        Vec::new(),
+    )
+}
+
+fn check_same_boot_id_live_gates(
+    prev_seed: &SeedManifest,
+    cand: &RenderedConfig,
+    built: &BuiltProductDigests,
+    flags: &SeedBuiltFlags,
+) -> Option<PlanReport> {
+    if flags.boot_id_changed {
+        return None;
+    }
+    if built.apps_requires_base != prev_seed.products.base.abi_id
+        || built.base_abi_id != prev_seed.products.base.abi_id
+    {
+        return Some(rejected_plan(
+            cand,
+            vec![BuildReason {
+                product: "apps".into(),
+                field: "apps.requires_base".into(),
+                detail: format!(
+                    "apps.requires_base '{}' / base.abi_id '{}' != running base.abi_id '{}' (I12)",
+                    built.apps_requires_base, built.base_abi_id, prev_seed.products.base.abi_id
+                ),
+            }],
+        ));
+    }
+    if built.policy_epoch < prev_seed.policy_epoch {
+        return Some(rejected_plan(
+            cand,
+            vec![BuildReason {
+                product: "policy".into(),
+                field: "policy_epoch".into(),
+                detail: format!(
+                    "candidate policy_epoch {} < running policy_epoch {} (I11)",
+                    built.policy_epoch, prev_seed.policy_epoch
+                ),
+            }],
+        ));
+    }
+    if flags.products_equal {
+        return Some(plan_equal_products_live_or_no_deploy(
+            prev_seed,
+            cand,
+            built,
+            flags.policy_epoch_changed,
+        ));
+    }
+    None
+}
+
+fn plan_against_seed_built(
+    prev_seed: &SeedManifest,
+    prev_rendered: Option<&RenderedConfig>,
+    cand: &RenderedConfig,
+    built: &BuiltProductDigests,
+    explicit_changed_apps: &BTreeSet<String>,
+) -> PlanReport {
+    let flags = match compute_seed_built_flags(prev_seed, cand, built) {
+        Ok(f) => f,
+        Err(reason) => return rejected_plan(cand, vec![reason]),
+    };
+
+    // 4/5/7. When boot_id is unchanged (live candidate), enforce running base ABI
+    // equality (S5), policy_epoch floor (S6), and equal-products NoDeploy/Live.
+    if let Some(early) = check_same_boot_id_live_gates(prev_seed, cand, built, &flags) {
+        return early;
     }
 
-    let boot_critical_changed =
-        prev_seed.products.config.boot_critical_digest != cand.boot_critical_digest;
-    let state_changed = prev_seed.products.state.digest != cand.state_digest;
-    let apps_changed = base_changed
-        || prev_seed.products.apps.erofs_verity_digest != built.apps_erofs_verity_digest;
-    let config_changed =
-        prev_seed.products.config.erofs_verity_digest != built.config_erofs_verity_digest;
-
     // Gate app-driven consumer restarts strictly on an actual built app identity
-    // or base ABI change so an unauthenticated prev_rendered app source diff can
-    // never emit restarts alongside NoDeploy (R3-6).
+    // or base ABI change so an unauthenticated prev_rendered app source diff or
+    // default-policy metadata representation change never emits restarts (R3-6, R2-3).
     let mut effective_changed_apps = BTreeSet::new();
-    if apps_changed {
+    if flags.apps_changed {
         if let Some(prev) = prev_rendered {
             effective_changed_apps = derive_changed_apps(prev, cand, explicit_changed_apps);
         } else {
             effective_changed_apps.extend(explicit_changed_apps.iter().cloned());
         }
-        if base_changed || effective_changed_apps.is_empty() {
+        if flags.base_abi_changed || effective_changed_apps.is_empty() {
             effective_changed_apps.extend(cand.apps.keys().cloned());
         }
     }
 
-    let reasons = collect_seed_built_reasons(
+    let mut reasons = collect_seed_built_reasons(
         prev_rendered,
         cand,
-        base_changed,
-        apps_changed,
-        config_changed,
-        boot_critical_changed,
-        state_changed,
+        flags.base_changed,
+        flags.apps_changed,
+        flags.config_changed,
+        flags.boot_critical_changed,
+        flags.state_changed,
     );
+    if !flags.products_equal
+        && !flags.base_changed
+        && !flags.apps_changed
+        && !flags.config_changed
+        && !flags.boot_critical_changed
+        && !flags.state_changed
+    {
+        reasons.push(BuildReason::new(
+            "base",
+            "base.cmdline_policy",
+            "default cmdline_policy representation changed without affecting boot_id or products",
+        ));
+    }
+    if flags.policy_epoch_changed {
+        reasons.push(BuildReason {
+            product: "policy".into(),
+            field: "policy_epoch".into(),
+            detail: format!(
+                "policy_epoch changed from {} to {}",
+                prev_seed.policy_epoch, built.policy_epoch
+            ),
+        });
+    }
     let (reused_products, rebuilt_products) =
-        partition_products(base_changed, apps_changed, config_changed);
+        partition_products(flags.base_changed, flags.apps_changed, flags.config_changed);
     let (restart_units, deferred_next_start_units) = if let Some(prev) = prev_rendered {
         compute_unit_actions(&prev.units, &cand.units, &effective_changed_apps)
     } else {
         (
-            compute_restart_units_for_apps(&cand.units, &effective_changed_apps, config_changed),
+            compute_restart_units_for_apps(
+                &cand.units,
+                &effective_changed_apps,
+                flags.config_changed,
+            ),
             Vec::new(),
         )
     };
-    let classification = classify_flags(
-        base_changed,
-        apps_changed,
-        config_changed,
-        boot_critical_changed,
-        state_changed,
-    );
+    let classification = if flags.boot_id_changed {
+        TransitionClass::TrialBoot
+    } else {
+        TransitionClass::Live
+    };
 
-    PlanReport {
-        host: cand.host_name.clone(),
-        target: cand.target.clone(),
+    PlanReport::for_candidate(
+        cand,
         classification,
         reused_products,
         rebuilt_products,
         restart_units,
         deferred_next_start_units,
         reasons,
-        state_violations: Vec::new(),
-        config_tree_sha256: cand.config_tree_sha256.clone(),
-        config_erofs_verity_digest: cand.config_erofs_verity_digest.clone(),
-        boot_critical_digest: cand.boot_critical_digest.clone(),
-        state_digest: cand.state_digest.clone(),
-        runners: cand.boot_blockers.len(),
-    }
-}
-
-fn collect_seed_built_reasons(
-    prev_rendered: Option<&RenderedConfig>,
-    cand: &RenderedConfig,
-    base_changed: bool,
-    apps_changed: bool,
-    config_changed: bool,
-    boot_critical_changed: bool,
-    state_changed: bool,
-) -> Vec<BuildReason> {
-    let mut reasons = Vec::new();
-    if base_changed {
-        reasons.push(BuildReason {
-            product: "base".into(),
-            field: "products.base".into(),
-            detail: "base EROFS, kernel, initrd, or ABI digest changed".into(),
-        });
-    }
-    if boot_critical_changed {
-        reasons.push(BuildReason {
-            product: "config".into(),
-            field: "config.boot_critical_digest".into(),
-            detail: "boot-critical digest changed".into(),
-        });
-    }
-    if state_changed {
-        reasons.push(BuildReason {
-            product: "state".into(),
-            field: "state.digest".into(),
-            detail: "state digest changed".into(),
-        });
-    }
-    if apps_changed {
-        reasons.push(BuildReason {
-            product: "apps".into(),
-            field: "products.apps".into(),
-            detail: "apps EROFS verity digest or base ABI changed".into(),
-        });
-    }
-    if config_changed {
-        if let Some(prev) = prev_rendered {
-            collect_config_field_reasons(prev, cand, &mut reasons);
-        } else {
-            reasons.push(BuildReason {
-                product: "config".into(),
-                field: "products.config".into(),
-                detail: "config EROFS verity digest changed".into(),
-            });
-        }
-    }
-    reasons
-}
-
-fn derive_changed_apps(
-    prev: &RenderedConfig,
-    cand: &RenderedConfig,
-    explicit: &BTreeSet<String>,
-) -> BTreeSet<String> {
-    let mut changed = explicit.clone();
-    let all_apps: BTreeSet<&String> = prev.apps.keys().chain(cand.apps.keys()).collect();
-    for app in all_apps {
-        if prev.apps.get(app) != cand.apps.get(app) {
-            changed.insert(app.clone());
-        }
-    }
-    changed
-}
-
-fn classify_flags(
-    base_changed: bool,
-    apps_changed: bool,
-    config_changed: bool,
-    boot_critical_changed: bool,
-    state_changed: bool,
-) -> TransitionClass {
-    if !base_changed && !apps_changed && !config_changed && !boot_critical_changed && !state_changed
-    {
-        TransitionClass::NoDeploy
-    } else if base_changed || boot_critical_changed || state_changed {
-        TransitionClass::TrialBoot
-    } else {
-        TransitionClass::Live
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_config_transition_reasons(
-    prev: &RenderedConfig,
-    cand: &RenderedConfig,
-    changed_apps: &BTreeSet<String>,
-    base_changed: bool,
-    apps_changed: bool,
-    config_changed: bool,
-    boot_critical_changed: bool,
-    state_changed: bool,
-) -> Vec<BuildReason> {
-    let mut reasons = Vec::new();
-    if base_changed {
-        reasons.push(BuildReason {
-            product: "base".into(),
-            field: "base".into(),
-            detail: "base package closure, kernel, or ABI changed".into(),
-        });
-    }
-    if boot_critical_changed {
-        reasons.push(BuildReason {
-            product: "config".into(),
-            field: "config.boot_critical_digest".into(),
-            detail: "boot-critical host identity or accounts changed".into(),
-        });
-    }
-    if state_changed {
-        reasons.push(BuildReason {
-            product: "state".into(),
-            field: "state.digest".into(),
-            detail: "persistent state or account contract digest changed".into(),
-        });
-    }
-    if apps_changed {
-        let app_list: Vec<String> = changed_apps
-            .iter()
-            .map(|a| redact_secrets_in_text(a))
-            .collect();
-        reasons.push(BuildReason {
-            product: "apps".into(),
-            field: if app_list.is_empty() {
-                "apps".into()
-            } else {
-                format!("apps.{}", app_list.join(","))
-            },
-            detail: "app payload inputs, sources, or base ABI changed".into(),
-        });
-    }
-    if config_changed {
-        collect_config_field_reasons(prev, cand, &mut reasons);
-    }
-    reasons
+        Vec::new(),
+    )
 }
 
 fn migration_plan(
@@ -767,186 +752,307 @@ fn migration_plan(
 ) -> PlanReport {
     let reasons = state_violations
         .iter()
-        .map(|v| BuildReason {
-            product: "state".into(),
-            field: v.path.clone(),
-            detail: v.detail.clone(),
-        })
+        .map(|v| BuildReason::new("state", v.path.clone(), v.detail.clone()))
         .collect();
-    PlanReport {
-        host: cand.host_name.clone(),
-        target: cand.target.clone(),
-        classification: TransitionClass::MigrationRequired,
-        reused_products: Vec::new(),
-        rebuilt_products: Vec::new(),
-        restart_units: Vec::new(),
-        deferred_next_start_units: Vec::new(),
+    PlanReport::for_candidate(
+        cand,
+        TransitionClass::MigrationRequired,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
         reasons,
         state_violations,
-        config_tree_sha256: cand.config_tree_sha256.clone(),
-        config_erofs_verity_digest: cand.config_erofs_verity_digest.clone(),
-        boot_critical_digest: cand.boot_critical_digest.clone(),
-        state_digest: cand.state_digest.clone(),
-        runners: cand.boot_blockers.len(),
-    }
+    )
 }
 
 fn rejected_plan(cand: &RenderedConfig, reasons: Vec<BuildReason>) -> PlanReport {
-    PlanReport {
-        host: cand.host_name.clone(),
-        target: cand.target.clone(),
-        classification: TransitionClass::Rejected,
-        reused_products: Vec::new(),
-        rebuilt_products: Vec::new(),
-        restart_units: Vec::new(),
-        deferred_next_start_units: Vec::new(),
+    PlanReport::for_candidate(
+        cand,
+        TransitionClass::Rejected,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
         reasons,
-        state_violations: Vec::new(),
-        config_tree_sha256: cand.config_tree_sha256.clone(),
-        config_erofs_verity_digest: cand.config_erofs_verity_digest.clone(),
-        boot_critical_digest: cand.boot_critical_digest.clone(),
-        state_digest: cand.state_digest.clone(),
-        runners: cand.boot_blockers.len(),
-    }
+        Vec::new(),
+    )
 }
 
-fn partition_products(
-    base_changed: bool,
-    apps_changed: bool,
-    config_changed: bool,
-) -> (Vec<String>, Vec<String>) {
-    let mut reused = Vec::new();
-    let mut rebuilt = Vec::new();
-    for (name, changed) in [
-        ("base", base_changed),
-        ("apps", apps_changed),
-        ("config", config_changed),
-    ] {
-        if changed {
-            rebuilt.push(name.into());
-        } else {
-            reused.push(name.into());
-        }
-    }
-    (reused, rebuilt)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linker::compile_manifest_file;
+    use crate::render::render_config;
+    use loam_core::app_ref::AppEntry;
+    use loam_core::seed::{
+        AppsProduct, BaseProduct, ConfigProduct, EROFS_IMAGE_FORMAT, SeedEvidence, SeedProducts,
+        StateProduct, UnsignedSeedManifest, generate_ed25519_keypair, sign_seed,
+    };
+    use std::path::PathBuf;
 
-fn collect_config_field_reasons(
-    prev: &RenderedConfig,
-    cand: &RenderedConfig,
-    reasons: &mut Vec<BuildReason>,
-) {
-    let mut emitted_specific = false;
-    if let (Some(pu), Some(cu)) = (
-        prev.units.get("m1-probe.service"),
-        cand.units.get("m1-probe.service"),
-    ) {
-        if pu.message != cu.message {
-            reasons.push(BuildReason {
-                product: "config".into(),
-                field: "[modules.app_service].message".into(),
-                detail: "m1-probe.service message changed".into(),
-            });
-            emitted_specific = true;
-        }
-        if pu.socket != cu.socket {
-            reasons.push(BuildReason {
-                product: "config".into(),
-                field: "[modules.app_service].socket".into(),
-                detail: "m1-probe.service socket changed".into(),
-            });
-            emitted_specific = true;
-        }
-        if pu.timeout_stop_secs != cu.timeout_stop_secs {
-            reasons.push(BuildReason {
-                product: "config".into(),
-                field: "[modules.app_service].stop_timeout".into(),
-                detail: "m1-probe.service stop_timeout changed".into(),
-            });
-            emitted_specific = true;
-        }
+    fn fixture_rendered() -> RenderedConfig {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/m1-host.toml");
+        let linked = compile_manifest_file(&p).expect("compile fixture");
+        render_config(&linked).expect("render fixture")
     }
-    if prev.boot_blockers != cand.boot_blockers {
-        reasons.push(BuildReason {
-            product: "config".into(),
-            field: "boot.json".into(),
-            detail: "runner BootBlocker inventory changed".into(),
-        });
-        emitted_specific = true;
-    }
-    if prev.files.get("runners.json") != cand.files.get("runners.json") {
-        reasons.push(BuildReason {
-            product: "config".into(),
-            field: "runners.json".into(),
-            detail: "runner definition changed (live next-start)".into(),
-        });
-        emitted_specific = true;
-    }
-    if prev.files.get("deploy.json") != cand.files.get("deploy.json") {
-        reasons.push(BuildReason {
-            product: "config".into(),
-            field: "deploy.json".into(),
-            detail: "host.timezone or deploy.confirm_seconds changed".into(),
-        });
-        emitted_specific = true;
-    }
-    if !emitted_specific {
-        let mut changed_files = Vec::new();
-        let all_keys: BTreeSet<&String> = prev.files.keys().chain(cand.files.keys()).collect();
-        for key in all_keys {
-            if prev.files.get(key) != cand.files.get(key) {
-                changed_files.push(key.as_str());
-            }
-        }
-        reasons.push(BuildReason {
-            product: "config".into(),
-            field: changed_files.join(","),
-            detail: "rendered config tree changed".into(),
-        });
-    }
-}
 
-fn compute_unit_actions(
-    prev_units: &BTreeMap<String, UnitSpec>,
-    cand_units: &BTreeMap<String, UnitSpec>,
-    changed_apps: &BTreeSet<String>,
-) -> (Vec<String>, Vec<String>) {
-    let mut restart = Vec::new();
-    let mut deferred = Vec::new();
-
-    for (name, cu) in cand_units {
-        let spec_changed = prev_units.get(name) != Some(cu);
-        let app_changed = match &cu.exec {
-            UnitExec::AppRef { app_ref, .. } => changed_apps.contains(&app_ref.app),
-            UnitExec::Static { .. } => false,
+    fn seed_for(
+        r: &RenderedConfig,
+        base_hex: char,
+        abi_hex: char,
+        req_hex: char,
+        microcode: Option<String>,
+        cmdline_policy: Option<String>,
+        git_rev: Option<&str>,
+    ) -> SeedManifest {
+        let (sk, _) = generate_ed25519_keypair().unwrap();
+        let bh = base_hex.to_string().repeat(64);
+        let ah = abi_hex.to_string().repeat(64);
+        let rh = req_hex.to_string().repeat(64);
+        let entries = r
+            .apps
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    AppEntry {
+                        rel_root: k.clone(),
+                        binary: format!("{k}/{}", v.binary),
+                    },
+                )
+            })
+            .collect();
+        let unsigned = UnsignedSeedManifest {
+            format: 1,
+            target: r.target.clone(),
+            host: r.host_name.clone(),
+            policy_epoch: 1,
+            products: SeedProducts {
+                base: BaseProduct {
+                    erofs_verity_digest: format!("fsverity-sha256:{bh}"),
+                    image_format: EROFS_IMAGE_FORMAT.into(),
+                    kernel_sha256: format!("sha256:{bh}"),
+                    initrd_sha256: format!("sha256:{bh}"),
+                    abi_id: format!("sha256:{ah}"),
+                    microcode_sha256: microcode,
+                    cmdline_policy,
+                },
+                apps: AppsProduct {
+                    erofs_verity_digest: format!("fsverity-sha256:{bh}"),
+                    image_format: EROFS_IMAGE_FORMAT.into(),
+                    requires_base: format!("sha256:{rh}"),
+                    entries,
+                },
+                config: ConfigProduct {
+                    erofs_verity_digest: r.config_erofs_verity_digest.clone(),
+                    image_format: EROFS_IMAGE_FORMAT.into(),
+                    boot_critical_digest: r.boot_critical_digest.clone(),
+                },
+                state: StateProduct {
+                    digest: r.state_digest.clone(),
+                },
+            },
+            evidence: SeedEvidence {
+                host_git_rev: git_rev.map(ToString::to_string),
+                lock_sha256: format!("sha256:{bh}"),
+                built_at: "2026-12-29T00:00:00Z".into(),
+            },
         };
-        if spec_changed || app_changed {
-            match cu.restart_policy {
-                RestartPolicy::RestartOnChange => restart.push(name.clone()),
-                RestartPolicy::NeverRestartLive => deferred.push(name.clone()),
-            }
-        }
+        sign_seed(unsigned, &sk, "k1").unwrap().0
     }
-    (restart, deferred)
-}
 
-fn compute_restart_units_for_apps(
-    cand_units: &BTreeMap<String, UnitSpec>,
-    changed_apps: &BTreeSet<String>,
-    config_changed: bool,
-) -> Vec<String> {
-    let mut restart = Vec::new();
-    for (name, cu) in cand_units {
-        if cu.restart_policy != RestartPolicy::RestartOnChange {
-            continue;
-        }
-        let app_changed = match &cu.exec {
-            UnitExec::AppRef { app_ref, .. } => changed_apps.contains(&app_ref.app),
-            UnitExec::Static { .. } => false,
-        };
-        if config_changed || app_changed {
-            restart.push(name.clone());
-        }
+    #[test]
+    fn shared_classification_handles_paired_base_apps_microcode_cmdline_and_evidence_only() {
+        let r = fixture_rendered();
+        let prev = seed_for(&r, 'a', 'a', 'a', None, None, Some("rev1"));
+        let alt_evidence = seed_for(&r, 'a', 'a', 'a', None, None, Some("rev2"));
+        assert!(prev.deployment_relevant_eq(&alt_evidence));
+
+        // 1. Evidence-only edit -> NoDeploy (R2-19).
+        let built_same = BuiltProductDigests::from_seed(&alt_evidence);
+        let p_ev = plan_against_seed(
+            &prev,
+            &r,
+            Some(&r),
+            Some(&built_same),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &[],
+        );
+        assert_eq!(p_ev.classification, TransitionClass::NoDeploy);
+        assert!(p_ev.restart_units.is_empty());
+
+        // 2. Valid paired base+apps upgrade (new ABI 'b' on both, changed base EROFS) -> TrialBoot (S21).
+        let mut paired_built = built_same.clone();
+        paired_built.base_erofs_verity_digest = format!("fsverity-sha256:{}", "b".repeat(64));
+        paired_built.base_abi_id = format!("sha256:{}", "b".repeat(64));
+        paired_built.kernel_sha256 = format!("sha256:{}", "b".repeat(64));
+        paired_built.initrd_sha256 = format!("sha256:{}", "b".repeat(64));
+        paired_built.apps_erofs_verity_digest = format!("fsverity-sha256:{}", "b".repeat(64));
+        paired_built.apps_requires_base = format!("sha256:{}", "b".repeat(64));
+        let p_paired = plan_against_seed(
+            &prev,
+            &r,
+            Some(&r),
+            Some(&paired_built),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &[],
+        );
+        assert_eq!(p_paired.classification, TransitionClass::TrialBoot);
+
+        // 3. Microcode or cmdline_policy change -> TrialBoot (S21).
+        let mut ucode_built = built_same.clone();
+        ucode_built.microcode_sha256 = Some(format!("sha256:{}", "c".repeat(64)));
+        let p_ucode = plan_against_seed(
+            &prev,
+            &r,
+            Some(&r),
+            Some(&ucode_built),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &[],
+        );
+        assert_eq!(p_ucode.classification, TransitionClass::TrialBoot);
+
+        let mut cmdline_built = built_same;
+        cmdline_built.cmdline_policy = Some("loam-hardened-v2".into());
+        let p_cmd = plan_against_seed(
+            &prev,
+            &r,
+            Some(&r),
+            Some(&cmdline_built),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &[],
+        );
+        assert_eq!(p_cmd.classification, TransitionClass::TrialBoot);
     }
-    restart
+
+    #[test]
+    fn shared_classification_enforces_epoch_and_same_boot_id_abi_order() {
+        let r = fixture_rendered();
+        let prev = seed_for(&r, 'a', 'a', 'a', None, None, Some("rev1"));
+        let built_same = BuiltProductDigests::from_seed(&prev);
+
+        // Policy-epoch-only increase -> Live with zero restarts & all products reused (S6).
+        let mut epoch_up = built_same.clone();
+        epoch_up.policy_epoch = prev.policy_epoch + 1;
+        let p_epoch = plan_against_seed(
+            &prev,
+            &r,
+            Some(&r),
+            Some(&epoch_up),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &[],
+        );
+        assert_eq!(p_epoch.classification, TransitionClass::Live);
+        assert_eq!(p_epoch.reused_products, vec!["base", "apps", "config"]);
+        assert!(p_epoch.rebuilt_products.is_empty());
+        assert!(p_epoch.restart_units.is_empty());
+        assert!(p_epoch.deferred_next_start_units.is_empty());
+
+        // Policy-epoch downgrade on same boot_id -> Rejected.
+        let mut epoch_down = built_same.clone();
+        epoch_down.policy_epoch = 0;
+        let p_epoch_down = plan_against_seed(
+            &prev,
+            &r,
+            Some(&r),
+            Some(&epoch_down),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &[],
+        );
+        assert_eq!(p_epoch_down.classification, TransitionClass::Rejected);
+
+        // Same boot_id with changed, internally matching ABI fields -> Rejected, NOT TrialBoot (S5).
+        let mut same_boot_abi_drift = built_same.clone();
+        same_boot_abi_drift.base_abi_id = format!("sha256:{}", "b".repeat(64));
+        same_boot_abi_drift.apps_requires_base = format!("sha256:{}", "b".repeat(64));
+        let p_abi_drift = plan_against_seed(
+            &prev,
+            &r,
+            Some(&r),
+            Some(&same_boot_abi_drift),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &[],
+        );
+        assert_eq!(p_abi_drift.classification, TransitionClass::Rejected);
+
+        // Candidate internal ABI mismatch evaluated BEFORE I7 (S5).
+        let mut internal_abi_bad = built_same;
+        internal_abi_bad.apps_requires_base = format!("sha256:{}", "d".repeat(64));
+        let bad_schemas = BTreeMap::from([("/home/dev".into(), 99u32)]);
+        let p_abi_before_i7 = plan_against_seed(
+            &prev,
+            &r,
+            Some(&r),
+            Some(&internal_abi_bad),
+            &BTreeSet::new(),
+            &bad_schemas,
+            &[],
+        );
+        assert_eq!(p_abi_before_i7.classification, TransitionClass::Rejected);
+    }
+
+    #[test]
+    fn default_cmdline_policy_representation_does_not_invalidate_apps() {
+        // R2-3: Changing cmdline_policy between omitted (None) and explicit
+        // "loam-default-v1" in EITHER direction preserves boot_id and must NOT
+        // invalidate base/apps or schedule consumer restarts.
+        let r = fixture_rendered();
+        let prev = seed_for(&r, 'a', 'a', 'a', None, None, Some("rev1"));
+        let mut explicit_default = BuiltProductDigests::from_seed(&prev);
+        explicit_default.cmdline_policy = Some(DEFAULT_CMDLINE_POLICY.into());
+        let p_none_to_explicit = plan_against_seed(
+            &prev,
+            &r,
+            Some(&r),
+            Some(&explicit_default),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &[],
+        );
+        assert_eq!(p_none_to_explicit.classification, TransitionClass::Live);
+        assert_eq!(
+            p_none_to_explicit.reused_products,
+            vec!["base", "apps", "config"]
+        );
+        assert!(p_none_to_explicit.rebuilt_products.is_empty());
+        assert!(p_none_to_explicit.restart_units.is_empty());
+        assert!(p_none_to_explicit.deferred_next_start_units.is_empty());
+
+        let prev_explicit = seed_for(
+            &r,
+            'a',
+            'a',
+            'a',
+            None,
+            Some(DEFAULT_CMDLINE_POLICY.into()),
+            Some("rev1"),
+        );
+        let mut omitted_default = BuiltProductDigests::from_seed(&prev_explicit);
+        omitted_default.cmdline_policy = None;
+        let p_explicit_to_none = plan_against_seed(
+            &prev_explicit,
+            &r,
+            Some(&r),
+            Some(&omitted_default),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &[],
+        );
+        assert_eq!(p_explicit_to_none.classification, TransitionClass::Live);
+        assert_eq!(
+            p_explicit_to_none.reused_products,
+            vec!["base", "apps", "config"]
+        );
+        assert!(p_explicit_to_none.rebuilt_products.is_empty());
+        assert!(p_explicit_to_none.restart_units.is_empty());
+        assert!(p_explicit_to_none.deferred_next_start_units.is_empty());
+    }
 }
