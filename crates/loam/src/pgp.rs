@@ -34,13 +34,50 @@ impl ArchKeyring {
         pinned_master_fprs: &[String],
         snapshot_date: &str,
     ) -> Result<Self> {
+        Self::from_keyring_pkg_with_historical(pkg_path, &[], pinned_master_fprs, snapshot_date)
+    }
+
+    pub fn from_keyring_pkg_with_historical(
+        pkg_path: &Path,
+        historical_pkg_paths: &[&Path],
+        pinned_master_fprs: &[String],
+        snapshot_date: &str,
+    ) -> Result<Self> {
         let eval_time = parse_snapshot_end_of_day(snapshot_date)?;
         let (gpg_bytes, revoked_bytes) = extract_keyring_files(pkg_path)?;
-        Self::from_keyring_bytes(&gpg_bytes, &revoked_bytes, pinned_master_fprs, eval_time)
+        let mut historical_gpgs = Vec::with_capacity(historical_pkg_paths.len());
+        for hist_path in historical_pkg_paths {
+            let (hist_gpg, _) = extract_keyring_files(hist_path)?;
+            historical_gpgs.push(hist_gpg);
+        }
+        let hist_slices: Vec<&[u8]> = historical_gpgs.iter().map(Vec::as_slice).collect();
+        Self::from_keyring_bytes_with_historical(
+            &gpg_bytes,
+            &hist_slices,
+            &revoked_bytes,
+            pinned_master_fprs,
+            eval_time,
+        )
     }
 
     pub fn from_keyring_bytes(
         gpg_bytes: &[u8],
+        revoked_bytes: &[u8],
+        pinned_master_fprs: &[String],
+        eval_time: SystemTime,
+    ) -> Result<Self> {
+        Self::from_keyring_bytes_with_historical(
+            gpg_bytes,
+            &[],
+            revoked_bytes,
+            pinned_master_fprs,
+            eval_time,
+        )
+    }
+
+    pub fn from_keyring_bytes_with_historical(
+        gpg_bytes: &[u8],
+        historical_gpgs: &[&[u8]],
         revoked_bytes: &[u8],
         pinned_master_fprs: &[String],
         eval_time: SystemTime,
@@ -54,6 +91,9 @@ impl ArchKeyring {
         let policy = StandardPolicy::at(eval_time);
         let revoked_fprs = parse_revoked_list(revoked_bytes)?;
 
+        // 1. Parse ONLY the current snapshot keyring to establish master keys
+        //    and current signer eligibility (never letting historical keyrings
+        //    grant certifications, introduce new keys, or undo revocations).
         let mut all_certs: BTreeMap<Fingerprint, Cert> = BTreeMap::new();
         for cert_res in CertParser::from_bytes(gpg_bytes).context("parsing archlinux.gpg")? {
             let cert = cert_res.context("parsing certificate in archlinux.gpg")?;
@@ -126,6 +166,19 @@ impl ArchKeyring {
             "zero master-certified packager keys found in keyring"
         );
 
+        // 2. For already-eligible current signers ONLY, restore authentic
+        //    historical self-binding signatures for keys/UIDs ALREADY present
+        //    on the current cert (never importing third-party certifications,
+        //    new subkeys, or new User IDs).
+        if !historical_gpgs.is_empty() {
+            merge_historical_self_bindings(
+                &mut trusted_signers,
+                historical_gpgs,
+                &policy,
+                eval_time,
+            )?;
+        }
+
         Ok(Self {
             eval_time,
             trusted_signers,
@@ -156,7 +209,9 @@ impl ArchKeyring {
         let policy = StandardPolicy::at(self.eval_time);
         let helper = KeyringHelper {
             trusted_signers: &self.trusted_signers,
+            required_signing_key: None,
             verified_signer: None,
+            verified_signing_key: None,
         };
         let mut verifier = DetachedVerifierBuilder::from_bytes(sig_bytes)
             .context("parsing detached OpenPGP signature")?
@@ -170,6 +225,186 @@ impl ArchKeyring {
             .verified_signer
             .context("no valid trusted signature found")
     }
+}
+
+/// Verifies a detached OpenPGP signature file against an independently pinned
+/// ASCII-armored certificate, ensuring the certificate (or its active signing
+/// subkey) matches `expected_key_fpr` and is valid and unrevoked at `eval_time`.
+pub fn verify_detached_against_cert_armored(
+    cert_armored: &[u8],
+    expected_key_fpr: &str,
+    data_path: &Path,
+    sig_path: &Path,
+    eval_time: SystemTime,
+) -> Result<Fingerprint> {
+    let mut sig_bytes = Vec::new();
+    open_readonly_scratch_file(sig_path)?
+        .read_to_end(&mut sig_bytes)
+        .with_context(|| format!("reading detached signature {}", sig_path.display()))?;
+    let mut data_file = open_readonly_scratch_file(data_path)?;
+    verify_detached_reader_against_cert(
+        cert_armored,
+        expected_key_fpr,
+        &mut data_file,
+        &sig_bytes,
+        eval_time,
+    )
+    .with_context(|| {
+        format!(
+            "OpenPGP verification failed for {} against {}",
+            data_path.display(),
+            sig_path.display()
+        )
+    })
+}
+
+pub fn verify_detached_reader_against_cert<R: Read + Send + Sync>(
+    cert_bytes: &[u8],
+    expected_key_fpr: &str,
+    data: R,
+    sig_bytes: &[u8],
+    eval_time: SystemTime,
+) -> Result<Fingerprint> {
+    let expected_fpr: Fingerprint = expected_key_fpr
+        .parse()
+        .with_context(|| format!("invalid expected key fingerprint '{expected_key_fpr}'"))?;
+    let cert = Cert::from_bytes(cert_bytes).context("parsing pinned OpenPGP certificate")?;
+    let policy = StandardPolicy::at(eval_time);
+    let valid = cert
+        .with_policy(&policy, eval_time)
+        .context("pinned OpenPGP certificate is invalid at eval_time")?;
+    ensure!(
+        matches!(
+            valid.revocation_status(),
+            RevocationStatus::NotAsFarAsWeKnow
+        ),
+        "pinned OpenPGP certificate {} is revoked",
+        cert.fingerprint()
+    );
+    let required_signing_key = if cert.fingerprint() == expected_fpr {
+        None
+    } else {
+        ensure!(
+            valid
+                .keys()
+                .alive()
+                .revoked(false)
+                .for_signing()
+                .any(|k| k.key().fingerprint() == expected_fpr),
+            "pinned OpenPGP certificate {} has no valid signing key matching expected fingerprint {expected_fpr}",
+            cert.fingerprint()
+        );
+        Some(expected_fpr.clone())
+    };
+
+    let mut trusted_signers = BTreeMap::new();
+    trusted_signers.insert(cert.fingerprint(), cert);
+    let helper = KeyringHelper {
+        trusted_signers: &trusted_signers,
+        required_signing_key,
+        verified_signer: None,
+        verified_signing_key: None,
+    };
+    let mut verifier = DetachedVerifierBuilder::from_bytes(sig_bytes)
+        .context("parsing detached OpenPGP signature")?
+        .with_policy(&policy, eval_time, helper)
+        .context("initializing detached OpenPGP verifier")?;
+    verifier
+        .verify_reader(data)
+        .context("verifying detached signature against pinned cert")?;
+    let helper = verifier.into_helper();
+    helper
+        .verified_signing_key
+        .or(helper.verified_signer)
+        .context("no valid signature matched pinned cert")
+}
+
+fn merge_historical_self_bindings(
+    trusted_signers: &mut BTreeMap<Fingerprint, Cert>,
+    historical_gpgs: &[&[u8]],
+    policy: &StandardPolicy<'_>,
+    eval_time: SystemTime,
+) -> Result<()> {
+    use sequoia_openpgp::Packet;
+
+    let mut historical_by_fpr: BTreeMap<Fingerprint, Vec<Cert>> = BTreeMap::new();
+    for hist_gpg in historical_gpgs {
+        for cert_res in
+            CertParser::from_bytes(hist_gpg).context("parsing historical archlinux.gpg")?
+        {
+            let cert = cert_res.context("parsing cert in historical archlinux.gpg")?;
+            let fpr = cert.fingerprint();
+            if trusted_signers.contains_key(&fpr) {
+                historical_by_fpr.entry(fpr).or_default().push(cert);
+            }
+        }
+    }
+
+    for (fpr, hist_certs) in historical_by_fpr {
+        let Some(current) = trusted_signers.remove(&fpr) else {
+            continue;
+        };
+        let existing_subkeys: BTreeSet<Fingerprint> = current
+            .keys()
+            .subkeys()
+            .map(|k| k.key().fingerprint())
+            .collect();
+        let existing_uids: BTreeSet<Vec<u8>> = current
+            .userids()
+            .map(|u| u.userid().value().to_vec())
+            .collect();
+
+        let mut merged = current;
+        for hist in hist_certs {
+            let mut filtered_packets: Vec<Packet> =
+                vec![Packet::from(hist.primary_key().key().clone())];
+            for sig in hist.primary_key().self_signatures() {
+                filtered_packets.push(Packet::from(sig.clone()));
+            }
+            for sig in hist.primary_key().self_revocations() {
+                filtered_packets.push(Packet::from(sig.clone()));
+            }
+            for ua in hist.userids() {
+                if !existing_uids.contains(ua.userid().value()) {
+                    continue;
+                }
+                filtered_packets.push(Packet::from(ua.userid().clone()));
+                for sig in ua.self_signatures() {
+                    filtered_packets.push(Packet::from(sig.clone()));
+                }
+                for sig in ua.self_revocations() {
+                    filtered_packets.push(Packet::from(sig.clone()));
+                }
+            }
+            for ka in hist.keys().subkeys() {
+                if !existing_subkeys.contains(&ka.key().fingerprint()) {
+                    continue;
+                }
+                filtered_packets.push(Packet::from(ka.key().clone()));
+                for sig in ka.self_signatures() {
+                    filtered_packets.push(Packet::from(sig.clone()));
+                }
+                for sig in ka.self_revocations() {
+                    filtered_packets.push(Packet::from(sig.clone()));
+                }
+            }
+            let stripped = Cert::from_packets(filtered_packets.into_iter())
+                .with_context(|| format!("building stripped historical binding cert {fpr}"))?;
+            merged = merged
+                .merge_public(stripped)
+                .with_context(|| format!("merging historical self-bindings for {fpr}"))?;
+        }
+
+        if let Ok(valid) = merged.with_policy(policy, eval_time)
+            && matches!(
+                valid.revocation_status(),
+                RevocationStatus::NotAsFarAsWeKnow
+            )
+        {
+            trusted_signers.insert(fpr, merged);
+        }
+    }
+    Ok(())
 }
 
 fn is_master_certified(
@@ -287,7 +522,9 @@ fn verify_master_userid_sig(
 
 struct KeyringHelper<'a> {
     trusted_signers: &'a BTreeMap<Fingerprint, Cert>,
+    required_signing_key: Option<Fingerprint>,
     verified_signer: Option<Fingerprint>,
+    verified_signing_key: Option<Fingerprint>,
 }
 
 impl VerificationHelper for KeyringHelper<'_> {
@@ -311,11 +548,22 @@ impl VerificationHelper for KeyringHelper<'_> {
                 for result in results {
                     match result {
                         Ok(GoodChecksum { ka, .. }) => {
-                            let fpr = ka.cert().fingerprint();
-                            if self.trusted_signers.contains_key(&fpr) {
-                                self.verified_signer = Some(fpr);
-                                return Ok(());
+                            let cert_fpr = ka.cert().fingerprint();
+                            let key_fpr = ka.key().fingerprint();
+                            if !self.trusted_signers.contains_key(&cert_fpr) {
+                                continue;
                             }
+                            if let Some(req) = &self.required_signing_key
+                                && &key_fpr != req
+                            {
+                                last_err = Some(format!(
+                                    "signature made by key {key_fpr}, expected pinned signing key {req}"
+                                ));
+                                continue;
+                            }
+                            self.verified_signer = Some(cert_fpr);
+                            self.verified_signing_key = Some(key_fpr);
+                            return Ok(());
                         }
                         Err(err) => {
                             last_err = Some(format_verification_error(&err));
@@ -678,5 +926,339 @@ mod tests {
         assert!(parse_snapshot_end_of_day("2026-04-31").is_err());
         assert!(parse_snapshot_end_of_day("2024-02-29").is_ok());
         assert!(parse_snapshot_end_of_day("2026-12-28").is_ok());
+    }
+
+    #[test]
+    fn verifies_detached_signature_against_pinned_cert_and_rejects_wrong_fpr_or_tamper() {
+        let t_create = parse_snapshot_end_of_day("2026-12-10").unwrap();
+        let t_eval = parse_snapshot_end_of_day("2026-12-28").unwrap();
+        let cert = make_cert("Release Builder <builder@arch.test>", t_create);
+        let other = make_cert("Other <other@arch.test>", t_create);
+        let payload = b"qcow2-builder-image-bytes";
+        let sig = detached_sign(&cert, payload, t_eval);
+        let cert_bytes = export_keyring(&[&cert]);
+
+        let primary_fpr = cert.fingerprint().to_hex();
+        let subkey_fpr = cert
+            .keys()
+            .with_policy(&StandardPolicy::at(t_eval), t_eval)
+            .for_signing()
+            .next()
+            .expect("signing subkey")
+            .key()
+            .fingerprint()
+            .to_hex();
+
+        verify_detached_reader_against_cert(
+            &cert_bytes,
+            &primary_fpr,
+            Cursor::new(payload),
+            &sig,
+            t_eval,
+        )
+        .expect("primary fpr match");
+        verify_detached_reader_against_cert(
+            &cert_bytes,
+            &subkey_fpr,
+            Cursor::new(payload),
+            &sig,
+            t_eval,
+        )
+        .expect("signing subkey fpr match");
+
+        // Wrong expected fingerprint must fail.
+        assert!(
+            verify_detached_reader_against_cert(
+                &cert_bytes,
+                &other.fingerprint().to_hex(),
+                Cursor::new(payload),
+                &sig,
+                t_eval,
+            )
+            .is_err()
+        );
+        // Tampered payload must fail.
+        assert!(
+            verify_detached_reader_against_cert(
+                &cert_bytes,
+                &primary_fpr,
+                Cursor::new(b"tampered-image"),
+                &sig,
+                t_eval,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn pinned_subkey_rejects_signature_from_sibling_subkey_on_same_cert() {
+        let t_create = parse_snapshot_end_of_day("2026-12-10").unwrap();
+        let t_eval = parse_snapshot_end_of_day("2026-12-28").unwrap();
+        let payload = b"qcow2-builder-image-bytes";
+        let dual_cert = CertBuilder::new()
+            .set_creation_time(t_create)
+            .add_userid("Dual Subkey Builder <dual@arch.test>")
+            .add_signing_subkey()
+            .add_signing_subkey()
+            .generate()
+            .expect("generate dual-subkey cert")
+            .0;
+        let policy = StandardPolicy::at(t_eval);
+        let subkeys: Vec<_> = dual_cert
+            .keys()
+            .subkeys()
+            .with_policy(&policy, t_eval)
+            .secret()
+            .for_signing()
+            .collect();
+        assert_eq!(subkeys.len(), 2);
+        let fpr_a = subkeys[0].key().fingerprint().to_hex();
+        let sign_with = |idx: usize| -> Vec<u8> {
+            let mut out = Vec::new();
+            let kp = subkeys[idx].key().clone().into_keypair().expect("kp");
+            let mut s = Signer::new(Message::new(&mut out), kp)
+                .unwrap()
+                .creation_time(t_eval)
+                .detached()
+                .build()
+                .unwrap();
+            std::io::Write::write_all(&mut s, payload).unwrap();
+            s.finalize().unwrap();
+            out
+        };
+        let dual_bytes = export_keyring(&[&dual_cert]);
+        verify_detached_reader_against_cert(
+            &dual_bytes,
+            &fpr_a,
+            Cursor::new(payload),
+            &sign_with(0),
+            t_eval,
+        )
+        .expect("pinned subkey A must accept sig from subkey A");
+        assert!(
+            verify_detached_reader_against_cert(
+                &dual_bytes,
+                &fpr_a,
+                Cursor::new(payload),
+                &sign_with(1),
+                t_eval,
+            )
+            .is_err(),
+            "pinned subkey A must reject sig made by sibling subkey B"
+        );
+    }
+
+    fn replace_subkey_binding_at(packager: &Cert, old_t: SystemTime, new_t: SystemTime) -> Cert {
+        use sequoia_openpgp::packet::Packet;
+
+        let p_old = StandardPolicy::at(old_t);
+        let mut primary_signer = packager
+            .primary_key()
+            .key()
+            .clone()
+            .parts_into_secret()
+            .expect("primary secret")
+            .into_keypair()
+            .expect("primary keypair");
+        let subkey = packager
+            .keys()
+            .subkeys()
+            .with_policy(&p_old, old_t)
+            .for_signing()
+            .next()
+            .expect("signing subkey")
+            .key()
+            .clone();
+        let mut sub_signer = subkey
+            .clone()
+            .parts_into_secret()
+            .expect("subkey secret")
+            .into_keypair()
+            .expect("subkey keypair");
+        let backsig = SignatureBuilder::new(SignatureType::PrimaryKeyBinding)
+            .set_signature_creation_time(new_t)
+            .unwrap()
+            .sign_primary_key_binding(&mut sub_signer, packager.primary_key().key(), &subkey)
+            .unwrap();
+        let refreshed_binding = SignatureBuilder::new(SignatureType::SubkeyBinding)
+            .set_signature_creation_time(new_t)
+            .unwrap()
+            .set_key_flags(sequoia_openpgp::types::KeyFlags::empty().set_signing())
+            .unwrap()
+            .set_embedded_signature(backsig)
+            .unwrap()
+            .sign_subkey_binding(&mut primary_signer, packager.primary_key().key(), &subkey)
+            .unwrap();
+        let cleaned_packets: Vec<Packet> = packager
+            .clone()
+            .into_packets()
+            .filter(|pkt| {
+                !matches!(
+                    pkt,
+                    Packet::Signature(s)
+                        if s.typ() == SignatureType::SubkeyBinding
+                            && s.signature_creation_time() == Some(old_t)
+                )
+            })
+            .chain(std::iter::once(Packet::from(refreshed_binding)))
+            .collect();
+        Cert::from_packets(cleaned_packets.into_iter()).expect("cleaned cert")
+    }
+
+    #[test]
+    fn cleaned_keyring_rejects_without_historical_binding_and_verifies_when_merged() {
+        let t0 = parse_snapshot_end_of_day("2025-01-01").unwrap();
+        let t1 = parse_snapshot_end_of_day("2026-02-15").unwrap();
+        let t2 = parse_snapshot_end_of_day("2026-06-01").unwrap();
+        let t_eval = parse_snapshot_end_of_day("2026-12-28").unwrap();
+
+        let m1 = make_cert("Master 1 <m1@arch.test>", t0);
+        let m2 = make_cert("Master 2 <m2@arch.test>", t0);
+        let m3 = make_cert("Master 3 <m3@arch.test>", t0);
+        let masters = [m1.clone(), m2.clone(), m3.clone()];
+        let master_fprs: Vec<String> = masters.iter().map(|m| m.fingerprint().to_hex()).collect();
+
+        let packager = certify_by_masters(
+            make_cert("Packager Clean <clean@arch.test>", t0),
+            &masters,
+            t0,
+        );
+        let payload = b"arch-pkg-signed-before-binding-refresh";
+        let sig_at_t1 = detached_sign(&packager, payload, t1);
+        let cleaned = replace_subkey_binding_at(&packager, t0, t2);
+
+        let gpg_cleaned = export_keyring(&[&m1, &m2, &m3, &cleaned]);
+        let gpg_historical = export_keyring(&[&packager]);
+
+        // Without historical binding material, strict Sequoia verification MUST reject.
+        let strict_only =
+            ArchKeyring::from_keyring_bytes(&gpg_cleaned, b"", &master_fprs, t_eval).unwrap();
+        assert!(
+            strict_only
+                .verify_detached_reader(Cursor::new(payload), &sig_at_t1)
+                .is_err(),
+            "missing historical subkey binding must not silently pass"
+        );
+
+        // Merging authentic historical binding material restores strict verification at sig_time.
+        let merged = ArchKeyring::from_keyring_bytes_with_historical(
+            &gpg_cleaned,
+            &[gpg_historical.as_slice()],
+            b"",
+            &master_fprs,
+            t_eval,
+        )
+        .unwrap();
+        let signer_fpr = merged
+            .verify_detached_reader(Cursor::new(payload), &sig_at_t1)
+            .expect("merged historical binding must verify strictly at sig_time");
+        assert_eq!(signer_fpr, cleaned.fingerprint());
+
+        assert!(
+            merged
+                .verify_detached_reader(Cursor::new(b"tampered-payload"), &sig_at_t1)
+                .is_err(),
+            "tampered payload must still fail"
+        );
+    }
+
+    #[test]
+    fn historical_keyring_cannot_grant_master_certification_eligibility_or_dropped_subkey() {
+        use sequoia_openpgp::packet::Packet;
+
+        let t0 = parse_snapshot_end_of_day("2025-01-01").unwrap();
+        let t1 = parse_snapshot_end_of_day("2026-02-15").unwrap();
+        let t_eval = parse_snapshot_end_of_day("2026-12-28").unwrap();
+
+        let m1 = make_cert("Master 1 <m1@arch.test>", t0);
+        let m2 = make_cert("Master 2 <m2@arch.test>", t0);
+        let m3 = make_cert("Master 3 <m3@arch.test>", t0);
+        let masters = [m1.clone(), m2.clone(), m3.clone()];
+        let master_fprs: Vec<String> = masters.iter().map(|m| m.fingerprint().to_hex()).collect();
+
+        let active_packager = certify_by_masters(
+            make_cert("Active Packager <active@arch.test>", t0),
+            &masters,
+            t0,
+        );
+
+        let base_under = make_cert("Dropped Certs <dropped@arch.test>", t0);
+        let current_only_two = certify_by_masters(base_under.clone(), &masters[..2], t0);
+        let historical_all_three = certify_by_masters(base_under, &masters, t0);
+        let payload = b"pkg-signed-by-historically-certified-only";
+        let sig_dropped = detached_sign(&historical_all_three, payload, t1);
+
+        let gpg_current = export_keyring(&[&m1, &m2, &m3, &active_packager, &current_only_two]);
+        let gpg_hist = export_keyring(&[&historical_all_three]);
+        let merged = ArchKeyring::from_keyring_bytes_with_historical(
+            &gpg_current,
+            &[gpg_hist.as_slice()],
+            b"",
+            &master_fprs,
+            t_eval,
+        )
+        .unwrap();
+        assert!(
+            merged
+                .verify_detached_reader(Cursor::new(payload), &sig_dropped)
+                .is_err(),
+            "historical third-party certifications must NOT grant current signer eligibility"
+        );
+
+        let dual_hist = certify_by_masters(
+            CertBuilder::new()
+                .set_creation_time(t0)
+                .add_userid("Dropped Subkey <sub@arch.test>")
+                .add_signing_subkey()
+                .add_signing_subkey()
+                .generate()
+                .unwrap()
+                .0,
+            &masters,
+            t0,
+        );
+        let p_t0 = StandardPolicy::at(t0);
+        let subkeys: Vec<_> = dual_hist
+            .keys()
+            .subkeys()
+            .with_policy(&p_t0, t0)
+            .secret()
+            .for_signing()
+            .collect();
+        let dropped_sub_fpr = subkeys[1].key().fingerprint();
+        let mut sig_from_dropped_sub = Vec::new();
+        let kp_b = subkeys[1].key().clone().into_keypair().unwrap();
+        let mut s = Signer::new(Message::new(&mut sig_from_dropped_sub), kp_b)
+            .unwrap()
+            .creation_time(t1)
+            .detached()
+            .build()
+            .unwrap();
+        std::io::Write::write_all(&mut s, payload).unwrap();
+        s.finalize().unwrap();
+
+        let current_without_sub_b =
+            Cert::from_packets(dual_hist.clone().into_packets().filter(|pkt| match pkt {
+                Packet::PublicSubkey(k) => k.fingerprint() != dropped_sub_fpr,
+                Packet::SecretSubkey(k) => k.fingerprint() != dropped_sub_fpr,
+                _ => true,
+            }))
+            .unwrap();
+        let gpg_cur_sub = export_keyring(&[&m1, &m2, &m3, &current_without_sub_b]);
+        let gpg_hist_sub = export_keyring(&[&dual_hist]);
+        let merged_sub = ArchKeyring::from_keyring_bytes_with_historical(
+            &gpg_cur_sub,
+            &[gpg_hist_sub.as_slice()],
+            b"",
+            &master_fprs,
+            t_eval,
+        )
+        .unwrap();
+        assert!(
+            merged_sub
+                .verify_detached_reader(Cursor::new(payload), &sig_from_dropped_sub)
+                .is_err(),
+            "subkey absent from current snapshot must not be re-imported from historical keyring"
+        );
     }
 }

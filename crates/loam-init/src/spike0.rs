@@ -207,7 +207,7 @@ fn phase_err(
     }
 }
 
-fn classify_error(err: &anyhow::Error) -> Option<&'static str> {
+pub(crate) fn classify_error(err: &anyhow::Error) -> Option<&'static str> {
     for cause in err.chain() {
         if let Some(cmp) = cause.downcast_ref::<CompareVerityError>() {
             return Some(match cmp {
@@ -474,7 +474,7 @@ fn file_stat() -> Stat {
     }
 }
 
-fn verify_mount_line(mountpoint: &str) -> Result<String> {
+pub(crate) fn verify_mount_line(mountpoint: &str) -> Result<String> {
     let mounts = fs::read_to_string("/proc/mounts").context("reading /proc/mounts")?;
     let line = mounts
         .lines()

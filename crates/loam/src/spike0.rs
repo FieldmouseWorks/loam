@@ -1,18 +1,17 @@
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::builder::{build_fhs_binary, create_unique_subdir, run_qemu_and_parse_json};
 use crate::initrd::{PackedBootAssets, pack_spike0_assets};
 use crate::lock::{SpikeLock, verify_file_sha256};
 use crate::scratch::{
     confine_scratch_file, confine_scratch_path, copy_to_new_scratch_file,
-    create_exclusive_confined_subdir, create_exclusive_scratch_file, ensure_confined_dir,
-    open_rdwr_scratch_file, reject_symlinks_recursive,
+    create_exclusive_scratch_file, ensure_confined_dir, open_rdwr_scratch_file,
 };
 
 const REPORT_BEGIN: &str = "LOAM_REPORT_BEGIN";
@@ -94,8 +93,8 @@ pub fn run_spike0(lock_path: &Path, scratch_dir: &Path) -> Result<Spike0Report> 
     let verified_cache = lock.verify_cache(&cache_dir)?;
 
     let tmpdir = ensure_confined_dir(&scratch_dir.join("tmp"))?;
-    let loam_init_bin = build_fhs_loam_init(&scratch_dir, &tmpdir)?;
-    let work_dir = create_unique_run_dir(&scratch_dir)?;
+    let loam_init_bin = build_fhs_binary("loam-init", &scratch_dir, &tmpdir)?;
+    let work_dir = create_unique_subdir(&scratch_dir, "spike0")?;
 
     let assets = pack_spike0_assets(&verified_cache, &loam_init_bin, &work_dir.join("boot"))?;
     let golden_disk = create_raw_disk(&work_dir.join("seed-store.ext4"), DISK_SIZE_BYTES)?;
@@ -148,16 +147,6 @@ pub fn run_spike0(lock_path: &Path, scratch_dir: &Path) -> Result<Spike0Report> 
         pgp_verified_packages: verified_cache.pgp_signers.len(),
         cases,
     })
-}
-
-fn create_unique_run_dir(scratch_dir: &Path) -> Result<PathBuf> {
-    let base = ensure_confined_dir(&scratch_dir.join("spike0"))?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let name = format!("run-{}-{nanos}", std::process::id());
-    create_exclusive_confined_subdir(&base, &name)
 }
 
 struct TamperCaseSpec {
@@ -460,57 +449,6 @@ pub fn corrupt_block_in_stream<S: Read + Write + Seek>(
     Ok(())
 }
 
-fn build_fhs_loam_init(scratch_dir: &Path, tmpdir: &Path) -> Result<PathBuf> {
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .context("locating workspace root")?;
-    let cargo_home = confine_scratch_path(&scratch_dir.join("cache/cargo-home"))?;
-    ensure!(
-        cargo_home.is_dir(),
-        "scratch cargo-home missing at {} (run `loam fetch-lock` first)",
-        cargo_home.display()
-    );
-    reject_symlinks_recursive(&cargo_home)?;
-    let target_dir = ensure_confined_dir(&scratch_dir.join("target-initrd"))?;
-    reject_symlinks_recursive(&target_dir)?;
-    reject_symlinks_recursive(tmpdir)?;
-
-    let status = Command::new("cargo")
-        .current_dir(workspace_root)
-        .env("CARGO_HOME", &cargo_home)
-        .env("CARGO_TARGET_DIR", &target_dir)
-        .env("TMPDIR", tmpdir)
-        .env("NIX_DONT_SET_RPATH_x86_64_unknown_linux_gnu", "1")
-        .env(
-            "RUSTFLAGS",
-            "-C link-arg=-Wl,--dynamic-linker=/lib64/ld-linux-x86-64.so.2",
-        )
-        .args([
-            "build",
-            "--frozen",
-            "--offline",
-            "-p",
-            "loam-init",
-            "--target-dir",
-        ])
-        .arg(&target_dir)
-        .status()
-        .context("spawning offline cargo build for loam-init")?;
-    ensure!(
-        status.success(),
-        "offline cargo build -p loam-init failed ({status})"
-    );
-
-    let bin = confine_scratch_file(&target_dir.join("debug/loam-init"))?;
-    ensure!(
-        bin.is_file(),
-        "built loam-init missing at {}",
-        bin.display()
-    );
-    Ok(bin)
-}
-
 fn create_raw_disk(path: &Path, size_bytes: u64) -> Result<PathBuf> {
     let (norm, file) = create_exclusive_scratch_file(path)?;
     file.set_len(size_bytes)
@@ -543,8 +481,8 @@ fn run_kvm_json<T: for<'de> Deserialize<'de>>(
     );
     let append = format!("console=ttyS0 panic=-1 quiet {extra_cmdline}");
 
-    let mut child = Command::new("qemu-system-x86_64")
-        .env("TMPDIR", tmpdir)
+    let mut cmd = Command::new("qemu-system-x86_64");
+    cmd.env("TMPDIR", tmpdir)
         .args([
             "-machine",
             "q35,accel=kvm",
@@ -557,6 +495,8 @@ fn run_kvm_json<T: for<'de> Deserialize<'de>>(
             "-nographic",
             "-no-reboot",
             "-nodefaults",
+            "-nic",
+            "none",
             "-serial",
             "stdio",
             "-kernel",
@@ -570,49 +510,9 @@ fn run_kvm_json<T: for<'de> Deserialize<'de>>(
         .arg(&drive_arg)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("spawning qemu-system-x86_64 (requires /dev/kvm)")?;
+        .stderr(Stdio::piped());
 
-    let mut stdout_pipe = child.stdout.take().context("missing qemu stdout")?;
-    let mut stderr_pipe = child.stderr.take().context("missing qemu stderr")?;
-    let out_thread = thread::spawn(move || {
-        let mut buf = String::new();
-        let _ = stdout_pipe.read_to_string(&mut buf);
-        buf
-    });
-    let err_thread = thread::spawn(move || {
-        let mut buf = String::new();
-        let _ = stderr_pipe.read_to_string(&mut buf);
-        buf
-    });
-
-    let deadline = Instant::now() + VM_TIMEOUT;
-    let status = loop {
-        if let Some(st) = child.try_wait().context("waiting on qemu")? {
-            break st;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let out = out_thread.join().unwrap_or_default();
-            let err = err_thread.join().unwrap_or_default();
-            bail!("KVM guest timed out after {VM_TIMEOUT:?}\nstdout:\n{out}\nstderr:\n{err}");
-        }
-        thread::sleep(Duration::from_millis(25));
-    };
-
-    let stdout = out_thread.join().unwrap_or_default();
-    let stderr = err_thread.join().unwrap_or_default();
-    ensure!(
-        status.success(),
-        "KVM guest exited non-zero ({status})\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-
-    let json = extract_report_json(&stdout).with_context(|| {
-        format!("KVM guest produced no structured report\nstdout:\n{stdout}\nstderr:\n{stderr}")
-    })?;
-    serde_json::from_str(json).with_context(|| format!("parsing guest JSON report: {json}"))
+    run_qemu_and_parse_json(cmd, VM_TIMEOUT)
 }
 
 pub fn extract_report_json(console_output: &str) -> Result<&str> {

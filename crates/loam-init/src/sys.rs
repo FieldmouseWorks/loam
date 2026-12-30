@@ -17,7 +17,15 @@ const BUILTIN_REQUIRED: &[&str] = &[
     "kernel/drivers/char/virtio_console.ko",
 ];
 
-const LOADABLE_MODULES: &[&str] = &["netfs.ko.zst", "erofs.ko.zst", "overlay.ko.zst"];
+pub const SPIKE0_MODULES: &[&str] = &["netfs.ko.zst", "erofs.ko.zst", "overlay.ko.zst"];
+pub const BUILDER_AND_TIER3_MODULES: &[&str] = &[
+    "netfs.ko.zst",
+    "erofs.ko.zst",
+    "overlay.ko.zst",
+    "9pnet.ko.zst",
+    "9pnet_virtio.ko.zst",
+    "9p.ko.zst",
+];
 
 pub fn mount_early_filesystems() -> Result<()> {
     for dir in [
@@ -28,6 +36,9 @@ pub fn mount_early_filesystems() -> Result<()> {
         "/mnt",
         "/mnt/store",
         "/mnt/view",
+        "/mnt/manifest",
+        "/mnt/builder",
+        "/sysroot",
     ] {
         fs::create_dir_all(dir).with_context(|| format!("creating {dir}"))?;
     }
@@ -61,6 +72,26 @@ fn mount_ignore_busy(source: &str, target: &str, fstype: &str, flags: MountFlags
 }
 
 pub fn load_storage_modules() -> Result<()> {
+    load_modules(SPIKE0_MODULES)
+}
+
+/// Loads kernel modules strictly in the topological order recorded in
+/// `/usr/lib/modules/load-order.txt` (derived from finalized `modules.dep`).
+pub fn load_modules_from_order_file(order_path: &Path) -> Result<()> {
+    let raw = fs::read_to_string(order_path)
+        .with_context(|| format!("reading module load order {}", order_path.display()))?;
+    let names: Vec<String> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|rel| rel.rsplit('/').next().unwrap_or(rel).to_string())
+        .collect();
+    ensure!(!names.is_empty(), "empty module load order file");
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    load_modules(&refs)
+}
+
+pub fn load_modules(modules: &[&str]) -> Result<()> {
     let builtins = fs::read_to_string("/usr/lib/modules/modules.builtin")
         .context("reading /usr/lib/modules/modules.builtin")?;
     for req in BUILTIN_REQUIRED {
@@ -70,7 +101,7 @@ pub fn load_storage_modules() -> Result<()> {
         );
     }
 
-    for module in LOADABLE_MODULES {
+    for module in modules {
         let path = format!("/usr/lib/modules/{module}");
         let compressed = fs::read(&path).with_context(|| format!("reading {path}"))?;
         let raw = zstd::stream::decode_all(compressed.as_slice())
@@ -130,6 +161,23 @@ pub fn mount_ext4(device: &str, target: &str, read_only: bool) -> Result<()> {
     };
     mount(device, target, "ext4", flags, None)
         .with_context(|| format!("mounting {device} on {target} (ro={read_only})"))
+}
+
+pub fn mount_erofs_ro(device: &str, target: &str) -> Result<()> {
+    mount(device, target, "erofs", MountFlags::RDONLY, None)
+        .with_context(|| format!("mounting erofs {device} on {target}"))
+}
+
+pub fn mount_9p_ro(tag: &str, target: &str) -> Result<()> {
+    fs::create_dir_all(target).with_context(|| format!("creating {target}"))?;
+    mount(
+        tag,
+        target,
+        "9p",
+        MountFlags::RDONLY,
+        Some(c"trans=virtio,version=9p2000.L,msize=262144,cache=loose"),
+    )
+    .with_context(|| format!("mounting 9p tag '{tag}' at {target}"))
 }
 
 pub fn unmount_clean(target: &str) -> Result<()> {

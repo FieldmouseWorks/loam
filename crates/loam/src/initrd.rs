@@ -1,8 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+use composefs::erofs::writer::{ValidatedFileSystem, mkfs_erofs};
+use composefs::fsverity::Sha256HashValue;
+use composefs::tree::{FileSystem, Inode, LeafContent, RegularFile, Stat};
+use loam_core::seed::TrustExpectation;
 use tar::{Archive, EntryType};
 
 use crate::lock::{VerifiedCache, sha256_bytes};
@@ -26,6 +31,14 @@ pub struct PackedBootAssets {
     pub setup_initrd_sha256: String,
     pub verify_initrd_path: PathBuf,
     pub verify_initrd_sha256: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PackedSingleInitrd {
+    pub vmlinuz_path: PathBuf,
+    pub vmlinuz_sha256: String,
+    pub initrd_path: PathBuf,
+    pub initrd_sha256: String,
 }
 
 #[derive(Debug, Clone)]
@@ -284,6 +297,230 @@ pub fn pack_spike0_assets(
     })
 }
 
+/// Packs `vmlinuz` and `initrd-builder.cpio` (containing `loam-init`,
+/// `loam-agent`, and storage + 9p kernel modules) for the disposable Arch
+/// builder KVM guest.
+pub fn pack_builder_assets(
+    cache: &VerifiedCache,
+    loam_init_bin: &Path,
+    loam_agent_bin: &Path,
+    out_dir: &Path,
+) -> Result<PackedSingleInitrd> {
+    let out_dir = ensure_confined_dir(out_dir)?;
+    let init_bytes = read_and_verify_fhs_bin(loam_init_bin, "loam-init")?;
+    let agent_bytes = read_and_verify_fhs_bin(loam_agent_bin, "loam-agent")?;
+
+    let (vmlinuz, kernel_files) = extract_kernel_with_9p(cache)?;
+    let vmlinuz_sha256 = sha256_bytes(&vmlinuz);
+    let vmlinuz_path = write_new_scratch_file(&out_dir.join("vmlinuz"), &vmlinuz)?;
+
+    let base_libs = collect_base_libs(cache)?;
+    let mut extra = BTreeMap::new();
+    extra.insert(
+        "usr/bin/loam-agent".to_string(),
+        CpioEntry::File {
+            mode: 0o755,
+            data: agent_bytes,
+        },
+    );
+    let cpio =
+        build_initrd_cpio_with_modules(&init_bytes, &kernel_files, &base_libs, Some(&extra), true)?;
+    let initrd_sha256 = sha256_bytes(&cpio);
+    let initrd_path = write_new_scratch_file(&out_dir.join("initrd-builder.cpio"), &cpio)?;
+    Ok(PackedSingleInitrd {
+        vmlinuz_path,
+        vmlinuz_sha256,
+        initrd_path,
+        initrd_sha256,
+    })
+}
+
+/// Packs `vmlinuz` and the fixed Tier 3 verifier `initrd-tier3.cpio` embedding
+/// ONLY the Ed25519 public key, independent `TrustExpectation`, and the exact
+/// kernel module dependency closure derived from finalized `modules.dep`
+/// (zero private keys, zero `e2fsprogs`, zero `loam-agent`).
+pub fn pack_tier3_assets(
+    cache: &VerifiedCache,
+    loam_init_bin: &Path,
+    pubkey: &[u8; 32],
+    expectation: &TrustExpectation,
+    resolved_modules: &[String],
+    out_dir: &Path,
+) -> Result<PackedSingleInitrd> {
+    ensure!(
+        !resolved_modules.is_empty(),
+        "resolved_modules from finalized modules.dep must not be empty"
+    );
+    let out_dir = ensure_confined_dir(out_dir)?;
+    let init_bytes = read_and_verify_fhs_bin(loam_init_bin, "loam-init")?;
+    let (vmlinuz, kernel_files) = extract_kernel_modules(cache, resolved_modules)?;
+    let vmlinuz_sha256 = sha256_bytes(&vmlinuz);
+    let vmlinuz_path = write_new_scratch_file(&out_dir.join("vmlinuz"), &vmlinuz)?;
+
+    let base_libs = collect_base_libs(cache)?;
+    let expect_json = serde_json::to_vec(expectation).context("serializing TrustExpectation")?;
+    let load_order_txt = format!("{}\n", resolved_modules.join("\n"));
+
+    let mut cpio = CpioBuilder::default();
+    for dir in [
+        "dev", "proc", "sys", "run", "mnt", "usr", "usr/bin", "usr/lib",
+    ] {
+        cpio.add_dir(dir, 0o755)?;
+    }
+    cpio.add_symlink("bin", "usr/bin")?;
+    cpio.add_symlink("sbin", "usr/bin")?;
+    cpio.add_symlink("lib", "usr/lib")?;
+    cpio.add_symlink("lib64", "usr/lib")?;
+    cpio.add_file("init", 0o755, init_bytes)?;
+
+    let builtin_key = format!("usr/lib/modules/{KERNEL_REL}/modules.builtin");
+    add_entry(
+        &mut cpio,
+        "usr/lib/modules/modules.builtin",
+        kernel_files
+            .get(&builtin_key)
+            .context("missing modules.builtin")?,
+    )?;
+    cpio.add_file(
+        "usr/lib/modules/load-order.txt",
+        0o444,
+        load_order_txt.into_bytes(),
+    )?;
+    for rel in resolved_modules {
+        let pkg_key = format!("usr/lib/modules/{KERNEL_REL}/{rel}");
+        let fname = rel.rsplit('/').next().unwrap_or(rel);
+        let entry = kernel_files
+            .get(&pkg_key)
+            .with_context(|| format!("missing resolved kernel module {pkg_key}"))?;
+        add_entry(&mut cpio, &format!("usr/lib/modules/{fname}"), entry)?;
+    }
+    for (path, entry) in &base_libs {
+        add_entry(&mut cpio, path, entry)?;
+    }
+    cpio.add_file("etc/loam/trust/pubkey.ed25519", 0o444, pubkey.to_vec())?;
+    cpio.add_file("etc/loam/trust/expect.json", 0o444, expect_json)?;
+
+    let bytes = cpio.build();
+    let initrd_sha256 = sha256_bytes(&bytes);
+    let initrd_path = write_new_scratch_file(&out_dir.join("initrd-tier3.cpio"), &bytes)?;
+    Ok(PackedSingleInitrd {
+        vmlinuz_path,
+        vmlinuz_sha256,
+        initrd_path,
+        initrd_sha256,
+    })
+}
+
+/// Builds a pure-Rust deterministic read-only EROFS disk image for `/dev/vdb`
+/// carrying `seed.json` and optional `auth-policy.json` (zero host `mkfs` tools).
+pub fn build_manifest_erofs_disk(
+    seed_json: &[u8],
+    auth_policy_json: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let dir_stat = Stat {
+        st_mode: 0o755,
+        st_uid: 0,
+        st_gid: 0,
+        st_mtim_sec: 0,
+        st_mtim_nsec: 0,
+        xattrs: BTreeMap::new(),
+    };
+    let file_stat = Stat {
+        st_mode: 0o444,
+        st_uid: 0,
+        st_gid: 0,
+        st_mtim_sec: 0,
+        st_mtim_nsec: 0,
+        xattrs: BTreeMap::new(),
+    };
+    let mut fs = FileSystem::<Sha256HashValue>::new(dir_stat);
+    let seed_leaf = fs.push_leaf(
+        file_stat.clone(),
+        LeafContent::Regular(RegularFile::Inline(seed_json.to_vec().into_boxed_slice())),
+    );
+    fs.root
+        .insert(OsStr::new("seed.json"), Inode::leaf(seed_leaf));
+
+    if let Some(policy) = auth_policy_json {
+        let policy_leaf = fs.push_leaf(
+            file_stat,
+            LeafContent::Regular(RegularFile::Inline(policy.to_vec().into_boxed_slice())),
+        );
+        fs.root
+            .insert(OsStr::new("auth-policy.json"), Inode::leaf(policy_leaf));
+    }
+
+    let validated = ValidatedFileSystem::new(fs).context("validating manifest EROFS tree")?;
+    let mut erofs = mkfs_erofs(&validated).into_vec();
+    while !erofs.len().is_multiple_of(4096) {
+        erofs.push(0);
+    }
+    Ok(erofs)
+}
+
+fn read_and_verify_fhs_bin(path: &Path, label: &str) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    open_readonly_scratch_file(path)?
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading {label} binary {}", path.display()))?;
+    verify_fhs_elf(&bytes).with_context(|| format!("verifying {label} ELF interpreter"))?;
+    Ok(bytes)
+}
+
+fn extract_kernel_with_9p(cache: &VerifiedCache) -> Result<(Vec<u8>, BTreeMap<String, CpioEntry>)> {
+    let default_mods: Vec<String> = [
+        "kernel/fs/netfs/netfs.ko.zst",
+        "kernel/fs/erofs/erofs.ko.zst",
+        "kernel/fs/overlayfs/overlay.ko.zst",
+        "kernel/net/9p/9pnet.ko.zst",
+        "kernel/net/9p/9pnet_virtio.ko.zst",
+        "kernel/fs/9p/9p.ko.zst",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    extract_kernel_modules(cache, &default_mods)
+}
+
+fn extract_kernel_modules(
+    cache: &VerifiedCache,
+    module_rel_paths: &[String],
+) -> Result<(Vec<u8>, BTreeMap<String, CpioEntry>)> {
+    let kernel_pkg = cache
+        .packages
+        .get("linux-lts")
+        .context("linux-lts missing from verified cache")?;
+    let mut wanted: Vec<String> = vec![
+        format!("usr/lib/modules/{KERNEL_REL}/vmlinuz"),
+        format!("usr/lib/modules/{KERNEL_REL}/modules.builtin"),
+    ];
+    for rel in module_rel_paths {
+        ensure!(
+            !rel.starts_with('/') && !rel.contains(".."),
+            "unsafe kernel module path '{rel}'"
+        );
+        wanted.push(format!("usr/lib/modules/{KERNEL_REL}/{rel}"));
+    }
+    let wanted_refs: Vec<&str> = wanted.iter().map(String::as_str).collect();
+    let kernel_files = extract_exact_files(kernel_pkg, &wanted_refs)?;
+    let vmlinuz = match kernel_files
+        .get(&format!("usr/lib/modules/{KERNEL_REL}/vmlinuz"))
+        .context("vmlinuz missing")?
+    {
+        CpioEntry::File { data, .. } => data.clone(),
+        _ => bail!("vmlinuz is not a regular file"),
+    };
+    let builtins_bytes = match kernel_files
+        .get(&format!("usr/lib/modules/{KERNEL_REL}/modules.builtin"))
+        .context("modules.builtin missing")?
+    {
+        CpioEntry::File { data, .. } => data,
+        _ => bail!("modules.builtin is not a regular file"),
+    };
+    verify_kernel_builtins(builtins_bytes)?;
+    Ok((vmlinuz, kernel_files))
+}
+
 fn verify_kernel_builtins(builtins: &[u8]) -> Result<()> {
     let text = std::str::from_utf8(builtins).context("modules.builtin is not UTF-8")?;
     let lines: BTreeSet<&str> = text.lines().map(str::trim).collect();
@@ -354,6 +591,16 @@ fn build_initrd_cpio(
     base_libs: &BTreeMap<String, CpioEntry>,
     extra: Option<&BTreeMap<String, CpioEntry>>,
 ) -> Result<Vec<u8>> {
+    build_initrd_cpio_with_modules(init_bytes, kernel_files, base_libs, extra, false)
+}
+
+fn build_initrd_cpio_with_modules(
+    init_bytes: &[u8],
+    kernel_files: &BTreeMap<String, CpioEntry>,
+    base_libs: &BTreeMap<String, CpioEntry>,
+    extra: Option<&BTreeMap<String, CpioEntry>>,
+    include_9p: bool,
+) -> Result<Vec<u8>> {
     let mut cpio = CpioBuilder::default();
     for dir in [
         "dev", "proc", "sys", "run", "mnt", "usr", "usr/bin", "usr/lib",
@@ -366,7 +613,7 @@ fn build_initrd_cpio(
     cpio.add_symlink("lib64", "usr/lib")?;
     cpio.add_file("init", 0o755, init_bytes.to_vec())?;
 
-    let module_map = [
+    let mut module_map = vec![
         (
             format!("usr/lib/modules/{KERNEL_REL}/modules.builtin"),
             "usr/lib/modules/modules.builtin",
@@ -384,6 +631,22 @@ fn build_initrd_cpio(
             "usr/lib/modules/overlay.ko.zst",
         ),
     ];
+    if include_9p {
+        module_map.extend([
+            (
+                format!("usr/lib/modules/{KERNEL_REL}/kernel/net/9p/9pnet.ko.zst"),
+                "usr/lib/modules/9pnet.ko.zst",
+            ),
+            (
+                format!("usr/lib/modules/{KERNEL_REL}/kernel/net/9p/9pnet_virtio.ko.zst"),
+                "usr/lib/modules/9pnet_virtio.ko.zst",
+            ),
+            (
+                format!("usr/lib/modules/{KERNEL_REL}/kernel/fs/9p/9p.ko.zst"),
+                "usr/lib/modules/9p.ko.zst",
+            ),
+        ]);
+    }
     for (src, dst) in module_map {
         let entry = kernel_files
             .get(&src)
@@ -526,5 +789,17 @@ mod tests {
         assert_eq!(out_a.len() % 4, 0);
         assert!(out_a.starts_with(b"070701"));
         assert!(out_a.windows(10).any(|w| w == b"TRAILER!!!"));
+    }
+
+    #[test]
+    fn manifest_erofs_disk_is_deterministic_aligned_and_has_erofs_magic() {
+        let seed = br#"{"format":1,"host":"m1-lab"}"#;
+        let policy = br#"{"format":1,"min_policy_epoch":2}"#;
+        let img1 = build_manifest_erofs_disk(seed, Some(policy)).unwrap();
+        let img2 = build_manifest_erofs_disk(seed, Some(policy)).unwrap();
+        assert_eq!(img1, img2);
+        assert!(img1.len() >= 4096 && img1.len().is_multiple_of(4096));
+        // EROFS superblock magic 0xE0F5E1E2 (little-endian) at byte offset 1024.
+        assert_eq!(&img1[1024..1028], &[0xe2, 0xe1, 0xf5, 0xe0]);
     }
 }
