@@ -4,17 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
+use loam_core::rpc::LockedPkgSpec;
 use rustix::mount::{MountFlags, UnmountFlags, mount, unmount};
-use serde::Deserialize;
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LockedPkgSpec {
-    pub repo: String,
-    pub name: String,
-    pub version: String,
-    pub filename: String,
-}
 
 /// Installs the exact locked Arch package closure strictly from the per-run
 /// verified mirror (`locked_arch_dir`), verifying via `pacman -Sp` that the
@@ -25,6 +16,7 @@ pub fn install_locked_base(
     locked_arch_dir: &Path,
     locked_packages: &[LockedPkgSpec],
     keyring_filename: &str,
+    pacman_invocations: &mut u64,
 ) -> Result<()> {
     let work = Path::new("/tmp/loam-pacman");
     let _ = fs::remove_dir_all(work);
@@ -35,7 +27,13 @@ pub fn install_locked_base(
     let conf = work.join("pacman.conf");
     write_offline_pacman_conf(&conf, locked_arch_dir)?;
 
-    verify_exact_pacman_closure(work, &conf, locked_arch_dir, locked_packages)?;
+    verify_exact_pacman_closure(
+        work,
+        &conf,
+        locked_arch_dir,
+        locked_packages,
+        pacman_invocations,
+    )?;
 
     let db_sync = base_root.join("var/lib/pacman/sync");
     fs::create_dir_all(&db_sync)?;
@@ -51,7 +49,14 @@ pub fn install_locked_base(
     let pkg_names: Vec<&str> = locked_packages.iter().map(|p| p.name.as_str()).collect();
 
     mount_chroot_api(base_root)?;
-    let install_res = run_pacman_install(&conf, base_root, &gpg_dir, &pkg_cache, &pkg_names);
+    let install_res = run_pacman_install(
+        &conf,
+        base_root,
+        &gpg_dir,
+        &pkg_cache,
+        &pkg_names,
+        pacman_invocations,
+    );
     let umount_res = unmount_chroot_api(base_root);
     install_res?;
     umount_res?;
@@ -63,6 +68,7 @@ fn verify_exact_pacman_closure(
     conf: &Path,
     locked_arch_dir: &Path,
     locked_packages: &[LockedPkgSpec],
+    pacman_invocations: &mut u64,
 ) -> Result<()> {
     let probe_root = work.join("probe-root");
     let db_sync = probe_root.join("var/lib/pacman/sync");
@@ -75,6 +81,7 @@ fn verify_exact_pacman_closure(
     }
 
     let pkg_names: Vec<&str> = locked_packages.iter().map(|p| p.name.as_str()).collect();
+    *pacman_invocations += 1;
     let out = Command::new("/usr/bin/pacman")
         .arg("--config")
         .arg(conf)
@@ -175,7 +182,9 @@ fn run_pacman_install(
     gpg_dir: &Path,
     pkg_cache: &Path,
     packages: &[&str],
+    pacman_invocations: &mut u64,
 ) -> Result<()> {
+    *pacman_invocations += 1;
     let out = Command::new("/usr/bin/pacman")
         .env("SOURCE_DATE_EPOCH", "0")
         .arg("--config")

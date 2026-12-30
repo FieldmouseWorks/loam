@@ -5,27 +5,13 @@ use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
+use loam_core::rpc::AgentFinalizeSummary;
 use loam_core::systemd::resolve_modules_dep_order;
 use loam_core::vendor_units::{
     FORBIDDEN_RESIDUALS, VendorUnitsBaseline, validate_no_forbidden_residuals,
 };
-use serde::Serialize;
 
 const TIER3_REQUIRED_MODULES: &[&str] = &["ext4", "erofs", "overlay", "9p", "9pnet_virtio"];
-
-#[derive(Debug, Clone, Serialize)]
-pub struct FinalizeSummary {
-    pub modules_dep_lines: usize,
-    pub tier3_modules: Vec<String>,
-    pub vendor_units_files: usize,
-    pub vendor_units_symlinks: usize,
-    pub vendor_units_edges: usize,
-    pub ld_so_cache_bytes: u64,
-    pub ld_so_cache_entries: usize,
-    pub ca_bundle_bytes: u64,
-    pub vendor_passwd_entries: usize,
-    pub vendor_group_entries: usize,
-}
 
 /// Applies the explicit Arch `/etc` disposition contract (`M1_SPEC.md` §5.3):
 /// derives Tier 3 module load order from finalized `modules.dep`, enforces the
@@ -37,7 +23,7 @@ pub fn finalize_arch_base(
     base_root: &Path,
     expected_kernel_release: &str,
     vendor_baseline: &VendorUnitsBaseline,
-) -> Result<FinalizeSummary> {
+) -> Result<AgentFinalizeSummary> {
     let mod_dir = base_root
         .join("usr/lib/modules")
         .join(expected_kernel_release);
@@ -100,7 +86,7 @@ pub fn finalize_arch_base(
         fs::copy(&src, vendor_etc_dst.join(acct))?;
     }
 
-    Ok(FinalizeSummary {
+    Ok(AgentFinalizeSummary {
         modules_dep_lines,
         tier3_modules,
         vendor_units_files: vendor_units.unit_files,

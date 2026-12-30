@@ -24,6 +24,13 @@ pub struct HistoricalKeyring {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct LockedAppSpec {
+    pub cargo_lock_sha256: String,
+    pub rustc_version: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct SeedLock {
     pub format: u32,
     pub target: String,
@@ -36,6 +43,7 @@ pub struct SeedLock {
     #[serde(rename = "package")]
     pub packages: Vec<LockedPackage>,
     pub rustup_offline_fixture: RustupOfflineLock,
+    pub apps: BTreeMap<String, LockedAppSpec>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -138,6 +146,67 @@ impl SeedLock {
 
         self.validate_arch()?;
         self.validate_rustup()?;
+        self.validate_apps()?;
+        Ok(())
+    }
+
+    fn validate_apps(&self) -> Result<()> {
+        ensure!(
+            !self.apps.is_empty(),
+            "seed.lock must pin at least one [apps.<name>] entry (M1_SPEC §4.2)"
+        );
+        for (name, spec) in &self.apps {
+            validate_path_segment(name, "apps.<name>")?;
+            validate_sha256(
+                &spec.cargo_lock_sha256,
+                &format!("apps.{name}.cargo_lock_sha256"),
+            )?;
+            validate_path_segment(&spec.rustc_version, &format!("apps.{name}.rustc_version"))?;
+            ensure!(
+                spec.rustc_version == self.rustup_offline_fixture.toolchain,
+                "apps.{name}.rustc_version '{}' != locked rustup toolchain '{}'",
+                spec.rustc_version,
+                self.rustup_offline_fixture.toolchain
+            );
+        }
+        Ok(())
+    }
+
+    /// Validates that every app declared in the host manifest is pinned in
+    /// `[apps.<name>]` and that the staged workspace `Cargo.lock` matches the
+    /// pinned `cargo_lock_sha256` (S5).
+    pub fn validate_workspace_apps(
+        &self,
+        declared_apps: &BTreeMap<String, crate::schema::AppSpec>,
+        staged_workspace_dir: &Path,
+    ) -> Result<()> {
+        let cargo_lock_path = staged_workspace_dir.join("Cargo.lock");
+        let meta = fs::symlink_metadata(&cargo_lock_path)
+            .with_context(|| format!("lstat {}", cargo_lock_path.display()))?;
+        ensure!(
+            !meta.file_type().is_symlink() && meta.file_type().is_file(),
+            "Cargo.lock at {} must be a regular file",
+            cargo_lock_path.display()
+        );
+        let cargo_lock_bytes = fs::read(&cargo_lock_path)
+            .with_context(|| format!("reading {}", cargo_lock_path.display()))?;
+        let cargo_lock_sha = sha256_bytes(&cargo_lock_bytes);
+        for app_name in declared_apps.keys() {
+            let locked = self.apps.get(app_name).with_context(|| {
+                format!("seed.lock missing [apps.{app_name}] pin required by manifest")
+            })?;
+            ensure!(
+                cargo_lock_sha == locked.cargo_lock_sha256,
+                "staged Cargo.lock sha256 '{cargo_lock_sha}' != seed.lock apps.{app_name}.cargo_lock_sha256 '{}'",
+                locked.cargo_lock_sha256
+            );
+            ensure!(
+                locked.rustc_version == self.rustup_offline_fixture.toolchain,
+                "apps.{app_name}.rustc_version '{}' != locked rustup toolchain '{}'",
+                locked.rustc_version,
+                self.rustup_offline_fixture.toolchain
+            );
+        }
         Ok(())
     }
 

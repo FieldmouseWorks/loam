@@ -1,6 +1,8 @@
 mod compose;
 mod finalize;
 mod pacman;
+mod rpc_daemon;
+mod tier2;
 
 use std::env;
 use std::path::PathBuf;
@@ -30,6 +32,13 @@ fn main() {
 
     let args: Vec<String> = env::args().skip(1).collect();
     let mode = args.first().cloned().unwrap_or_else(|| "unknown".into());
+    if is_helper_mode(&mode) {
+        if let Err(err) = run(&mode, &args[1..]) {
+            eprintln!("loam-agent {mode}: {err:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Err(err) = run(&mode, &args[1..]) {
         emit_report(&AgentError {
             ok: false,
@@ -38,6 +47,17 @@ fn main() {
         });
         std::process::exit(1);
     }
+}
+
+fn is_helper_mode(mode: &str) -> bool {
+    matches!(
+        mode,
+        "rpc-daemon"
+            | "tier2-verify-helper"
+            | "build-apps-helper"
+            | "abi-negative-helper"
+            | "appref-escape-helper"
+    )
 }
 
 fn run(mode: &str, args: &[String]) -> Result<()> {
@@ -51,6 +71,23 @@ fn run(mode: &str, args: &[String]) -> Result<()> {
             let report = compose::run_build_step2(&in_dir, &cargo_home, &store_dev)?;
             emit_report(&report);
             Ok(())
+        }
+        "rpc-daemon" => rpc_daemon::run_rpc_daemon(&in_dir, &cargo_home, &store_dev),
+        "tier2-verify-helper" => {
+            let req = PathBuf::from(args.first().context("missing request JSON path")?);
+            tier2::run_tier2_verify_helper(&req)
+        }
+        "build-apps-helper" => {
+            let req = PathBuf::from(args.first().context("missing request JSON path")?);
+            tier2::run_build_apps_helper(&req)
+        }
+        "abi-negative-helper" => {
+            let req = PathBuf::from(args.first().context("missing request JSON path")?);
+            tier2::run_abi_negative_helper(&req)
+        }
+        "appref-escape-helper" => {
+            let req = PathBuf::from(args.first().context("missing request JSON path")?);
+            tier2::run_appref_escape_helper(&req)
         }
         other => bail!("unsupported loam-agent mode '{other}'"),
     }

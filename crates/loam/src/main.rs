@@ -3,7 +3,10 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use loam::classify::{TransitionClass, plan_against_seed, plan_between_configs, plan_initial};
+use loam::build::{BuildOptions, run_loam_build, verify_candidate_seed_and_attestation};
+use loam::classify::{
+    BuiltProductDigests, TransitionClass, plan_against_seed, plan_between_configs, plan_initial,
+};
 use loam::diag::{Diagnostic, redact_secrets_in_text};
 use loam::linker::compile_manifest_file;
 use loam::lock::SpikeLock;
@@ -12,6 +15,7 @@ use loam::scratch::MANDATED_SCRATCH_ROOT;
 use loam::seed_lock::SeedLock;
 use loam::spike0::run_spike0;
 use loam::tier1::run_tier1_compiler_suite;
+use loam::tier2::run_tier2_userspace_suite;
 use loam::tier3::run_tier3_boot_suite;
 use loam_core::seed::{TrustExpectation, sha256_hex, verify_seed};
 
@@ -20,6 +24,7 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("check") => run_check(&args[1..]),
         Some("plan") => run_plan(&args[1..]),
+        Some("build") => run_build(&args[1..]),
         Some("fetch-lock") => run_fetch_lock(&args[1..]),
         Some("test") => run_test(&args[1..]),
         _ => {
@@ -31,7 +36,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage:\n  loam check <manifest.toml> [--json]\n  loam plan <manifest.toml> [--against <seed.json> --pubkey <ed25519.pub>] [--against-manifest <old.toml>] [--json]\n  loam fetch-lock <lock.toml> [--cache <dir>] [--json]\n  loam test [manifest.toml] --tier compiler|spike0|boot [--lock <lock.toml>] [--manifest <host.toml>] [--scratch <dir>] [--json]"
+        "usage:\n  loam check <manifest.toml> [--json]\n  loam plan <manifest.toml> [--against <seed.json> --pubkey <ed25519.pub> [--candidate-seed <new-seed.json> [--candidate-attestation <build-attestation.json>]]] [--against-manifest <old.toml>] [--json]\n  loam build <manifest.toml> --lock <seed.lock> --locked [--out <dir>] [--against <seed.json> --pubkey <ed25519.pub>] [--against-manifest <old.toml>] [--scratch <dir>] [--json]\n  loam fetch-lock <lock.toml> [--cache <dir>] [--json]\n  loam test [manifest.toml] --tier compiler|userspace|spike0|boot [--lock <lock.toml>] [--manifest <host.toml>] [--scratch <dir>] [--json]"
     );
 }
 
@@ -102,6 +107,8 @@ struct PlanArgs {
     json_mode: bool,
     manifest_path: PathBuf,
     against_seed: Option<PathBuf>,
+    candidate_seed: Option<PathBuf>,
+    candidate_attestation: Option<PathBuf>,
     pubkey_path: Option<PathBuf>,
     against_manifest: Option<PathBuf>,
 }
@@ -110,6 +117,8 @@ fn parse_plan_args(args: &[String]) -> Result<PlanArgs, ExitCode> {
     let mut json_mode = false;
     let mut manifest_path: Option<PathBuf> = None;
     let mut against_seed: Option<PathBuf> = None;
+    let mut candidate_seed: Option<PathBuf> = None;
+    let mut candidate_attestation: Option<PathBuf> = None;
     let mut pubkey_path: Option<PathBuf> = None;
     let mut against_manifest: Option<PathBuf> = None;
 
@@ -124,6 +133,24 @@ fn parse_plan_args(args: &[String]) -> Result<PlanArgs, ExitCode> {
                     return Err(ExitCode::from(2));
                 };
                 against_seed = Some(PathBuf::from(p));
+            }
+            "--candidate-seed" => {
+                i += 1;
+                let Some(p) = args.get(i) else {
+                    eprintln!("--candidate-seed requires a signed seed.json path");
+                    return Err(ExitCode::from(2));
+                };
+                candidate_seed = Some(PathBuf::from(p));
+            }
+            "--candidate-attestation" => {
+                i += 1;
+                let Some(p) = args.get(i) else {
+                    eprintln!(
+                        "--candidate-attestation requires a signed build-attestation.json path"
+                    );
+                    return Err(ExitCode::from(2));
+                };
+                candidate_attestation = Some(PathBuf::from(p));
             }
             "--pubkey" => {
                 i += 1;
@@ -156,11 +183,23 @@ fn parse_plan_args(args: &[String]) -> Result<PlanArgs, ExitCode> {
         print_usage();
         return Err(ExitCode::from(2));
     };
+    if candidate_seed.is_some() && against_seed.is_none() {
+        eprintln!(
+            "--candidate-seed requires --against <prev-seed.json> and --pubkey <ed25519.pub>"
+        );
+        return Err(ExitCode::from(2));
+    }
+    if candidate_attestation.is_some() && candidate_seed.is_none() {
+        eprintln!("--candidate-attestation requires --candidate-seed <new-seed.json>");
+        return Err(ExitCode::from(2));
+    }
 
     Ok(PlanArgs {
         json_mode,
         manifest_path,
         against_seed,
+        candidate_seed,
+        candidate_attestation,
         pubkey_path,
         against_manifest,
     })
@@ -214,9 +253,13 @@ fn run_plan(args: &[String]) -> ExitCode {
             );
             return ExitCode::FAILURE;
         };
+        let pubkey = match read_pubkey_bytes(pubkey_path, json_mode) {
+            Ok(pk) => pk,
+            Err(code) => return code,
+        };
         let prev_seed = match load_and_verify_seed(
             prev_seed_path,
-            pubkey_path,
+            &pubkey,
             &cand_rendered.host_name,
             &cand_rendered.target,
             json_mode,
@@ -224,11 +267,24 @@ fn run_plan(args: &[String]) -> ExitCode {
             Ok(s) => s,
             Err(code) => return code,
         };
+        let built_opt = match &parsed.candidate_seed {
+            Some(cand_seed_path) => match load_built_digests_from_seed(
+                cand_seed_path,
+                parsed.candidate_attestation.as_deref(),
+                &pubkey,
+                &cand_rendered,
+                json_mode,
+            ) {
+                Ok(b) => Some(b),
+                Err(code) => return code,
+            },
+            None => None,
+        };
         plan_against_seed(
             &prev_seed,
             &cand_rendered,
             prev_rendered.as_ref(),
-            None,
+            built_opt.as_ref(),
             &BTreeSet::new(),
             &BTreeMap::new(),
             &[],
@@ -270,6 +326,148 @@ fn run_plan(args: &[String]) -> ExitCode {
     match report.classification {
         TransitionClass::Rejected | TransitionClass::MigrationRequired => ExitCode::FAILURE,
         _ => ExitCode::SUCCESS,
+    }
+}
+
+struct ParsedBuildArgs {
+    opts: BuildOptions,
+    json_mode: bool,
+}
+
+fn parse_build_args(args: &[String]) -> Result<ParsedBuildArgs, ExitCode> {
+    let mut json_mode = false;
+    let mut locked = false;
+    let mut manifest_path: Option<PathBuf> = None;
+    let mut lock_path: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut against_seed: Option<PathBuf> = None;
+    let mut against_pubkey: Option<PathBuf> = None;
+    let mut against_manifest: Option<PathBuf> = None;
+    let mut scratch_dir = PathBuf::from(MANDATED_SCRATCH_ROOT);
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json_mode = true,
+            "--locked" => locked = true,
+            "--lock" => {
+                i += 1;
+                let Some(p) = args.get(i) else {
+                    eprintln!("--lock requires a seed.lock path");
+                    return Err(ExitCode::from(2));
+                };
+                lock_path = Some(PathBuf::from(p));
+            }
+            "--out" => {
+                i += 1;
+                let Some(p) = args.get(i) else {
+                    eprintln!("--out requires a directory path");
+                    return Err(ExitCode::from(2));
+                };
+                out_dir = Some(PathBuf::from(p));
+            }
+            "--against" => {
+                i += 1;
+                let Some(p) = args.get(i) else {
+                    eprintln!("--against requires a seed.json path");
+                    return Err(ExitCode::from(2));
+                };
+                against_seed = Some(PathBuf::from(p));
+            }
+            "--pubkey" => {
+                i += 1;
+                let Some(p) = args.get(i) else {
+                    eprintln!("--pubkey requires a 32-byte Ed25519 public key file path");
+                    return Err(ExitCode::from(2));
+                };
+                against_pubkey = Some(PathBuf::from(p));
+            }
+            "--against-manifest" => {
+                i += 1;
+                let Some(p) = args.get(i) else {
+                    eprintln!("--against-manifest requires a manifest path");
+                    return Err(ExitCode::from(2));
+                };
+                against_manifest = Some(PathBuf::from(p));
+            }
+            "--scratch" => {
+                i += 1;
+                let Some(p) = args.get(i) else {
+                    eprintln!("--scratch requires a directory path");
+                    return Err(ExitCode::from(2));
+                };
+                scratch_dir = PathBuf::from(p);
+            }
+            other if manifest_path.is_none() && !other.starts_with("--") => {
+                manifest_path = Some(PathBuf::from(other));
+            }
+            other => {
+                eprintln!("unexpected argument: {other}");
+                return Err(ExitCode::from(2));
+            }
+        }
+        i += 1;
+    }
+
+    let Some(manifest_path) = manifest_path else {
+        print_usage();
+        return Err(ExitCode::from(2));
+    };
+    let Some(lock_path) = lock_path else {
+        eprintln!("--lock <seed.lock> is required for `loam build`");
+        return Err(ExitCode::from(2));
+    };
+    if !locked {
+        eprintln!("--locked is required for offline reproducible `loam build`");
+        return Err(ExitCode::from(2));
+    }
+
+    Ok(ParsedBuildArgs {
+        opts: BuildOptions {
+            manifest_path,
+            lock_path,
+            scratch_dir,
+            out_dir,
+            against_seed,
+            against_pubkey,
+            against_manifest,
+        },
+        json_mode,
+    })
+}
+
+fn run_build(args: &[String]) -> ExitCode {
+    let parsed = match parse_build_args(args) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    match run_loam_build(&parsed.opts) {
+        Ok(report) => {
+            if parsed.json_mode {
+                println!("{}", serde_json::to_string_pretty(&report).expect("json"));
+            } else {
+                println!(
+                    "build: ok={} seed={} classification={:?} cache_reused={:?} cache_rebuilt={:?} transition_reused={:?} transition_rebuilt={:?} total={:.1}ms",
+                    report.ok,
+                    report.seed_sha256,
+                    report.classification,
+                    report.cache_reused_products,
+                    report.cache_rebuilt_products,
+                    report.transition_reused_products,
+                    report.transition_rebuilt_products,
+                    report.timings_ms.total_ms
+                );
+            }
+            if report.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => {
+            emit_error(parsed.json_mode, "E_BUILD", &format!("{err:#}"));
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -382,6 +580,13 @@ fn run_test(args: &[String]) -> ExitCode {
 
     match tier.as_deref() {
         Some("compiler") => run_test_compiler(&manifest_path, json_mode),
+        Some("userspace") => {
+            let Some(lock_path) = lock_path else {
+                eprintln!("--lock <lock.toml> is required for `--tier userspace`");
+                return ExitCode::from(2);
+            };
+            run_test_userspace(&manifest_path, &lock_path, &scratch_dir, json_mode)
+        }
         Some("spike0") => {
             let Some(lock_path) = lock_path else {
                 eprintln!("--lock <lock.toml> is required for `--tier spike0`");
@@ -397,8 +602,43 @@ fn run_test(args: &[String]) -> ExitCode {
             run_test_boot(&manifest_path, &lock_path, &scratch_dir, json_mode)
         }
         _ => {
-            eprintln!("unsupported or missing --tier (supported: compiler, spike0, boot)");
+            eprintln!(
+                "unsupported or missing --tier (supported: compiler, userspace, spike0, boot)"
+            );
             ExitCode::from(2)
+        }
+    }
+}
+
+fn run_test_userspace(
+    manifest_path: &Path,
+    lock_path: &Path,
+    scratch_dir: &Path,
+    json_mode: bool,
+) -> ExitCode {
+    match run_tier2_userspace_suite(manifest_path, lock_path, scratch_dir) {
+        Ok(report) => {
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&report).expect("json"));
+            } else {
+                println!(
+                    "tier2-userspace: ok={} e2={} (median={:.1}ms p95={:.1}ms) e3={}",
+                    report.ok,
+                    report.e2.passed,
+                    report.e2.median_ms,
+                    report.e2.p95_ms,
+                    report.e3.passed
+                );
+            }
+            if report.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => {
+            emit_error(json_mode, "E_TIER2", &format!("{err:#}"));
+            ExitCode::FAILURE
         }
     }
 }
@@ -536,13 +776,52 @@ fn emit_diagnostics(json_mode: bool, diags: &[Diagnostic]) {
     }
 }
 
-fn load_and_verify_seed(
+fn load_built_digests_from_seed(
     seed_path: &Path,
-    pubkey_path: &Path,
-    expected_host: &str,
-    expected_target: &str,
+    attestation_override: Option<&Path>,
+    pubkey: &[u8; 32],
+    cand_rendered: &loam::render::RenderedConfig,
     json_mode: bool,
-) -> Result<loam_core::seed::SeedManifest, ExitCode> {
+) -> Result<BuiltProductDigests, ExitCode> {
+    let seed_bytes = match std::fs::read(seed_path) {
+        Ok(b) => b,
+        Err(err) => {
+            emit_error(
+                json_mode,
+                "E_IO",
+                &format!("reading candidate seed {}: {err}", seed_path.display()),
+            );
+            return Err(ExitCode::FAILURE);
+        }
+    };
+    let att_path = match attestation_override {
+        Some(p) => p.to_path_buf(),
+        None => seed_path.with_file_name("build-attestation.json"),
+    };
+    let att_bytes = match std::fs::read(&att_path) {
+        Ok(b) => b,
+        Err(err) => {
+            emit_error(
+                json_mode,
+                "E_VERIFY_CANDIDATE",
+                &format!(
+                    "reading signed candidate build attestation {}: {err}",
+                    att_path.display()
+                ),
+            );
+            return Err(ExitCode::FAILURE);
+        }
+    };
+    match verify_candidate_seed_and_attestation(&seed_bytes, &att_bytes, pubkey, cand_rendered) {
+        Ok(built) => Ok(built),
+        Err(err) => {
+            emit_error(json_mode, "E_VERIFY_CANDIDATE", &format!("{err:#}"));
+            Err(ExitCode::FAILURE)
+        }
+    }
+}
+
+fn read_pubkey_bytes(pubkey_path: &Path, json_mode: bool) -> Result<[u8; 32], ExitCode> {
     let pubkey_raw = match std::fs::read(pubkey_path) {
         Ok(b) => b,
         Err(err) => {
@@ -554,8 +833,8 @@ fn load_and_verify_seed(
             return Err(ExitCode::FAILURE);
         }
     };
-    let pubkey: [u8; 32] = match pubkey_raw.try_into() {
-        Ok(arr) => arr,
+    match pubkey_raw.try_into() {
+        Ok(arr) => Ok(arr),
         Err(_) => {
             emit_error(
                 json_mode,
@@ -565,9 +844,18 @@ fn load_and_verify_seed(
                     pubkey_path.display()
                 ),
             );
-            return Err(ExitCode::FAILURE);
+            Err(ExitCode::FAILURE)
         }
-    };
+    }
+}
+
+fn load_and_verify_seed(
+    seed_path: &Path,
+    pubkey: &[u8; 32],
+    expected_host: &str,
+    expected_target: &str,
+    json_mode: bool,
+) -> Result<loam_core::seed::SeedManifest, ExitCode> {
     let seed_bytes = match std::fs::read(seed_path) {
         Ok(b) => b,
         Err(err) => {
@@ -584,7 +872,7 @@ fn load_and_verify_seed(
         host: expected_host.to_string(),
         target: expected_target.to_string(),
     };
-    match verify_seed(&seed_bytes, &digest, &pubkey, &expect, None) {
+    match verify_seed(&seed_bytes, &digest, pubkey, &expect, None) {
         Ok(seed) => Ok(seed),
         Err(err) => {
             emit_error(
