@@ -250,12 +250,16 @@ fn classify_e3_transition(
     new_apps: &CachedAppsEntry,
 ) -> crate::classify::PlanReport {
     let built_digests = BuiltProductDigests {
+        policy_epoch: ctx.seed.policy_epoch,
         base_erofs_verity_digest: ctx.base.base_erofs_verity_digest.clone(),
         kernel_sha256: format!("sha256:{}", ctx.vmlinuz_sha256),
         initrd_sha256: format!("sha256:{}", ctx.initrd_sha256),
+        microcode_sha256: None,
+        cmdline_policy: None,
         base_abi_id: ctx.base.base_abi_id.clone(),
         apps_erofs_verity_digest: new_apps.apps_erofs_verity_digest.clone(),
         apps_requires_base: new_apps.requires_base.clone(),
+        apps_entries: ctx.seed.products.apps.entries.clone(),
         config_erofs_verity_digest: ctx.config.config_erofs_verity_digest.clone(),
     };
     plan_against_seed(

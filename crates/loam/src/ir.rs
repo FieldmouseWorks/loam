@@ -1,6 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use loam_core::app_ref::AppRef;
+pub use loam_core::state_contract::StateContractSpec;
 use serde::{Deserialize, Serialize};
 
 use crate::diag::{SourceMap, Span};
@@ -84,17 +85,6 @@ pub struct EtcFileSpec {
     pub mode: u32,
     pub content: String,
     pub boot_critical: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StateContractSpec {
-    pub path: String,
-    pub owner_user: String,
-    pub uid: u32,
-    pub gid: u32,
-    pub mode: u32,
-    pub reads: BTreeSet<u32>,
-    pub may_write: BTreeSet<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

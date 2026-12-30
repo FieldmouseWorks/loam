@@ -360,8 +360,6 @@ fn run_single_e2_iteration(
     let rendered = render_config(&linked)?;
 
     // S3: execute the EXACT production product resolver on every E2 iteration!
-    let empty_raw = BTreeMap::new();
-    let empty_b64 = BTreeMap::new();
     let resolved = sess.resolve_products(
         host_counters,
         &linked,
@@ -370,8 +368,8 @@ fn run_single_e2_iteration(
         vendor_baseline,
         &ctx.app_name,
         &ctx.app_entry,
-        &empty_raw,
-        &empty_b64,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
     )?;
     ensure!(
         resolved.cache_reused == vec!["base".to_string(), "apps".to_string()]
@@ -382,12 +380,16 @@ fn run_single_e2_iteration(
     );
 
     let built_digests = BuiltProductDigests {
+        policy_epoch: prev_seed.policy_epoch,
         base_erofs_verity_digest: resolved.base.base_erofs_verity_digest.clone(),
         kernel_sha256: format!("sha256:{}", ctx.vmlinuz_sha256),
         initrd_sha256: format!("sha256:{}", ctx.initrd_sha256),
+        microcode_sha256: None,
+        cmdline_policy: None,
         base_abi_id: resolved.base.base_abi_id.clone(),
         apps_erofs_verity_digest: resolved.apps.apps_erofs_verity_digest.clone(),
         apps_requires_base: resolved.apps.requires_base.clone(),
+        apps_entries: prev_seed.products.apps.entries.clone(),
         config_erofs_verity_digest: resolved.config.config_erofs_verity_digest.clone(),
     };
     let plan = plan_against_seed(

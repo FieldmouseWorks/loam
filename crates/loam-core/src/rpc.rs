@@ -144,6 +144,11 @@ pub enum AgentRequest {
         app_name: String,
         app_binary_rel: String,
     },
+    FormatPersistDisk {
+        size_mib: u32,
+        /// Relative paths inside the `/persist` ext4 root -> base64 file bytes.
+        files_b64: BTreeMap<String, String>,
+    },
     QuiesceAndShutdown,
 }
 
@@ -193,6 +198,10 @@ pub enum AgentPayload {
     AppRefEscapeChecked {
         rejected: bool,
         detail: String,
+    },
+    PersistDiskFormatted {
+        ext4_zstd_b64: String,
+        file_count: usize,
     },
     Quiesced {
         unmounted: bool,

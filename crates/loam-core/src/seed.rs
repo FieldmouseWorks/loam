@@ -11,6 +11,7 @@ use thiserror::Error;
 use crate::app_ref::AppEntry;
 use crate::jcs::{reject_duplicate_json_keys, to_jcs_bytes};
 
+pub const SEED_FORMAT: u32 = 1;
 pub const MANIFEST_SIGNING_DOMAIN: &[u8] = b"loam/manifest/v1\0";
 pub const EROFS_IMAGE_FORMAT: &str = "composefs-erofs-v1";
 pub const SIGNATURE_ALG_ED25519: &str = "ed25519";
@@ -91,6 +92,10 @@ pub struct BaseProduct {
     pub kernel_sha256: String,
     pub initrd_sha256: String,
     pub abi_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub microcode_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmdline_policy: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -203,6 +208,30 @@ impl SeedManifest {
             products: self.products.clone(),
             evidence: self.evidence.clone(),
         }
+    }
+
+    /// Returns true when this manifest has identical deployment-relevant fields
+    /// (`format`, `target`, `host`, and all `products`) to the supplied candidate
+    /// fields, ignoring `evidence`, `signature`, and `policy_epoch`
+    /// (`CANON.md` §6, `M2_SPEC.md` §6.2, `R2-19`).
+    pub fn matches_deployment_relevant(
+        &self,
+        format: u32,
+        target: &str,
+        host: &str,
+        products: &SeedProducts,
+    ) -> bool {
+        self.format == format
+            && self.target == target
+            && self.host == host
+            && &self.products == products
+    }
+
+    /// Returns true when two verified manifests have identical deployment-relevant
+    /// fields (`format`, `target`, `host`, and all `products`), ignoring `evidence`,
+    /// `signature`, and `policy_epoch` (`CANON.md` §6, `M2_SPEC.md` §6.2, `R2-19`).
+    pub fn deployment_relevant_eq(&self, other: &Self) -> bool {
+        self.matches_deployment_relevant(other.format, &other.target, &other.host, &other.products)
     }
 }
 
@@ -402,6 +431,19 @@ fn validate_unsigned_structure(u: &UnsignedSeedManifest) -> Result<()> {
     strip_digest_prefix(&u.products.base.kernel_sha256, "sha256:")?;
     strip_digest_prefix(&u.products.base.initrd_sha256, "sha256:")?;
     strip_digest_prefix(&u.products.base.abi_id, "sha256:")?;
+    if let Some(ucode) = &u.products.base.microcode_sha256 {
+        strip_digest_prefix(ucode, "sha256:")?;
+    }
+    if let Some(policy) = &u.products.base.cmdline_policy {
+        ensure!(
+            !policy.is_empty()
+                && policy.len() <= 128
+                && policy
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
+            "invalid base.cmdline_policy '{policy}'"
+        );
+    }
     strip_digest_prefix(&u.products.apps.erofs_verity_digest, "fsverity-sha256:")?;
     strip_digest_prefix(&u.products.apps.requires_base, "sha256:")?;
     strip_digest_prefix(&u.products.config.erofs_verity_digest, "fsverity-sha256:")?;
@@ -437,6 +479,8 @@ mod tests {
                     kernel_sha256: format!("sha256:{h}"),
                     initrd_sha256: format!("sha256:{h}"),
                     abi_id: format!("sha256:{h}"),
+                    microcode_sha256: None,
+                    cmdline_policy: None,
                 },
                 apps: AppsProduct {
                     erofs_verity_digest: format!("fsverity-sha256:{h}"),

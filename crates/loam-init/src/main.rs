@@ -1,3 +1,4 @@
+mod boot_mode;
 mod spike0;
 mod sys;
 mod tier3;
@@ -29,18 +30,13 @@ fn run() -> Result<()> {
     sys::mount_early_filesystems()?;
 
     let cmdline = sys::parse_cmdline()?;
-    let mode = cmdline
-        .get("loam.mode")
-        .map(String::as_str)
-        .unwrap_or("unknown");
-
-    match mode {
-        "spike0-setup" => {
+    match cmdline.get("loam.mode").map(String::as_str) {
+        Some("spike0-setup") => {
             sys::load_storage_modules()?;
             let report = spike0::run_setup()?;
             spike0::emit_report(&report);
         }
-        "spike0-verify" => {
+        Some("spike0-verify") => {
             sys::load_storage_modules()?;
             let expected = cmdline
                 .get("loam.expected")
@@ -48,7 +44,7 @@ fn run() -> Result<()> {
             let report = spike0::run_verify(expected, false);
             spike0::emit_report(&report);
         }
-        "spike0-verify-explicit-only" => {
+        Some("spike0-verify-explicit-only") => {
             sys::load_storage_modules()?;
             let expected = cmdline
                 .get("loam.expected")
@@ -56,26 +52,32 @@ fn run() -> Result<()> {
             let report = spike0::run_verify(expected, true);
             spike0::emit_report(&report);
         }
-        "spike0-tamper" => {
+        Some("spike0-tamper") => {
             sys::load_storage_modules()?;
             let report = spike0::run_tamper(&cmdline)?;
             spike0::emit_report(&report);
         }
-        "builder-boot" => {
+        Some("builder-boot") => {
             tier3::run_builder_boot(&cmdline)?;
         }
-        "tier3-boot" => {
+        Some("tier3-boot") => {
             tier3::run_tier3_boot(&cmdline)?;
         }
-        "tier3-tamper" => {
+        None if cmdline.contains_key("loam.boot") || cmdline.contains_key("loam.seed") => {
+            // Production boot command line: `loam.boot=<boot_id>` (or M1 `loam.seed=<sha256>`)
+            // without requiring a test-only `loam.mode=` parameter (S7).
+            tier3::run_tier3_boot(&cmdline)?;
+        }
+        Some("tier3-tamper") => {
             // ext4 + fs-verity + virtio-blk are built into linux-lts (=y).
             let report = spike0::run_tamper(&cmdline)?;
             spike0::emit_report(&report);
         }
-        "tier3-verify-explicit-only" => {
+        Some("tier3-verify-explicit-only") => {
             tier3::run_tier3_verify_explicit_only(&cmdline)?;
         }
-        other => bail!("unsupported loam.mode '{other}'"),
+        Some(other) => bail!("unsupported loam.mode '{other}'"),
+        None => bail!("missing loam.mode, loam.boot, or loam.seed on kernel cmdline"),
     }
     Ok(())
 }

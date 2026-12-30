@@ -8,6 +8,7 @@ use composefs::fsverity::{FsVerityHashValue, Sha256HashValue, compute_verity};
 use composefs::tree::{Directory, FileSystem, Inode, LeafContent, RegularFile, Stat};
 use loam_core::jcs::to_jcs_bytes;
 use loam_core::seed::sha256_hex;
+use loam_core::state_contract::{STATE_CONTRACTS_FORMAT, StateContractsFile, compute_state_digest};
 use serde::Serialize;
 
 use crate::diag::contains_forbidden_secret_marker;
@@ -67,11 +68,7 @@ pub fn render_config(linked: &LinkedHost) -> Result<RenderedConfig> {
     }))?;
     let boot_critical_digest = format!("sha256:{}", sha256_hex(&boot_critical_payload));
 
-    let state_payload = to_jcs_bytes(&serde_json::json!({
-        "accounts": String::from_utf8_lossy(&accounts_json),
-        "state_contracts": String::from_utf8_lossy(&state_contracts_json),
-    }))?;
-    let state_digest = format!("sha256:{}", sha256_hex(&state_payload));
+    let state_digest = compute_state_digest(&accounts_json, &state_contracts_json)?;
 
     let base_inputs_payload = to_jcs_bytes(&serde_json::json!({
         "distribution": linked.base_distribution,
@@ -231,10 +228,10 @@ fn render_core_json_files(
         },
     )?;
 
-    let state_contracts_json = to_jcs_bytes(&serde_json::json!({
-        "format": 1,
-        "contracts": linked.state_contracts,
-    }))?;
+    let state_contracts_json = to_jcs_bytes(&StateContractsFile {
+        format: STATE_CONTRACTS_FORMAT,
+        contracts: linked.state_contracts.clone(),
+    })?;
     insert_unique_file(
         files,
         "state-contracts.json".into(),

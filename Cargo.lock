@@ -1230,6 +1230,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "zstd",
 ]
 
 [[package]]
@@ -1241,6 +1242,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.4",
  "hex",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",

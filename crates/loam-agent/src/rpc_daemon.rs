@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -18,8 +18,8 @@ use loam_core::app_ref::validate_confined_rel_path;
 use loam_core::jcs::to_jcs_bytes;
 use loam_core::rpc::{
     AgentCounters, AgentPayload, AgentReady, AgentRequest, AgentResponse, ConfigFilePayload,
-    LockedPkgSpec, RPC_PORT_NAME, RPC_PROTOCOL_VERSION, decode_base64, read_bounded_json_line,
-    write_json_line,
+    LockedPkgSpec, RPC_PORT_NAME, RPC_PROTOCOL_VERSION, decode_base64, encode_base64,
+    read_bounded_json_line, write_json_line,
 };
 use loam_core::seed::{sha256_hex, strip_digest_prefix};
 use loam_core::vendor_units::VendorUnitsBaseline;
@@ -220,6 +220,10 @@ fn dispatch_request(
             &app_name,
             &app_binary_rel,
         )?),
+        AgentRequest::FormatPersistDisk {
+            size_mib,
+            files_b64,
+        } => Ok(handle_format_persist_disk(state, size_mib, &files_b64)?),
         AgentRequest::QuiesceAndShutdown => Ok(handle_quiesce(state)?),
     }
 }
@@ -623,6 +627,84 @@ fn handle_check_appref_escape(
         Ok(AgentPayload::AppRefEscapeChecked {
             rejected: resp.rejected,
             detail: resp.detail,
+        })
+    })();
+
+    let _ = fs::remove_dir_all(&work);
+    res
+}
+
+fn handle_format_persist_disk(
+    state: &mut DaemonState,
+    size_mib: u32,
+    files_b64: &BTreeMap<String, String>,
+) -> Result<AgentPayload> {
+    ensure!(
+        (4..=128).contains(&size_mib),
+        "persist disk size_mib {size_mib} out of allowed bounds 4..=128"
+    );
+    state.seq += 1;
+    let work = PathBuf::from(format!("/tmp/loam-persist-{}", state.seq));
+    let stage = work.join("root");
+    let img_path = work.join("persist.ext4");
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&stage)?;
+
+    let res = (|| -> Result<AgentPayload> {
+        let mut count = 0usize;
+        for (rel, b64) in files_b64 {
+            let trimmed = rel.trim_start_matches('/');
+            ensure!(
+                !trimmed.is_empty()
+                    && !trimmed.contains('\0')
+                    && trimmed
+                        .split('/')
+                        .all(|s| !s.is_empty() && s != "." && s != ".."),
+                "unsafe persist file path '{rel}'"
+            );
+            let bytes =
+                decode_base64(b64).with_context(|| format!("decoding persist file '{rel}'"))?;
+            let dst = stage.join(trimmed);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&dst, bytes)?;
+            let file_mode = if trimmed.starts_with("var/lib/loam/seeds/") {
+                0o444
+            } else {
+                0o644
+            };
+            fs::set_permissions(&dst, fs::Permissions::from_mode(file_mode))?;
+            count += 1;
+        }
+        normalize_dir_modes_0755(&stage)?;
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o755))?;
+
+        let file =
+            File::create(&img_path).with_context(|| format!("creating {}", img_path.display()))?;
+        file.set_len(u64::from(size_mib) * 1024 * 1024)
+            .context("sizing persist ext4 image")?;
+        drop(file);
+
+        let out = Command::new("/usr/bin/mke2fs")
+            .args(["-t", "ext4", "-b", "4096", "-F", "-d"])
+            .arg(&stage)
+            .arg(&img_path)
+            .output()
+            .context("running /usr/bin/mke2fs for persist disk")?;
+        ensure!(
+            out.status.success(),
+            "mke2fs persist disk failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let raw = fs::read(&img_path).context("reading formatted persist.ext4")?;
+        let compressed =
+            zstd::stream::encode_all(raw.as_slice(), 3).context("zstd-compressing persist.ext4")?;
+        Ok(AgentPayload::PersistDiskFormatted {
+            ext4_zstd_b64: encode_base64(&compressed),
+            file_count: count,
         })
     })();
 

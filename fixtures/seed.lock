@@ -84,7 +84,7 @@ filename = "rustc-1.100.1-x86_64-unknown-linux-gnu.tar.xz"
 sha256 = "e8e8f0a79da23a7526aea34f2da59e96ea8f51e4ef5e5a3831f71f41e63a495e"
 
 [apps.m1-probe]
-cargo_lock_sha256 = "d8d37cf4848a60d716a5a18d86703f159cde812e5a7346c6e3d314e633175166"
+cargo_lock_sha256 = "37ea859faba089b92b468ef0b817056274711665da9f52837b5cbaaefb913732"
 rustc_version = "1.100.1"
 
 [[package]]

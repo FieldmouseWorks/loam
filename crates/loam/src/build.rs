@@ -231,15 +231,7 @@ pub fn verify_candidate_seed_and_attestation(
         "build attestation product digests diverged from signed candidate seed"
     );
 
-    Ok(BuiltProductDigests {
-        base_erofs_verity_digest: seed.products.base.erofs_verity_digest,
-        kernel_sha256: seed.products.base.kernel_sha256,
-        initrd_sha256: seed.products.base.initrd_sha256,
-        base_abi_id: seed.products.base.abi_id,
-        apps_erofs_verity_digest: seed.products.apps.erofs_verity_digest,
-        apps_requires_base: seed.products.apps.requires_base,
-        config_erofs_verity_digest: seed.products.config.erofs_verity_digest,
-    })
+    Ok(BuiltProductDigests::from_seed(&seed))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -375,7 +367,7 @@ fn finalize_signed_build_report(
     mut host_counters: HostCounters,
     total_start: Instant,
 ) -> Result<BuildReport> {
-    let (tier3_assets, signed_bytes, seed_sha256) = pack_and_sign_seed(
+    let (tier3_assets, signed_manifest, signed_bytes, seed_sha256) = pack_and_sign_seed(
         &verified.arch,
         &sess.loam_init,
         &run_dir.join("boot-tier3"),
@@ -404,15 +396,7 @@ fn finalize_signed_build_report(
     let appliance_boot_ms = sess.appliance_boot_ms;
     let guest_counters = sess.quiesce_and_commit(sk)?;
 
-    let built_digests = BuiltProductDigests {
-        base_erofs_verity_digest: products.base.base_erofs_verity_digest.clone(),
-        kernel_sha256: format!("sha256:{}", tier3_assets.vmlinuz_sha256),
-        initrd_sha256: format!("sha256:{}", tier3_assets.initrd_sha256),
-        base_abi_id: products.base.base_abi_id.clone(),
-        apps_erofs_verity_digest: products.apps.apps_erofs_verity_digest.clone(),
-        apps_requires_base: products.apps.requires_base.clone(),
-        config_erofs_verity_digest: products.config.config_erofs_verity_digest.clone(),
-    };
+    let built_digests = BuiltProductDigests::from_seed(&signed_manifest);
     let plan = compute_transition_plan(prev_seed_opt, prev_rendered_opt, rendered, &built_digests);
     let ok = !matches!(
         plan.classification,
@@ -555,7 +539,12 @@ fn pack_and_sign_seed(
     app_entry: AppEntry,
     sk: &[u8; 32],
     pk: &[u8; 32],
-) -> Result<(crate::initrd::PackedSingleInitrd, Vec<u8>, String)> {
+) -> Result<(
+    crate::initrd::PackedSingleInitrd,
+    SeedManifest,
+    Vec<u8>,
+    String,
+)> {
     let expectation = TrustExpectation {
         host: linked.host_name.clone(),
         target: linked.target.clone(),
@@ -581,8 +570,8 @@ fn pack_and_sign_seed(
         probe_app,
         app_entry,
     );
-    let (_signed, signed_bytes, seed_sha256) = sign_seed(unsigned, sk, KEY_ID)?;
-    Ok((tier3_assets, signed_bytes, seed_sha256))
+    let (signed, signed_bytes, seed_sha256) = sign_seed(unsigned, sk, KEY_ID)?;
+    Ok((tier3_assets, signed, signed_bytes, seed_sha256))
 }
 
 fn load_optional_prev_manifest(opts: &BuildOptions) -> Result<Option<RenderedConfig>> {
@@ -734,6 +723,8 @@ pub(crate) fn assemble_unsigned_seed(
                 kernel_sha256: format!("sha256:{vmlinuz_sha256}"),
                 initrd_sha256: format!("sha256:{initrd_sha256}"),
                 abi_id: base.base_abi_id.clone(),
+                microcode_sha256: None,
+                cmdline_policy: None,
             },
             apps: AppsProduct {
                 erofs_verity_digest: apps.apps_erofs_verity_digest.clone(),
