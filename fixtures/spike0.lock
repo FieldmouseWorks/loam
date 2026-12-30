@@ -1,0 +1,73 @@
+format = 1
+target = "x86_64-linux-gnu"
+
+[arch_archive]
+snapshot_date = "2026-12-28"
+base_url = "https://archive.archlinux.org/repos/2026/12/28"
+keyring_package = "archlinux-keyring"
+trusted_master_keys = [
+  "2AC0A42EFB0B5CBC7A0402ED4DC95B6D7BE9892E",
+  "3572FA2A1B067F22C58AF155F8B821B42A6FDCD7",
+  "69E6471E3AE065297529832E6BA0F5A2037F4F41",
+  "99B6618472A3B3B814185BAED7D3D823B88BDB9B",
+  "D8AFDDA07A5B6EDFA7D8CCDAD6D055F927843F1C",
+]
+
+[[repo]]
+name = "core"
+arch = "x86_64"
+db_sha256 = "0afbb43cfc04b4d676e626015756d2f7af6dc87c418e4f00c5d622859e9396c2"
+
+[[package]]
+repo = "core"
+name = "archlinux-keyring"
+arch = "any"
+version = "20261204-1"
+filename = "archlinux-keyring-20261204-1-any.pkg.tar.zst"
+sha256 = "adddf1ca7b3f89731c9821b6dad9f69c438a407bc977ff43c16f7d0cfc1d3303"
+pgpsig_sha256 = "de0f8513282b6d6e451afd83ea5e8a7910c327cc572c6d47d6ed5d7680680da0"
+
+[[package]]
+repo = "core"
+name = "e2fsprogs"
+arch = "x86_64"
+version = "1.47.4-1"
+filename = "e2fsprogs-1.47.4-1-x86_64.pkg.tar.zst"
+sha256 = "a78971bbbe0ae89d15a0cbbc952e64462edc5a6f991c1bb9cefd0539ca548bd4"
+pgpsig_sha256 = "32ea0aa46f7f3e822d0ef6533e6a3d13bdfbd935a678cd2b46f38b97ce49d1ec"
+
+[[package]]
+repo = "core"
+name = "glibc"
+arch = "x86_64"
+version = "2.44+r95+ga19add984c22-1"
+filename = "glibc-2.44+r95+ga19add984c22-1-x86_64.pkg.tar.zst"
+sha256 = "be03bd0d30cc6acd155a542bb4f8cf42f095903598ebacf683b0af939df5743e"
+pgpsig_sha256 = "3e4b0a42d7b4e6e37f7fbb0bd73a726a945a546f67b41b31139a7454a78a6d2b"
+
+[[package]]
+repo = "core"
+name = "libgcc"
+arch = "x86_64"
+version = "16.2.1+r23+gd564253eb6c8-1"
+filename = "libgcc-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst"
+sha256 = "7367dad49fc3229bde804816d412ab77306d433b1f92e4126b8b3ba3502c67d6"
+pgpsig_sha256 = "46cc24a39bec852df9b2047c57c47947b6bf15ecb1b11dcbe2740c308d04efba"
+
+[[package]]
+repo = "core"
+name = "linux-lts"
+arch = "x86_64"
+version = "6.18.71-2"
+filename = "linux-lts-6.18.71-2-x86_64.pkg.tar.zst"
+sha256 = "96c82cf332798ce46b5abf664b57b70dee78a263b6cac3e1bd15e141b16046c5"
+pgpsig_sha256 = "5e5092ff495b9e1a3e396d414ac54339e42a51375108552748e375479290cbed"
+
+[[package]]
+repo = "core"
+name = "util-linux-libs"
+arch = "x86_64"
+version = "2.42.4-1"
+filename = "util-linux-libs-2.42.4-1-x86_64.pkg.tar.zst"
+sha256 = "56075bc7da9be4470da36a040195f98aac0afbc1edcc7e4f27e6d267dcaf9f37"
+pgpsig_sha256 = "bddb21c95e98285c7c424415e9995270f595bcf47b80689b1045d8ff81d4b3c9"

@@ -1,0 +1,530 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail, ensure};
+use tar::{Archive, EntryType};
+
+use crate::lock::{VerifiedCache, sha256_bytes};
+use crate::scratch::{ensure_confined_dir, open_readonly_scratch_file, write_new_scratch_file};
+
+const FHS_INTERP: &str = "/lib64/ld-linux-x86-64.so.2";
+const KERNEL_REL: &str = "6.18.71-2-lts";
+
+const REQUIRED_BUILTINS: &[&str] = &[
+    "kernel/fs/ext4/ext4.ko",
+    "kernel/drivers/block/virtio_blk.ko",
+    "kernel/drivers/virtio/virtio_pci.ko",
+    "kernel/drivers/char/virtio_console.ko",
+];
+
+#[derive(Debug, Clone)]
+pub struct PackedBootAssets {
+    pub vmlinuz_path: PathBuf,
+    pub vmlinuz_sha256: String,
+    pub setup_initrd_path: PathBuf,
+    pub setup_initrd_sha256: String,
+    pub verify_initrd_path: PathBuf,
+    pub verify_initrd_sha256: String,
+}
+
+#[derive(Debug, Clone)]
+enum CpioEntry {
+    Dir { mode: u32 },
+    File { mode: u32, data: Vec<u8> },
+    Symlink { target: String },
+}
+
+#[derive(Debug, Default)]
+pub struct CpioBuilder {
+    entries: BTreeMap<String, CpioEntry>,
+}
+
+impl CpioBuilder {
+    pub fn add_dir(&mut self, path: &str, mode: u32) -> Result<()> {
+        let norm = normalize_cpio_path(path)?;
+        self.ensure_parents(&norm);
+        self.entries.insert(
+            norm,
+            CpioEntry::Dir {
+                mode: mode & 0o7777,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn add_file(&mut self, path: &str, mode: u32, data: Vec<u8>) -> Result<()> {
+        let norm = normalize_cpio_path(path)?;
+        self.ensure_parents(&norm);
+        self.entries.insert(
+            norm,
+            CpioEntry::File {
+                mode: mode & 0o7777,
+                data,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn add_symlink(&mut self, path: &str, target: &str) -> Result<()> {
+        let norm = normalize_cpio_path(path)?;
+        ensure!(!target.is_empty(), "empty symlink target for {norm}");
+        self.ensure_parents(&norm);
+        self.entries.insert(
+            norm,
+            CpioEntry::Symlink {
+                target: target.to_string(),
+            },
+        );
+        Ok(())
+    }
+
+    fn ensure_parents(&mut self, norm_path: &str) {
+        let mut cursor = norm_path;
+        while let Some((parent, _)) = cursor.rsplit_once('/') {
+            self.entries
+                .entry(parent.to_string())
+                .or_insert(CpioEntry::Dir { mode: 0o755 });
+            cursor = parent;
+        }
+    }
+
+    pub fn build(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (ino, (name, entry)) in (1_u32..).zip(self.entries.iter()) {
+            match entry {
+                CpioEntry::Dir { mode } => {
+                    write_cpio_record(&mut out, ino, 0o040000 | mode, 2, name, &[]);
+                }
+                CpioEntry::File { mode, data } => {
+                    write_cpio_record(&mut out, ino, 0o100000 | mode, 1, name, data);
+                }
+                CpioEntry::Symlink { target } => {
+                    write_cpio_record(&mut out, ino, 0o120777, 1, name, target.as_bytes());
+                }
+            }
+        }
+        write_cpio_record(&mut out, 0, 0, 1, "TRAILER!!!", &[]);
+        out
+    }
+}
+
+fn normalize_cpio_path(path: &str) -> Result<String> {
+    let trimmed = path.trim_start_matches("./").trim_start_matches('/');
+    ensure!(
+        !trimmed.is_empty() && !trimmed.contains('\0'),
+        "invalid cpio path '{path}'"
+    );
+    for seg in trimmed.split('/') {
+        ensure!(
+            !seg.is_empty() && seg != "." && seg != "..",
+            "unsafe cpio path '{path}'"
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+fn write_cpio_record(out: &mut Vec<u8>, ino: u32, mode: u32, nlink: u32, name: &str, data: &[u8]) {
+    let namesize = name.len() + 1;
+    let header = format!(
+        "070701{ino:08x}{mode:08x}0000000000000000{nlink:08x}00000000{:08x}00000000000000000000000000000000{namesize:08x}00000000",
+        data.len()
+    );
+    debug_assert_eq!(header.len(), 110);
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out.push(0);
+    pad4(out);
+    out.extend_from_slice(data);
+    pad4(out);
+}
+
+fn pad4(buf: &mut Vec<u8>) {
+    while !buf.len().is_multiple_of(4) {
+        buf.push(0);
+    }
+}
+
+/// Verifies an ELF64 binary uses the standard FHS dynamic linker and has no
+/// `/nix/store/` dynamic linker path.
+pub fn verify_fhs_elf(bytes: &[u8]) -> Result<()> {
+    ensure!(bytes.len() >= 64, "binary too short to be ELF64");
+    ensure!(&bytes[0..4] == b"\x7fELF", "not an ELF binary");
+    ensure!(
+        bytes[4] == 2 && bytes[5] == 1,
+        "expected 64-bit little-endian ELF"
+    );
+
+    let e_phoff = read_u64_le(bytes, 32)? as usize;
+    let e_phentsize = read_u16_le(bytes, 54)? as usize;
+    let e_phnum = read_u16_le(bytes, 56)? as usize;
+    ensure!(e_phentsize >= 56, "invalid ELF program header size");
+
+    let mut found_interp: Option<String> = None;
+    for i in 0..e_phnum {
+        let off = e_phoff
+            .checked_add(i.checked_mul(e_phentsize).context("phdr overflow")?)
+            .context("phdr offset overflow")?;
+        let p_type = read_u32_le(bytes, off)?;
+        if p_type == 3 {
+            let p_offset = read_u64_le(bytes, off + 8)? as usize;
+            let p_filesz = read_u64_le(bytes, off + 32)? as usize;
+            let end = p_offset.checked_add(p_filesz).context("interp overflow")?;
+            let slice = bytes
+                .get(p_offset..end)
+                .context("PT_INTERP out of file bounds")?;
+            let trimmed = slice.split(|&b| b == 0).next().unwrap_or(slice);
+            let interp = std::str::from_utf8(trimmed).context("non-UTF8 PT_INTERP")?;
+            found_interp = Some(interp.to_string());
+            break;
+        }
+    }
+
+    let interp = found_interp.context("missing PT_INTERP header in dynamically linked binary")?;
+    ensure!(
+        interp == FHS_INTERP,
+        "ELF PT_INTERP must be '{FHS_INTERP}', got '{interp}'"
+    );
+    Ok(())
+}
+
+fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16> {
+    let arr: [u8; 2] = bytes
+        .get(off..off + 2)
+        .context("ELF read out of bounds")?
+        .try_into()
+        .expect("slice len 2");
+    Ok(u16::from_le_bytes(arr))
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32> {
+    let arr: [u8; 4] = bytes
+        .get(off..off + 4)
+        .context("ELF read out of bounds")?
+        .try_into()
+        .expect("slice len 4");
+    Ok(u32::from_le_bytes(arr))
+}
+
+fn read_u64_le(bytes: &[u8], off: usize) -> Result<u64> {
+    let arr: [u8; 8] = bytes
+        .get(off..off + 8)
+        .context("ELF read out of bounds")?
+        .try_into()
+        .expect("slice len 8");
+    Ok(u64::from_le_bytes(arr))
+}
+
+pub fn pack_spike0_assets(
+    cache: &VerifiedCache,
+    loam_init_bin: &Path,
+    out_dir: &Path,
+) -> Result<PackedBootAssets> {
+    let out_dir = ensure_confined_dir(out_dir)?;
+
+    let mut init_bytes = Vec::new();
+    open_readonly_scratch_file(loam_init_bin)?
+        .read_to_end(&mut init_bytes)
+        .with_context(|| format!("reading loam-init binary {}", loam_init_bin.display()))?;
+    verify_fhs_elf(&init_bytes).context("verifying loam-init ELF interpreter")?;
+
+    let kernel_pkg = cache
+        .packages
+        .get("linux-lts")
+        .context("linux-lts missing from verified cache")?;
+    let kernel_files = extract_exact_files(
+        kernel_pkg,
+        &[
+            &format!("usr/lib/modules/{KERNEL_REL}/vmlinuz"),
+            &format!("usr/lib/modules/{KERNEL_REL}/modules.builtin"),
+            &format!("usr/lib/modules/{KERNEL_REL}/kernel/fs/netfs/netfs.ko.zst"),
+            &format!("usr/lib/modules/{KERNEL_REL}/kernel/fs/erofs/erofs.ko.zst"),
+            &format!("usr/lib/modules/{KERNEL_REL}/kernel/fs/overlayfs/overlay.ko.zst"),
+        ],
+    )?;
+
+    let vmlinuz = match kernel_files
+        .get(&format!("usr/lib/modules/{KERNEL_REL}/vmlinuz"))
+        .context("vmlinuz missing")?
+    {
+        CpioEntry::File { data, .. } => data.clone(),
+        _ => bail!("vmlinuz is not a regular file"),
+    };
+    let builtins_bytes = match kernel_files
+        .get(&format!("usr/lib/modules/{KERNEL_REL}/modules.builtin"))
+        .context("modules.builtin missing")?
+    {
+        CpioEntry::File { data, .. } => data,
+        _ => bail!("modules.builtin is not a regular file"),
+    };
+    verify_kernel_builtins(builtins_bytes)?;
+
+    let vmlinuz_sha256 = sha256_bytes(&vmlinuz);
+    let vmlinuz_path = write_new_scratch_file(&out_dir.join("vmlinuz"), &vmlinuz)?;
+
+    let base_libs = collect_base_libs(cache)?;
+    let verify_cpio = build_initrd_cpio(&init_bytes, &kernel_files, &base_libs, None)?;
+    let verify_initrd_sha256 = sha256_bytes(&verify_cpio);
+    let verify_initrd_path =
+        write_new_scratch_file(&out_dir.join("initrd-verify.cpio"), &verify_cpio)?;
+
+    let e2fs_files = collect_e2fs_tools(cache)?;
+    let setup_cpio = build_initrd_cpio(&init_bytes, &kernel_files, &base_libs, Some(&e2fs_files))?;
+    let setup_initrd_sha256 = sha256_bytes(&setup_cpio);
+    let setup_initrd_path =
+        write_new_scratch_file(&out_dir.join("initrd-setup.cpio"), &setup_cpio)?;
+
+    Ok(PackedBootAssets {
+        vmlinuz_path,
+        vmlinuz_sha256,
+        setup_initrd_path,
+        setup_initrd_sha256,
+        verify_initrd_path,
+        verify_initrd_sha256,
+    })
+}
+
+fn verify_kernel_builtins(builtins: &[u8]) -> Result<()> {
+    let text = std::str::from_utf8(builtins).context("modules.builtin is not UTF-8")?;
+    let lines: BTreeSet<&str> = text.lines().map(str::trim).collect();
+    for req in REQUIRED_BUILTINS {
+        ensure!(
+            lines.contains(req),
+            "expected built-in kernel module '{req}' not found in modules.builtin"
+        );
+    }
+    Ok(())
+}
+
+fn collect_base_libs(cache: &VerifiedCache) -> Result<BTreeMap<String, CpioEntry>> {
+    let glibc_pkg = cache
+        .packages
+        .get("glibc")
+        .context("glibc missing from verified cache")?;
+    let libgcc_pkg = cache
+        .packages
+        .get("libgcc")
+        .context("libgcc missing from verified cache")?;
+
+    let mut out = extract_exact_files(
+        glibc_pkg,
+        &["usr/lib/ld-linux-x86-64.so.2", "usr/lib/libc.so.6"],
+    )?;
+    out.extend(extract_exact_files(libgcc_pkg, &["usr/lib/libgcc_s.so.1"])?);
+    Ok(out)
+}
+
+fn collect_e2fs_tools(cache: &VerifiedCache) -> Result<BTreeMap<String, CpioEntry>> {
+    let e2fs_pkg = cache
+        .packages
+        .get("e2fsprogs")
+        .context("e2fsprogs missing from verified cache")?;
+    let util_pkg = cache
+        .packages
+        .get("util-linux-libs")
+        .context("util-linux-libs missing from verified cache")?;
+
+    let mut out = extract_matching_files(e2fs_pkg, |p| {
+        matches!(p, "usr/bin/mke2fs" | "usr/bin/debugfs")
+            || p.starts_with("usr/lib/libext2fs.so.2")
+            || p.starts_with("usr/lib/libe2p.so.2")
+            || p.starts_with("usr/lib/libcom_err.so.2")
+            || p.starts_with("usr/lib/libss.so.2")
+    })?;
+    ensure!(
+        out.contains_key("usr/bin/mke2fs") && out.contains_key("usr/bin/debugfs"),
+        "e2fsprogs missing mke2fs or debugfs"
+    );
+
+    let util_files = extract_matching_files(util_pkg, |p| {
+        p.starts_with("usr/lib/libblkid.so.1") || p.starts_with("usr/lib/libuuid.so.1")
+    })?;
+    ensure!(
+        util_files.contains_key("usr/lib/libblkid.so.1")
+            && util_files.contains_key("usr/lib/libuuid.so.1"),
+        "util-linux-libs missing libblkid.so.1 or libuuid.so.1"
+    );
+    out.extend(util_files);
+    Ok(out)
+}
+
+fn build_initrd_cpio(
+    init_bytes: &[u8],
+    kernel_files: &BTreeMap<String, CpioEntry>,
+    base_libs: &BTreeMap<String, CpioEntry>,
+    extra: Option<&BTreeMap<String, CpioEntry>>,
+) -> Result<Vec<u8>> {
+    let mut cpio = CpioBuilder::default();
+    for dir in [
+        "dev", "proc", "sys", "run", "mnt", "usr", "usr/bin", "usr/lib",
+    ] {
+        cpio.add_dir(dir, 0o755)?;
+    }
+    cpio.add_symlink("bin", "usr/bin")?;
+    cpio.add_symlink("sbin", "usr/bin")?;
+    cpio.add_symlink("lib", "usr/lib")?;
+    cpio.add_symlink("lib64", "usr/lib")?;
+    cpio.add_file("init", 0o755, init_bytes.to_vec())?;
+
+    let module_map = [
+        (
+            format!("usr/lib/modules/{KERNEL_REL}/modules.builtin"),
+            "usr/lib/modules/modules.builtin",
+        ),
+        (
+            format!("usr/lib/modules/{KERNEL_REL}/kernel/fs/netfs/netfs.ko.zst"),
+            "usr/lib/modules/netfs.ko.zst",
+        ),
+        (
+            format!("usr/lib/modules/{KERNEL_REL}/kernel/fs/erofs/erofs.ko.zst"),
+            "usr/lib/modules/erofs.ko.zst",
+        ),
+        (
+            format!("usr/lib/modules/{KERNEL_REL}/kernel/fs/overlayfs/overlay.ko.zst"),
+            "usr/lib/modules/overlay.ko.zst",
+        ),
+    ];
+    for (src, dst) in module_map {
+        let entry = kernel_files
+            .get(&src)
+            .with_context(|| format!("missing extracted kernel file {src}"))?;
+        add_entry(&mut cpio, dst, entry)?;
+    }
+
+    for (path, entry) in base_libs {
+        add_entry(&mut cpio, path, entry)?;
+    }
+    if let Some(extra_files) = extra {
+        for (path, entry) in extra_files {
+            add_entry(&mut cpio, path, entry)?;
+        }
+    }
+
+    Ok(cpio.build())
+}
+
+fn add_entry(cpio: &mut CpioBuilder, path: &str, entry: &CpioEntry) -> Result<()> {
+    match entry {
+        CpioEntry::Dir { mode } => cpio.add_dir(path, *mode),
+        CpioEntry::File { mode, data } => cpio.add_file(path, *mode, data.clone()),
+        CpioEntry::Symlink { target } => cpio.add_symlink(path, target),
+    }
+}
+
+fn extract_exact_files(pkg_path: &Path, wanted: &[&str]) -> Result<BTreeMap<String, CpioEntry>> {
+    let want_set: BTreeSet<&str> = wanted.iter().copied().collect();
+    let found = extract_matching_files(pkg_path, |p| want_set.contains(p))?;
+    for req in wanted {
+        ensure!(
+            found.contains_key(*req),
+            "required entry '{req}' not found in {}",
+            pkg_path.display()
+        );
+    }
+    Ok(found)
+}
+
+fn extract_matching_files(
+    pkg_path: &Path,
+    predicate: impl Fn(&str) -> bool,
+) -> Result<BTreeMap<String, CpioEntry>> {
+    let file = open_readonly_scratch_file(pkg_path)?;
+    let decoder = zstd::stream::read::Decoder::new(file)
+        .with_context(|| format!("initializing zstd decoder for {}", pkg_path.display()))?;
+    let mut archive = Archive::new(decoder);
+    let mut out = BTreeMap::new();
+
+    for entry in archive
+        .entries()
+        .with_context(|| format!("reading tar entries from {}", pkg_path.display()))?
+    {
+        let mut entry = entry.context("reading tar entry")?;
+        let raw_path = entry
+            .path()
+            .context("reading entry path")?
+            .to_string_lossy()
+            .into_owned();
+        let norm = raw_path.trim_start_matches("./").trim_start_matches('/');
+        if !predicate(norm) {
+            continue;
+        }
+        let kind = entry.header().entry_type();
+        let mode = entry.header().mode().context("reading entry mode")? & 0o7777;
+        match kind {
+            EntryType::Regular => {
+                let mut data = Vec::new();
+                entry
+                    .read_to_end(&mut data)
+                    .with_context(|| format!("reading data for {norm}"))?;
+                out.insert(norm.to_string(), CpioEntry::File { mode, data });
+            }
+            EntryType::Symlink => {
+                let target = entry
+                    .link_name()
+                    .context("reading symlink target")?
+                    .context("symlink without target")?
+                    .to_string_lossy()
+                    .into_owned();
+                out.insert(norm.to_string(), CpioEntry::Symlink { target });
+            }
+            other => bail!("unsupported tar entry type {other:?} for {norm}"),
+        }
+    }
+
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_elf64_with_interp(interp: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 256];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // 64-bit
+        buf[5] = 1; // little-endian
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        buf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+
+        // Program header 0: PT_INTERP (type = 3)
+        let ph = 64;
+        buf[ph..ph + 4].copy_from_slice(&3u32.to_le_bytes());
+        let interp_off = 128usize;
+        buf[ph + 8..ph + 16].copy_from_slice(&(interp_off as u64).to_le_bytes());
+        buf[ph + 32..ph + 40].copy_from_slice(&((interp.len() + 1) as u64).to_le_bytes());
+        buf[interp_off..interp_off + interp.len()].copy_from_slice(interp);
+        buf[interp_off + interp.len()] = 0;
+        buf
+    }
+
+    #[test]
+    fn verify_fhs_elf_accepts_fhs_and_rejects_nix_store() {
+        let good = synthetic_elf64_with_interp(b"/lib64/ld-linux-x86-64.so.2");
+        verify_fhs_elf(&good).expect("FHS interpreter should pass");
+
+        let bad = synthetic_elf64_with_interp(
+            b"/nix/store/pagq7gjgxqbi09g0091x2cxwq2kwxyx8-glibc-2.42/lib/ld-linux-x86-64.so.2",
+        );
+        let err = verify_fhs_elf(&bad).unwrap_err().to_string();
+        assert!(err.contains("PT_INTERP"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn cpio_builder_is_deterministic_and_aligned() {
+        let mut a = CpioBuilder::default();
+        a.add_file("usr/bin/hello", 0o755, b"hi!".to_vec()).unwrap();
+        a.add_symlink("bin", "usr/bin").unwrap();
+
+        let mut b = CpioBuilder::default();
+        b.add_symlink("bin", "usr/bin").unwrap();
+        b.add_file("usr/bin/hello", 0o755, b"hi!".to_vec()).unwrap();
+
+        let out_a = a.build();
+        let out_b = b.build();
+        assert_eq!(out_a, out_b);
+        assert_eq!(out_a.len() % 4, 0);
+        assert!(out_a.starts_with(b"070701"));
+        assert!(out_a.windows(10).any(|w| w == b"TRAILER!!!"));
+    }
+}
