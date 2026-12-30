@@ -19,8 +19,9 @@ use crate::durable::{open_confined_dir_under, write_atomic_durable_under};
 use crate::etc_reconcile_fs::{
     build_verified_inventory, displace_and_validate_owned, ensure_etc_parent_dir_journaled,
     ensure_etc_parent_dir_tracked, ensure_reverse_staged_symlink, ensure_staged_symlink,
-    load_managed_etc_inventory_impl, load_tx_manifest, load_tx_ops_journal, lstat_inode_in_dir,
-    matches_symlink_identity, prune_owned_empty_etc_parents, reconcile_trash_displacement_slot,
+    load_managed_etc_inventory_impl, load_optional_tx_ops_journal, load_tx_manifest,
+    load_tx_ops_journal, lstat_inode_in_dir, matches_symlink_identity,
+    prune_owned_empty_etc_parents, reconcile_trash_displacement_slot,
     save_managed_etc_inventory_impl, save_tx_ops_journal, try_open_etc_parent_dir,
     verify_live_owned_link,
 };
@@ -952,6 +953,23 @@ pub fn load_managed_etc_inventory(
     require_root_owned: bool,
 ) -> Result<ManagedEtcInventory> {
     load_managed_etc_inventory_impl(state_dir, require_root_owned)
+}
+
+/// Returns `true` ONLY if `/etc` transaction `tx_id` has no journaled mutations:
+/// either `tx-<tx_id>/ops.json` is genuinely absent (`ENOENT` on confined
+/// no-follow read), or it parses cleanly and every planned op is still `Pending`
+/// with no staged/reverse-staged inodes (`R2-8`, `R3-5`). Fails closed (`false`)
+/// on permission/symlink/corrupt-journal errors.
+pub fn is_etc_tx_untouched(state_dir: &Path, tx_id: &str, require_root_owned: bool) -> bool {
+    match load_optional_tx_ops_journal(state_dir, tx_id, require_root_owned) {
+        Ok(None) => true,
+        Ok(Some(journal)) => journal.ops.iter().all(|op| {
+            op.status == EtcOpStatus::Pending
+                && op.stage_inode.is_none()
+                && op.reverse_stage_inode.is_none()
+        }),
+        Err(_) => false,
+    }
 }
 
 pub fn save_managed_etc_inventory(state_dir: &Path, inv: &ManagedEtcInventory) -> Result<()> {

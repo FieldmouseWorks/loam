@@ -10,14 +10,16 @@
 //! per D-Bus spec) in-place with zero byte-offset shifts.
 
 use std::collections::VecDeque;
-use std::io::{self, Read, Write};
+use std::io;
 use std::os::fd::{BorrowedFd, OwnedFd};
-use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
 use std::time::Duration;
 
+#[cfg(test)]
+use anyhow::anyhow;
 use anyhow::{Context, Result, bail, ensure};
 use rustix::process::getuid;
 use zbus::connection::socket::{ReadHalf, Socket, Split, WriteHalf};
@@ -64,46 +66,78 @@ impl P2pTelemetry {
     }
 }
 
-fn read_sasl_line(stream: &mut StdUnixStream) -> Result<String> {
+async fn write_all_async(stream: &tokio::net::UnixStream, mut buf: &[u8]) -> io::Result<()> {
+    while !buf.is_empty() {
+        match stream.try_write(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "zero-byte write during SASL auth on systemd private socket",
+                ));
+            }
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => stream.writable().await?,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+async fn read_sasl_line_async(stream: &tokio::net::UnixStream) -> Result<String> {
     let mut buf = Vec::with_capacity(64);
     let mut byte = [0u8; 1];
     loop {
-        let n = stream
-            .read(&mut byte)
-            .context("reading SASL auth reply from systemd private socket")?;
-        ensure!(n > 0, "EOF during SASL auth on systemd private socket");
-        buf.push(byte[0]);
-        if byte[0] == b'\n' {
-            break;
+        match stream.try_read(&mut byte) {
+            Ok(0) => {
+                return Err(anyhow::Error::new(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "EOF during SASL auth on systemd private socket",
+                )));
+            }
+            Ok(_) => {
+                buf.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+                ensure!(
+                    buf.len() < MAX_SASL_LINE_BYTES,
+                    "SASL auth reply exceeded {MAX_SASL_LINE_BYTES} bytes"
+                );
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                stream
+                    .readable()
+                    .await
+                    .context("waiting for SASL auth reply on systemd private socket")?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(anyhow::Error::new(e)
+                    .context("reading SASL auth reply from systemd private socket"));
+            }
         }
-        ensure!(
-            buf.len() < MAX_SASL_LINE_BYTES,
-            "SASL auth reply exceeded {MAX_SASL_LINE_BYTES} bytes"
-        );
     }
     String::from_utf8(buf).context("decoding SASL auth reply as UTF-8")
 }
 
-/// Connects to `/run/systemd/private`, completes D-Bus SASL `EXTERNAL`
-/// authentication, and returns `(SystemdPrivateSocket, server_guid, telemetry)`
-/// ready for `zbus::blocking::connection::Builder::authenticated_socket(...).p2p()`.
-pub fn connect_systemd_private(
+/// Async helper connecting to `/run/systemd/private` and completing D-Bus SASL
+/// `EXTERNAL` authentication so the caller can wrap connect + SASL + zbus build
+/// under ONE single `tokio::time::timeout` deadline (`S14`).
+pub async fn connect_systemd_private_async(
     socket_path: &Path,
-    timeout: Duration,
 ) -> Result<(SystemdPrivateSocket, String, Arc<P2pTelemetry>)> {
-    let mut stream = StdUnixStream::connect(socket_path)
+    let stream = tokio::net::UnixStream::connect(socket_path)
+        .await
         .with_context(|| format!("connecting to '{}'", socket_path.display()))?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
 
     let uid_str = getuid().as_raw().to_string();
     let uid_hex = hex::encode(uid_str.as_bytes());
-    stream
-        .write_all(format!("\0AUTH EXTERNAL {uid_hex}\r\n").as_bytes())
+    write_all_async(&stream, format!("\0AUTH EXTERNAL {uid_hex}\r\n").as_bytes())
+        .await
         .context("sending SASL EXTERNAL auth to systemd private socket")?;
-    stream.flush()?;
 
-    let line = read_sasl_line(&mut stream)?;
+    let line = read_sasl_line_async(&stream).await?;
     let trimmed = line.trim_end_matches(['\r', '\n']);
     let guid = trimmed
         .strip_prefix("OK ")
@@ -117,38 +151,50 @@ pub fn connect_systemd_private(
 
     // Pipeline NEGOTIATE_UNIX_FD + BEGIN in a single atomic write and wait for
     // the server's AGREE_UNIX_FD (or ERROR) reply, matching zbus's standard
-    // client handshake. This guarantees systemd's sd-bus server has already
-    // consumed BEGIN and entered BUS_RUNNING with an empty auth rbuffer before
-    // any binary D-Bus method call is transmitted.
-    stream
-        .write_all(b"NEGOTIATE_UNIX_FD\r\nBEGIN\r\n")
+    // client handshake so sd-bus enters BUS_RUNNING with an empty auth rbuffer.
+    write_all_async(&stream, b"NEGOTIATE_UNIX_FD\r\nBEGIN\r\n")
+        .await
         .context("sending SASL NEGOTIATE_UNIX_FD + BEGIN to systemd private socket")?;
-    stream.flush()?;
 
-    let neg_line = read_sasl_line(&mut stream)?;
+    let neg_line = read_sasl_line_async(&stream).await?;
     let neg_trimmed = neg_line.trim_end_matches(['\r', '\n']);
     ensure!(
         neg_trimmed == "AGREE_UNIX_FD" || neg_trimmed.starts_with("ERROR"),
         "unexpected SASL NEGOTIATE_UNIX_FD reply from systemd private socket: '{neg_trimmed}'"
     );
 
-    // Clear blocking timeouts, switch to non-blocking, and register the single
-    // FD once on zbus's Tokio runtime (no dup() / double epoll registration).
-    stream.set_read_timeout(None)?;
-    stream.set_write_timeout(None)?;
-    stream.set_nonblocking(true)?;
-    let tokio_stream = zbus::block_on(async move { tokio::net::UnixStream::from_std(stream) })
-        .context("registering systemd private socket with tokio reactor")?;
     let telemetry = Arc::new(P2pTelemetry::default());
-
     Ok((
         SystemdPrivateSocket {
-            stream: Arc::new(tokio_stream),
+            stream: Arc::new(stream),
             telemetry: Arc::clone(&telemetry),
         },
         guid,
         telemetry,
     ))
+}
+
+/// Connects to `/run/systemd/private`, completes D-Bus SASL `EXTERNAL`
+/// authentication strictly within `timeout` (`S14`), and returns
+/// `(SystemdPrivateSocket, server_guid, telemetry)`.
+#[cfg(test)]
+pub fn connect_systemd_private(
+    socket_path: &Path,
+    timeout: Duration,
+) -> Result<(SystemdPrivateSocket, String, Arc<P2pTelemetry>)> {
+    zbus::block_on(async {
+        tokio::time::timeout(timeout, connect_systemd_private_async(socket_path))
+            .await
+            .map_err(|_| {
+                anyhow!(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "timed out connecting/authenticating '{}' after {timeout:?}",
+                        socket_path.display()
+                    ),
+                ))
+            })?
+    })
 }
 
 #[derive(Debug)]
@@ -502,6 +548,7 @@ fn inspect_and_advance_header_field(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
 
     fn build_test_frame(sender: &str, little_endian: bool) -> Vec<u8> {
         // Field 5: ReplySerial (u32 = 1)
@@ -730,5 +777,42 @@ mod tests {
             assert!(telemetry.frames_recv.load(Ordering::Relaxed) >= 2);
         }
         server.join().unwrap();
+    }
+
+    #[test]
+    fn stalled_p2p_sasl_connect_times_out_within_bounded_deadline() {
+        use std::os::unix::net::UnixListener;
+        use std::path::PathBuf;
+        use std::time::Instant;
+
+        let base = if Path::new("/data/scratch/loam-m1").is_dir() {
+            PathBuf::from("/data/scratch/loam-m1/tmp")
+        } else {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/loam-switch-test-tmp")
+        };
+        std::fs::create_dir_all(&base).unwrap();
+        let sock_path = base.join(format!("p2p-stall-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(sock_path.clone());
+
+        let _listener = UnixListener::bind(&sock_path).unwrap();
+        let start = Instant::now();
+        let err = connect_systemd_private(&sock_path, Duration::from_millis(150)).unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "connect_systemd_private exceeded bounded deadline: {elapsed:?}"
+        );
+        let io_err = err
+            .chain()
+            .find_map(|c| c.downcast_ref::<io::Error>())
+            .expect("must preserve typed io::Error");
+        assert_eq!(io_err.kind(), io::ErrorKind::TimedOut);
     }
 }

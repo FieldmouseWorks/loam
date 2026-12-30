@@ -140,13 +140,27 @@ pub(crate) fn save_tx_ops_journal(state_dir: &Path, journal: &EtcTxOpsJournal) -
 }
 
 pub(crate) fn load_tx_ops_journal(state_dir: &Path, tx_id: &str) -> Result<EtcTxOpsJournal> {
+    load_optional_tx_ops_journal(state_dir, tx_id, false)?.with_context(|| {
+        format!(
+            "missing etc tx journal tx-{tx_id}/ops.json under '{}'",
+            state_dir.display()
+        )
+    })
+}
+
+pub(crate) fn load_optional_tx_ops_journal(
+    state_dir: &Path,
+    tx_id: &str,
+    require_root_owned: bool,
+) -> Result<Option<EtcTxOpsJournal>> {
     let rel = PathBuf::from(format!("tx-{tx_id}")).join("ops.json");
-    let raw = read_confined_file_checked(state_dir, &rel, false, false)?
-        .with_context(|| format!("missing etc tx journal {}", rel.display()))?;
+    let Some(raw) = read_confined_file_checked(state_dir, &rel, require_root_owned, true)? else {
+        return Ok(None);
+    };
     reject_duplicate_json_keys(&raw)?;
     let parsed: EtcTxOpsJournal = serde_json::from_slice(&raw).context("parsing etc ops.json")?;
     ensure!(parsed.schema == ETC_OPS_SCHEMA && parsed.tx_id == tx_id);
-    Ok(parsed)
+    Ok(Some(parsed))
 }
 
 pub(crate) fn load_tx_manifest(state_dir: &Path, tx_id: &str, name: &str) -> Result<EtcManifest> {

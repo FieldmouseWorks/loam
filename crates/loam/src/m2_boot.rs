@@ -15,21 +15,14 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use loam_core::boot_auth::{
-    AUTHORIZED_REL_PATH, AuthorizedDeployments, DeploymentSlots, PendingTrial, SEEDS_REL_DIR,
-    compute_boot_id,
-};
-use loam_core::jcs::to_jcs_bytes;
+use loam_core::boot_auth::{AuthorizedDeployments, DeploymentSlots, PendingTrial, compute_boot_id};
 use loam_core::manifests::{
     BOOT_VERIFY_SCHEMA, BootContext, BootMode, BootSelection, BootVerifyResult,
     VerifiedMountRegistry,
 };
-use loam_core::rpc::{AgentPayload, AgentRequest, decode_base64, encode_base64};
+use loam_core::rpc::{AgentPayload, AgentRequest};
 use loam_core::seed::{SeedManifest, TrustExpectation, sign_seed};
-use loam_core::state_contract::{
-    STATE_CONTRACTS_FORMAT, STATE_SCHEMAS_REL_PATH, StateContractsFile, StateSchemasFile,
-    compute_state_digest,
-};
+use loam_core::state_contract::StateSchemasFile;
 use serde::{Deserialize, Serialize};
 
 use crate::appliance::{
@@ -45,7 +38,7 @@ use crate::lock::verify_reader_sha256;
 use crate::pinned_fd::{
     PinnedTempScratchFile, dup_inheritable, open_readonly_inode_fd, open_readwrite_inode_fd,
 };
-use crate::render::{RenderedConfig, RenderedFile, render_config, render_config_erofs};
+use crate::render::{RenderedConfig, render_config};
 use crate::resolver::WarmProductSession;
 use crate::scratch::{confine_scratch_path, ensure_confined_dir, open_readonly_scratch_file};
 use crate::seed_lock::SeedLock;
@@ -107,11 +100,11 @@ pub struct M2BootSuiteReport {
     pub cases: Vec<M2BootCaseOutcome>,
 }
 
-struct SignedCandidate {
-    manifest: SeedManifest,
-    bytes: Vec<u8>,
-    sha256: String,
-    boot_id: String,
+pub(crate) struct SignedCandidate {
+    pub(crate) manifest: SeedManifest,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) sha256: String,
+    pub(crate) boot_id: String,
 }
 
 struct FormattedPersistDisks {
@@ -120,6 +113,7 @@ struct FormattedPersistDisks {
     trial: PinnedTempScratchFile,
     i7_forward: PinnedTempScratchFile,
     i7_rollback: PinnedTempScratchFile,
+    live_switch: PinnedTempScratchFile,
 }
 
 struct PreparedM2BootSuite {
@@ -129,6 +123,7 @@ struct PreparedM2BootSuite {
     seed_a: SignedCandidate,
     seed_b: SignedCandidate,
     seed_c: SignedCandidate,
+    seed_d: SignedCandidate,
     persist_disks: FormattedPersistDisks,
     wrong_boot_id: String,
     trial_id_b: String,
@@ -171,15 +166,23 @@ fn sign_m2_boot_candidates(
     linked_b: &LinkedHost,
     rendered_b: &RenderedConfig,
     rendered_c: &RenderedConfig,
+    linked_d: &LinkedHost,
+    rendered_d: &RenderedConfig,
     prod_a: &crate::resolver::ResolvedProducts,
     cfg_b: &CachedConfigEntry,
     cfg_c: &CachedConfigEntry,
+    cfg_d: &CachedConfigEntry,
     tier3_assets: &PackedSingleInitrd,
     lock_sha256: &str,
     probe_app: &str,
     app_entry: loam_core::app_ref::AppEntry,
     sk: &[u8; 32],
-) -> Result<(SignedCandidate, SignedCandidate, SignedCandidate)> {
+) -> Result<(
+    SignedCandidate,
+    SignedCandidate,
+    SignedCandidate,
+    SignedCandidate,
+)> {
     let sign_one = |linked: &LinkedHost, rendered: &RenderedConfig, cfg: &CachedConfigEntry| {
         let unsigned = assemble_unsigned_seed(
             linked,
@@ -205,6 +208,7 @@ fn sign_m2_boot_candidates(
     let seed_a = sign_one(linked_a, rendered_a, &prod_a.config)?;
     let seed_b = sign_one(linked_b, rendered_b, cfg_b)?;
     let seed_c = sign_one(linked_a, rendered_c, cfg_c)?;
+    let seed_d = sign_one(linked_d, rendered_d, cfg_d)?;
     ensure!(
         seed_a.boot_id != seed_b.boot_id,
         "expected distinct boot_id_b"
@@ -213,7 +217,11 @@ fn sign_m2_boot_candidates(
         seed_a.boot_id != seed_c.boot_id,
         "expected distinct boot_id_c"
     );
-    Ok((seed_a, seed_b, seed_c))
+    ensure!(
+        seed_a.boot_id == seed_d.boot_id && seed_a.sha256 != seed_d.sha256,
+        "live candidate D must keep exact boot_id_a with distinct seed sha256"
+    );
+    Ok((seed_a, seed_b, seed_c, seed_d))
 }
 
 fn prepare_m2_boot_suite(
@@ -235,7 +243,9 @@ fn prepare_m2_boot_suite(
     let (sk, pk) = ensure_host_signing_key(scratch_dir)?;
 
     let (linked_b, rendered_b) = compile_candidate_b(manifest_path, &linked_a)?;
-    let rendered_c = build_rollback_unsafe_rendered_config(&rendered_a)?;
+    let rendered_c = crate::m2_switch_smoke::build_rollback_unsafe_rendered_config(&rendered_a)?;
+    let (linked_d, rendered_d) =
+        crate::m2_switch_smoke::compile_live_candidate_d(manifest_path, &expected_msg)?;
 
     let warm_dir = ensure_confined_dir(&scratch_dir.join("warm-store"))?;
     let store_disk = warm_dir.join("seed-store.ext4");
@@ -269,6 +279,7 @@ fn prepare_m2_boot_suite(
     )?;
     let cfg_b = ingest_rendered_config(sess.appliance_mut()?, &rendered_b)?;
     let cfg_c = ingest_rendered_config(sess.appliance_mut()?, &rendered_c)?;
+    let cfg_d = ingest_rendered_config(sess.appliance_mut()?, &rendered_d)?;
 
     let tier3_assets = pack_tier3_assets(
         &verified.arch,
@@ -286,15 +297,18 @@ fn prepare_m2_boot_suite(
         &run_dir.join("boot-tier3"),
     )?;
 
-    let (seed_a, seed_b, seed_c) = sign_m2_boot_candidates(
+    let (seed_a, seed_b, seed_c, seed_d) = sign_m2_boot_candidates(
         &linked_a,
         &rendered_a,
         &linked_b,
         &rendered_b,
         &rendered_c,
+        &linked_d,
+        &rendered_d,
         &prod_a,
         &cfg_b,
         &cfg_c,
+        &cfg_d,
         &tier3_assets,
         &lock_sha256,
         &probe_app,
@@ -302,6 +316,33 @@ fn prepare_m2_boot_suite(
         &sk,
     )?;
 
+    finalize_prepared_suite(
+        sess,
+        run_dir,
+        store_disk,
+        tier3_assets,
+        seed_a,
+        seed_b,
+        seed_c,
+        seed_d,
+        expected_msg,
+        &sk,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_prepared_suite(
+    mut sess: WarmProductSession,
+    run_dir: PathBuf,
+    store_disk: PathBuf,
+    tier3_assets: PackedSingleInitrd,
+    seed_a: SignedCandidate,
+    seed_b: SignedCandidate,
+    seed_c: SignedCandidate,
+    seed_d: SignedCandidate,
+    expected_msg: String,
+    sk: &[u8; 32],
+) -> Result<PreparedM2BootSuite> {
     let trial_id_b = "b1b2b3b4b5b6b7b8b9b0b1b2b3b4b5b6".to_string();
     let trial_id_c = "c1c2c3c4c5c6c7c8c9c0c1c2c3c4c5c6".to_string();
     let wrong_boot_id = format!("sha256:{}", "0".repeat(64));
@@ -312,13 +353,14 @@ fn prepare_m2_boot_suite(
         &seed_a,
         &seed_b,
         &seed_c,
+        &seed_d,
         &wrong_boot_id,
         &trial_id_b,
         &trial_id_c,
     )?;
 
     // Quiesce warm builder cleanly BEFORE mounting seed-store.ext4 read-only in Tier 3 guests.
-    sess.quiesce_and_commit(&sk)?;
+    sess.quiesce_and_commit(sk)?;
 
     Ok(PreparedM2BootSuite {
         run_dir,
@@ -327,6 +369,7 @@ fn prepare_m2_boot_suite(
         seed_a,
         seed_b,
         seed_c,
+        seed_d,
         persist_disks,
         wrong_boot_id,
         trial_id_b,
@@ -351,6 +394,7 @@ pub fn run_m2_boot_suite(
         &prep.seed_a,
         &prep.seed_b,
         &prep.seed_c,
+        &prep.seed_d,
         &prep.wrong_boot_id,
         &prep.trial_id_b,
         &prep.expected_msg,
@@ -380,6 +424,7 @@ fn execute_m2_boot_cases(
     seed_a: &SignedCandidate,
     seed_b: &SignedCandidate,
     seed_c: &SignedCandidate,
+    seed_d: &SignedCandidate,
     wrong_boot_id: &str,
     trial_id_b: &str,
     expected_msg: &str,
@@ -411,6 +456,15 @@ fn execute_m2_boot_cases(
         persist_disks,
         seed_a,
         seed_c,
+        tmpdir,
+    )?);
+    cases.extend(crate::m2_switch_smoke::run_live_switch_smoke_cases(
+        tier3_assets,
+        store_ro,
+        &persist_disks.live_switch,
+        seed_a,
+        seed_d,
+        expected_msg,
         tmpdir,
     )?);
     Ok(cases)
@@ -643,7 +697,7 @@ fn run_boot_i7_and_cmdline_cases(
     ])
 }
 
-fn validate_happy_boot_probe(
+pub(crate) fn validate_happy_boot_probe(
     rep: &M2BootProbeReport,
     expected_seed: &SignedCandidate,
     expected_selection: BootSelection,
@@ -702,39 +756,6 @@ fn validate_happy_boot_probe(
         && mounts_ok
 }
 
-fn build_rollback_unsafe_rendered_config(base_rendered: &RenderedConfig) -> Result<RenderedConfig> {
-    let mut cfg = base_rendered.clone();
-    let dev_sc = cfg
-        .state_contracts
-        .get_mut("/home/dev")
-        .context("missing /home/dev state contract")?;
-    dev_sc.reads.insert(2);
-    dev_sc.may_write.clear();
-    dev_sc.may_write.insert(2);
-
-    let contracts_bytes = to_jcs_bytes(&StateContractsFile {
-        format: STATE_CONTRACTS_FORMAT,
-        contracts: cfg.state_contracts.clone(),
-    })?;
-    let accounts_bytes = cfg
-        .files
-        .get("accounts.json")
-        .context("missing accounts.json in rendered config")?
-        .content
-        .clone();
-    cfg.files.insert(
-        "state-contracts.json".to_string(),
-        RenderedFile {
-            mode: 0o644,
-            content: contracts_bytes.clone(),
-        },
-    );
-    cfg.state_digest = compute_state_digest(&accounts_bytes, &contracts_bytes)?;
-    let (_erofs, erofs_digest) = render_config_erofs(&cfg.files)?;
-    cfg.config_erofs_verity_digest = erofs_digest;
-    Ok(cfg)
-}
-
 fn ingest_rendered_config(
     appliance: &mut WarmAppliance,
     rendered: &RenderedConfig,
@@ -767,6 +788,7 @@ fn format_all_persist_disks(
     seed_a: &SignedCandidate,
     seed_b: &SignedCandidate,
     seed_c: &SignedCandidate,
+    seed_d: &SignedCandidate,
     wrong_boot_id: &str,
     trial_id_b: &str,
     trial_id_c: &str,
@@ -833,53 +855,35 @@ fn format_all_persist_disks(
     let i7_rollback =
         build_persist_disk(appliance, run_dir, &rollback_auth, &[seed_a, seed_c], None)?;
 
+    let live_switch =
+        crate::m2_switch_smoke::build_live_switch_persist_disk(appliance, run_dir, seed_a, seed_d)?;
+
     Ok(FormattedPersistDisks {
         happy,
         wrong_boot_id: wrong_boot_id_disk,
         trial,
         i7_forward,
         i7_rollback,
+        live_switch,
     })
 }
 
-fn build_persist_disk(
+pub(crate) fn build_persist_disk(
     appliance: &mut WarmAppliance,
     run_dir: &Path,
     auth: &AuthorizedDeployments,
     seeds: &[&SignedCandidate],
     schemas: Option<&StateSchemasFile>,
 ) -> Result<PinnedTempScratchFile> {
-    let mut files_b64 = BTreeMap::new();
-    files_b64.insert(
-        AUTHORIZED_REL_PATH.to_string(),
-        encode_base64(&auth.to_canonical_bytes()?),
-    );
-    for s in seeds {
-        files_b64.insert(
-            format!("{SEEDS_REL_DIR}/{}.json", s.sha256),
-            encode_base64(&s.bytes),
-        );
-    }
-    if let Some(sc) = schemas {
-        files_b64.insert(
-            STATE_SCHEMAS_REL_PATH.to_string(),
-            encode_base64(&to_jcs_bytes(sc)?),
-        );
-    }
-    let (payload, _, _) = appliance.call_ok(
-        &AgentRequest::FormatPersistDisk {
-            size_mib: 16,
-            files_b64,
-        },
-        DEFAULT_RPC_TIMEOUT,
-    )?;
-    let AgentPayload::PersistDiskFormatted { ext4_zstd_b64, .. } = payload else {
-        bail!("unexpected FormatPersistDisk payload: {payload:?}");
-    };
-    let compressed = decode_base64(&ext4_zstd_b64)?;
-    let raw_ext4 = zstd::stream::decode_all(compressed.as_slice())
-        .context("decompressing persist.ext4 from builder")?;
-    PinnedTempScratchFile::create_from_bytes(&raw_ext4, run_dir, "persist-ext4")
+    crate::m2_switch_smoke::build_persist_disk_with_extra(
+        appliance,
+        run_dir,
+        auth,
+        seeds,
+        schemas,
+        &BTreeMap::new(),
+        "persist-ext4",
+    )
 }
 
 fn open_verified_inheritable_fd(path: &Path, expected: &str, label: &str) -> Result<OwnedFd> {
@@ -891,7 +895,7 @@ fn open_verified_inheritable_fd(path: &Path, expected: &str, label: &str) -> Res
     dup_inheritable(&file)
 }
 
-fn run_m2_boot_guest<T: for<'de> Deserialize<'de>>(
+pub(crate) fn run_m2_boot_guest<T: for<'de> Deserialize<'de>>(
     assets: &PackedSingleInitrd,
     store_ro: &File,
     persist_rw: &PinnedTempScratchFile,

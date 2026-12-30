@@ -1,4 +1,5 @@
 mod boot_mode;
+mod m2_smoke;
 mod spike0;
 mod sys;
 mod tier3;

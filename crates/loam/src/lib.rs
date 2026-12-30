@@ -11,6 +11,7 @@ pub mod linker;
 pub mod lock;
 pub mod m1_suite;
 pub mod m2_boot;
+mod m2_switch_smoke;
 pub mod modules;
 pub mod pgp;
 pub mod pinned_fd;

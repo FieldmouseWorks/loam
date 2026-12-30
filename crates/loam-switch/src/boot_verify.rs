@@ -202,13 +202,13 @@ fn execute_verify_boot(
         require_root_owned: true,
     })?;
 
-    let client = SystemdClient::connect_private(Duration::from_secs(10))?;
+    let mut client = SystemdClient::connect_private(Duration::from_secs(10))?;
     eprintln!(
         "loam-switch: internal-verify-boot connected via {}",
         client.transport().as_str()
     );
     verify_systemd_stage_b(
-        &client,
+        &mut client,
         &StageBVerifyContext {
             manifest: &units_manifest,
             vendor_index: &vendor_index,
