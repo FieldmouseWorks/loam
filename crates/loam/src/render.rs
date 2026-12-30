@@ -1,22 +1,28 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use composefs::INLINE_CONTENT_MAX_V0;
 use composefs::erofs::writer::{ValidatedFileSystem, mkfs_erofs};
 use composefs::fsverity::{FsVerityHashValue, Sha256HashValue, compute_verity};
 use composefs::tree::{Directory, FileSystem, Inode, LeafContent, RegularFile, Stat};
+use loam_core::etc_reconcile::{ETC_MANIFEST_SCHEMA, EtcManifest, EtcManifestEntry};
 use loam_core::jcs::to_jcs_bytes;
+use loam_core::manifests::BOOT_CRITICAL_MASKS;
 use loam_core::seed::sha256_hex;
 use loam_core::state_contract::{STATE_CONTRACTS_FORMAT, StateContractsFile, compute_state_digest};
+use loam_core::units_manifest::{UNITS_MANIFEST_SCHEMA, UnitsManifest, validate_units_manifest};
+use loam_core::vendor_units::VendorUnitsIndex;
 use serde::Serialize;
 
+use crate::builder::EXPECTED_KERNEL_RELEASE;
+use crate::cache::compute_base_inputs_fingerprint;
 use crate::diag::contains_forbidden_secret_marker;
-use crate::ir::{
-    AccountUserSpec, LinkedHost, ResourceBody, ResourceId, StateContractSpec, UnitExec, UnitSpec,
-};
-use crate::modules::{app_service, boot_inv, health};
+use crate::ir::{AccountUserSpec, LinkedHost, ResourceBody, StateContractSpec, UnitSpec};
+use crate::modules::{boot_inv, health};
 use crate::schema::AppSpec;
+use crate::seed_lock::SeedLock;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RenderedFile {
@@ -38,6 +44,11 @@ pub struct RenderedConfig {
     pub boot_critical_digest: String,
     pub state_digest: String,
     pub base_inputs_digest: String,
+    /// Full build-bound `base_inputs_digest` (manifest + vendor baseline +
+    /// selected `seed.lock` + workspace sources) populated ONLY by
+    /// [`render_config_with_base_inputs`] (`S11`, `R2-5`). Required to verify
+    /// a signed `build-attestation.json`.
+    pub build_base_inputs_digest: Option<String>,
     pub apps_inputs_digest: String,
     pub apps: BTreeMap<String, AppSpec>,
     pub boot_blockers: Vec<String>,
@@ -45,16 +56,72 @@ pub struct RenderedConfig {
     pub units: BTreeMap<String, UnitSpec>,
 }
 
+/// Pure deterministic render without reading any build checkout or ambient
+/// `seed.lock` (`R2-5`). Used by standalone `loam check` and manifest-only
+/// `loam plan`.
 pub fn render_config(linked: &LinkedHost) -> Result<RenderedConfig> {
+    let manifest_base_inputs = compute_manifest_only_base_inputs_digest(linked)?;
+    render_config_inner(linked, manifest_base_inputs, None)
+}
+
+/// Renders deterministic host config bound to an explicit workspace snapshot
+/// and selected [`SeedLock`] so `base_inputs_digest` / `build_base_inputs_digest`
+/// share one canonical fingerprint with `ProductCacheIndex` and
+/// `BuildAttestation` (`S11`, `R2-5`).
+pub fn render_config_with_base_inputs(
+    linked: &LinkedHost,
+    workspace_dir: &Path,
+    lock: &SeedLock,
+) -> Result<RenderedConfig> {
+    let full = compute_base_inputs_fingerprint(
+        linked,
+        &linked.vendor_units_baseline,
+        workspace_dir,
+        lock,
+        &BTreeMap::new(),
+    )?;
+    render_config_inner(linked, full.clone(), Some(full))
+}
+
+fn compute_manifest_only_base_inputs_digest(linked: &LinkedHost) -> Result<String> {
+    let mut pkgs: Vec<&str> = linked.base_packages.iter().map(String::as_str).collect();
+    pkgs.sort_unstable();
+    let baseline_sha = sha256_hex(&to_jcs_bytes(&linked.vendor_units_baseline)?);
+    let payload = serde_json::json!({
+        "schema": 2,
+        "scope": "manifest_only",
+        "target": linked.target,
+        "distribution": linked.base_distribution,
+        "kernel_package": linked.base_kernel_package,
+        "expected_kernel_release": EXPECTED_KERNEL_RELEASE,
+        "manifest_base_packages": pkgs,
+        "vendor_units_baseline_sha256": baseline_sha,
+    });
+    Ok(format!("sha256:{}", sha256_hex(&to_jcs_bytes(&payload)?)))
+}
+
+fn render_config_inner(
+    linked: &LinkedHost,
+    base_inputs_digest: String,
+    build_base_inputs_digest: Option<String>,
+) -> Result<RenderedConfig> {
     let mut files: BTreeMap<String, RenderedFile> = BTreeMap::new();
     let (host_json, accounts_json, state_contracts_json) =
         render_core_json_files(linked, &mut files)?;
 
     let mut boot_critical_etc: BTreeMap<String, String> = BTreeMap::new();
+    let mut live_etc_entries: BTreeMap<String, EtcManifestEntry> = BTreeMap::new();
     let mut units: BTreeMap<String, UnitSpec> = BTreeMap::new();
-    collect_resource_files(linked, &mut files, &mut boot_critical_etc, &mut units)?;
+    collect_resource_files(
+        linked,
+        &mut files,
+        &mut boot_critical_etc,
+        &mut live_etc_entries,
+        &mut units,
+    )?;
     render_runners_json(&units, &mut files)?;
-    render_app_service_json(linked, &mut files)?;
+    render_units_manifest_json(&units, &linked.vendor_units_index, &mut files)?;
+    render_etc_manifest_json(&mut files, live_etc_entries)?;
 
     verify_rendered_file_invariants(&files)?;
 
@@ -69,15 +136,6 @@ pub fn render_config(linked: &LinkedHost) -> Result<RenderedConfig> {
     let boot_critical_digest = format!("sha256:{}", sha256_hex(&boot_critical_payload));
 
     let state_digest = compute_state_digest(&accounts_json, &state_contracts_json)?;
-
-    let base_inputs_payload = to_jcs_bytes(&serde_json::json!({
-        "distribution": linked.base_distribution,
-        "kernel_package": linked.base_kernel_package,
-        "vendor_units_baseline": linked.base_vendor_units_baseline,
-        "packages": linked.base_packages,
-        "target": linked.target,
-    }))?;
-    let base_inputs_digest = format!("sha256:{}", sha256_hex(&base_inputs_payload));
     let apps_inputs_digest = format!("sha256:{}", sha256_hex(&to_jcs_bytes(&linked.apps)?));
 
     Ok(RenderedConfig {
@@ -89,6 +147,7 @@ pub fn render_config(linked: &LinkedHost) -> Result<RenderedConfig> {
         boot_critical_digest,
         state_digest,
         base_inputs_digest,
+        build_base_inputs_digest,
         apps_inputs_digest,
         apps: linked.apps.clone(),
         boot_blockers: linked.boot_blockers.clone(),
@@ -264,21 +323,37 @@ fn collect_resource_files(
     linked: &LinkedHost,
     files: &mut BTreeMap<String, RenderedFile>,
     boot_critical_etc: &mut BTreeMap<String, String>,
+    live_etc_entries: &mut BTreeMap<String, EtcManifestEntry>,
     units: &mut BTreeMap<String, UnitSpec>,
 ) -> Result<()> {
     for res in linked.resources.values() {
         match &res.body {
             ResourceBody::EtcFile(etc) => {
                 let rel = map_etc_to_config_rel(&etc.path);
+                let content = etc.content.as_bytes().to_vec();
                 if etc.boot_critical {
                     boot_critical_etc.insert(etc.path.clone(), etc.content.clone());
+                } else {
+                    let etc_rel = etc
+                        .path
+                        .strip_prefix("/etc/")
+                        .with_context(|| format!("EtcFile '{}' missing /etc/ prefix", etc.path))?
+                        .to_string();
+                    live_etc_entries.insert(
+                        etc_rel,
+                        EtcManifestEntry {
+                            config_rel_path: rel.clone(),
+                            mode: etc.mode,
+                            sha256: sha256_hex(&content),
+                        },
+                    );
                 }
                 insert_unique_file(
                     files,
                     rel,
                     RenderedFile {
                         mode: etc.mode,
-                        content: etc.content.as_bytes().to_vec(),
+                        content,
                     },
                 )?;
             }
@@ -327,48 +402,81 @@ fn render_runners_json(
     )
 }
 
-fn render_app_service_json(
-    linked: &LinkedHost,
+/// Renders the single authoritative `units-manifest.json` (`M2_SPEC.md` §5.1)
+/// consumed by `loam-generator`, `loam-switch`, Tier 2, and `loam-init`
+/// (replacing M1's separate `app-service.json`).
+fn render_units_manifest_json(
+    units: &BTreeMap<String, UnitSpec>,
+    vendor_index: &VendorUnitsIndex,
     files: &mut BTreeMap<String, RenderedFile>,
 ) -> Result<()> {
-    if let Some(svc_res) = linked
-        .resources
-        .get(&ResourceId::Unit(app_service::UNIT_NAME.into()))
-        && let ResourceBody::Unit(u) = &svc_res.body
-        && let UnitExec::AppRef { app_ref, .. } = &u.exec
-    {
-        let stop_secs = u
-            .timeout_stop_secs
-            .context("m1-probe.service missing finite timeout_stop_secs")?;
-        let abort_secs = u
-            .timeout_abort_secs
-            .context("m1-probe.service missing finite timeout_abort_secs")?;
-        let socket = u
-            .socket
-            .as_deref()
-            .context("m1-probe.service missing socket")?;
-        let message = u
-            .message
-            .as_deref()
-            .context("m1-probe.service missing message")?;
-        let app_svc_json = to_jcs_bytes(&serde_json::json!({
-            "unit_name": u.name,
-            "app_ref": app_ref,
-            "socket": socket,
-            "message": message,
-            "stop_timeout": format!("{stop_secs}s"),
-            "abort_timeout": format!("{abort_secs}s"),
-        }))?;
-        insert_unique_file(
-            files,
-            "app-service.json".into(),
-            RenderedFile {
-                mode: 0o644,
-                content: app_svc_json,
+    let managed_units = units
+        .values()
+        .map(UnitSpec::to_managed_unit_entry)
+        .collect();
+    let mut masks: Vec<String> = BOOT_CRITICAL_MASKS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    masks.sort();
+    let manifest = UnitsManifest {
+        schema: UNITS_MANIFEST_SCHEMA,
+        units: managed_units,
+        masks,
+    };
+    validate_units_manifest(&manifest, vendor_index)
+        .context("validating rendered units-manifest.json")?;
+    let content = to_jcs_bytes(&manifest)?;
+    insert_unique_file(
+        files,
+        "units-manifest.json".into(),
+        RenderedFile {
+            mode: 0o644,
+            content,
+        },
+    )
+}
+
+/// Renders the authoritative live `/etc` symlink manifest `etc-manifest.json`
+/// (`M2_SPEC.md` §5.1 & §5.3) covering all live-managed `/etc` projections.
+fn render_etc_manifest_json(
+    files: &mut BTreeMap<String, RenderedFile>,
+    mut entries: BTreeMap<String, EtcManifestEntry>,
+) -> Result<()> {
+    for (etc_rel, cfg_rel) in [
+        ("loam/runners.json", "runners.json"),
+        ("loam/deploy.json", "deploy.json"),
+        ("loam/state-contracts.json", "state-contracts.json"),
+    ] {
+        let rendered = files
+            .get(cfg_rel)
+            .with_context(|| format!("missing rendered config file '{cfg_rel}'"))?;
+        entries.insert(
+            etc_rel.to_string(),
+            EtcManifestEntry {
+                config_rel_path: cfg_rel.to_string(),
+                mode: rendered.mode,
+                sha256: sha256_hex(&rendered.content),
             },
-        )?;
+        );
     }
-    Ok(())
+
+    let manifest = EtcManifest {
+        schema: ETC_MANIFEST_SCHEMA,
+        entries,
+    };
+    manifest
+        .validate()
+        .context("validating rendered etc-manifest.json")?;
+    let content = to_jcs_bytes(&manifest)?;
+    insert_unique_file(
+        files,
+        "etc-manifest.json".into(),
+        RenderedFile {
+            mode: 0o644,
+            content,
+        },
+    )
 }
 
 fn extract_accounts(

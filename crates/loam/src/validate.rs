@@ -1,6 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use loam_core::systemd::{validate_runtime_socket, validate_service_message, validate_unit_name};
+use loam_core::manifests::is_reserved_recovery_name;
+use loam_core::systemd::{
+    validate_service_message, validate_systemd_unit_name, validate_unit_name,
+};
+use loam_core::units_manifest::{
+    check_never_restart_live_propagation, implicit_companion_service, validate_live_etc_rel_path,
+    validate_strict_runtime_directory, validate_strict_runtime_socket_or_path,
+};
+use loam_core::vendor_units::VendorUnitsIndex;
 
 use crate::diag::{Diagnostic, Span, contains_forbidden_secret_marker};
 use crate::ir::{
@@ -9,26 +17,27 @@ use crate::ir::{
 };
 use crate::schema::VENDOR_MAX_SYSTEM_ID;
 
-const RESERVED_RECOVERY_UNITS: &[&str] = &[
-    "loam-revert.service",
-    "loam-revert.timer",
-    "loam-switch-activate.service",
-    "loam-boot-settle.service",
-];
-
-/// Phase 5: Fast static IR validation over linked resources (`I4`, `I5`, `I7`,
-/// `I8`, `I12`, and `E6`).
+/// Phase 5: Fast static IR validation over linked resources (`I3`, `I4`, `I5`,
+/// `I7`, `I8`, `I12`, `E6`, and `M2_SPEC.md` §4.2) using the manifest-selected
+/// reviewed [`VendorUnitsIndex`] (`S9`).
 pub fn validate_linked(
     facts: &HostFacts<'_>,
     resources: &BTreeMap<ResourceId, OwnedResource>,
+    vendor: &VendorUnitsIndex,
     diags: &mut Vec<Diagnostic>,
 ) -> BTreeMap<String, StateContractSpec> {
     let declared_users = validate_accounts(resources, diags);
     let mut state_contracts = BTreeMap::new();
+    let mut managed_units = Vec::new();
+    let mut unit_spans: BTreeMap<String, Span> = BTreeMap::new();
 
     for res in resources.values() {
         match &res.body {
-            ResourceBody::Unit(u) => validate_unit(facts, res, u, &declared_users, diags),
+            ResourceBody::Unit(u) => {
+                validate_unit(facts, res, u, &declared_users, vendor, diags);
+                managed_units.push(u.to_managed_unit_entry());
+                unit_spans.insert(u.name.clone(), res.span.clone());
+            }
             ResourceBody::FirewallPort(p) => validate_firewall_port(res, p, diags),
             ResourceBody::StateContract(sc) => {
                 validate_state_contract(res, sc, &declared_users, diags);
@@ -37,6 +46,17 @@ pub fn validate_linked(
             ResourceBody::EtcFile(etc) => validate_etc_file(res, etc, diags),
             ResourceBody::AccountGroup(_) | ResourceBody::AccountUser(_) => {}
         }
+    }
+
+    // Transitive never-restart-live propagation check across the full unit graph (R3-9, S7).
+    for violation in check_never_restart_live_propagation(&managed_units, vendor) {
+        let mut diag = Diagnostic::error("E_NEVER_RESTART_LIVE_PROPAGATION", violation.clone());
+        for (uname, span) in &unit_spans {
+            if violation.contains(&format!("'{uname}'")) {
+                diag = diag.with_span(span.clone());
+            }
+        }
+        diags.push(diag);
     }
 
     state_contracts
@@ -261,9 +281,11 @@ fn validate_unit(
     res: &OwnedResource,
     u: &UnitSpec,
     declared_users: &BTreeMap<String, (u32, u32)>,
+    vendor: &VendorUnitsIndex,
     diags: &mut Vec<Diagnostic>,
 ) {
-    validate_unit_identity(res, u, declared_users, diags);
+    validate_unit_identity(res, u, declared_users, vendor, diags);
+    validate_unit_edges_and_paths(res, u, vendor, diags);
     validate_unit_timeouts(res, u, diags);
     validate_unit_exec(facts, res, u, diags);
     validate_unit_strings_and_secrets(res, u, diags);
@@ -287,7 +309,7 @@ fn validate_unit_strings_and_secrets(
         );
     }
     if let Some(sock) = &u.socket
-        && let Err(err) = validate_runtime_socket(sock)
+        && let Err(err) = validate_strict_runtime_socket_or_path(sock)
     {
         diags.push(
             Diagnostic::error(
@@ -322,10 +344,165 @@ fn validate_unit_strings_and_secrets(
     }
 }
 
+fn validate_unit_edges_and_paths(
+    res: &OwnedResource,
+    u: &UnitSpec,
+    vendor: &VendorUnitsIndex,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if let Some(rd) = &u.runtime_directory
+        && let Err(err) = validate_strict_runtime_directory(rd)
+    {
+        diags.push(
+            Diagnostic::error(
+                "E_INVALID_RUNTIME_DIR",
+                format!("unit '{}' invalid RuntimeDirectory: {err}", u.name),
+            )
+            .with_span(res.span.clone()),
+        );
+    }
+    validate_unit_aliases(res, u, vendor, diags);
+    validate_unit_dependency_edges(res, u, vendor, diags);
+}
+
+fn validate_unit_aliases(
+    res: &OwnedResource,
+    u: &UnitSpec,
+    vendor: &VendorUnitsIndex,
+    diags: &mut Vec<Diagnostic>,
+) {
+    for alias in &u.relations.aliases {
+        if let Err(err) = validate_systemd_unit_name(alias) {
+            diags.push(
+                Diagnostic::error(
+                    "E_INVALID_UNIT_NAME",
+                    format!("unit '{}' alias '{alias}': {err}", u.name),
+                )
+                .with_span(res.span.clone()),
+            );
+        }
+        if is_reserved_recovery_name(alias) {
+            diags.push(
+                Diagnostic::error(
+                    "E_RESERVED_RECOVERY_UNIT",
+                    format!(
+                        "unit '{}' alias '{alias}' matches reserved recovery prefix (I6)",
+                        u.name
+                    ),
+                )
+                .with_span(res.span.clone()),
+            );
+        }
+        if vendor.matches_vendor_unit(alias) {
+            diags.push(
+                Diagnostic::error(
+                    "E_VENDOR_UNIT_SHADOW",
+                    format!(
+                        "unit '{}' alias '{alias}' collides with vendor unit namespace (I3)",
+                        u.name
+                    ),
+                )
+                .with_span(res.span.clone()),
+            );
+        }
+    }
+}
+
+fn validate_unit_dependency_edges(
+    res: &OwnedResource,
+    u: &UnitSpec,
+    vendor: &VendorUnitsIndex,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let rel = &u.relations;
+    let activation_edges: &[(&str, &[String])] = &[
+        ("WantedBy", &rel.wanted_by),
+        ("RequiredBy", &rel.required_by),
+        ("Wants", &rel.wants),
+        ("Requires", &rel.requires),
+        ("Requisite", &rel.requisite),
+        ("PartOf", &rel.part_of),
+        ("BindsTo", &rel.binds_to),
+    ];
+    let ordering_edges: &[(&str, &[String])] = &[
+        ("After", &rel.after),
+        ("Before", &rel.before),
+        ("Conflicts", &rel.conflicts),
+    ];
+    for (dir, list) in activation_edges.iter().chain(ordering_edges.iter()) {
+        for target in *list {
+            if let Err(err) = validate_systemd_unit_name(target) {
+                diags.push(
+                    Diagnostic::error(
+                        "E_INVALID_UNIT_NAME",
+                        format!("unit '{}' {dir}='{target}': {err}", u.name),
+                    )
+                    .with_span(res.span.clone()),
+                );
+            }
+            if is_reserved_recovery_name(target) {
+                diags.push(
+                    Diagnostic::error(
+                        "E_RESERVED_RECOVERY_UNIT",
+                        format!(
+                            "unit '{}' {dir}='{target}' references reserved recovery prefix (I6)",
+                            u.name
+                        ),
+                    )
+                    .with_span(res.span.clone()),
+                );
+            }
+        }
+    }
+    for (dir, list) in activation_edges {
+        for target in *list {
+            if vendor.matches_vendor_unit(target) && !vendor.allows_vendor_edge(target) {
+                diags.push(
+                    Diagnostic::error(
+                        "E_UNREVIEWED_VENDOR_EDGE",
+                        format!(
+                            "unit '{}' {dir}='{target}' introduces unreviewed vendor enablement/dependency edge (I3)",
+                            u.name
+                        ),
+                    )
+                    .with_span(res.span.clone()),
+                );
+            }
+        }
+    }
+    let managed = u.to_managed_unit_entry();
+    if let Ok(Some(companion)) = implicit_companion_service(&managed.name, managed.kind) {
+        if is_reserved_recovery_name(&companion) {
+            diags.push(
+                Diagnostic::error(
+                    "E_RESERVED_RECOVERY_UNIT",
+                    format!(
+                        "unit '{}' implicitly activates reserved recovery unit '{companion}' (I6)",
+                        u.name
+                    ),
+                )
+                .with_span(res.span.clone()),
+            );
+        } else if vendor.matches_vendor_unit(&companion) && !vendor.allows_vendor_edge(&companion) {
+            diags.push(
+                Diagnostic::error(
+                    "E_UNREVIEWED_VENDOR_EDGE",
+                    format!(
+                        "unit '{}' implicitly activates unreviewed vendor unit '{companion}' (I3)",
+                        u.name
+                    ),
+                )
+                .with_span(res.span.clone()),
+            );
+        }
+    }
+}
+
 fn validate_unit_identity(
     res: &OwnedResource,
     u: &UnitSpec,
     declared_users: &BTreeMap<String, (u32, u32)>,
+    vendor: &VendorUnitsIndex,
     diags: &mut Vec<Diagnostic>,
 ) {
     if let ResourceId::Unit(id_name) = &res.id
@@ -344,7 +521,7 @@ fn validate_unit_identity(
             Diagnostic::error("E_INVALID_UNIT_NAME", format!("{err}")).with_span(res.span.clone()),
         );
     }
-    if RESERVED_RECOVERY_UNITS.contains(&u.name.as_str()) {
+    if is_reserved_recovery_name(&u.name) {
         diags.push(
             Diagnostic::error(
                 "E_RESERVED_RECOVERY_UNIT",
@@ -352,6 +529,15 @@ fn validate_unit_identity(
                     "unit '{}' is reserved for trusted base recovery (I6)",
                     u.name
                 ),
+            )
+            .with_span(res.span.clone()),
+        );
+    }
+    if vendor.matches_vendor_unit(&u.name) {
+        diags.push(
+            Diagnostic::error(
+                "E_VENDOR_UNIT_SHADOW",
+                format!("unit '{}' collides with vendor unit namespace (I3)", u.name),
             )
             .with_span(res.span.clone()),
         );
@@ -612,18 +798,31 @@ fn validate_etc_file(res: &OwnedResource, etc: &EtcFileSpec, diags: &mut Vec<Dia
             )
             .with_span(res.span.clone()),
         );
-    }
-    if etc.path == "/etc/systemd/system" || etc.path.starts_with("/etc/systemd/system/") {
-        diags.push(
-            Diagnostic::error(
-                "E_OPAQUE_UNIT_BYPASS",
-                format!(
-                    "EtcFile '{}' bypasses typed UnitSpec policy owner (CANON §4)",
-                    etc.path
-                ),
-            )
-            .with_span(res.span.clone()),
-        );
+    } else if let Some(rel) = etc.path.strip_prefix("/etc/") {
+        if rel == "systemd" || rel.starts_with("systemd/") {
+            if validate_live_etc_rel_path(rel).is_err() {
+                diags.push(
+                    Diagnostic::error(
+                        "E_OPAQUE_UNIT_BYPASS",
+                        format!(
+                            "EtcFile '{}' targets prohibited /etc/systemd path (only /etc/systemd/user.conf.d/*.conf is allowed in M2)",
+                            etc.path
+                        ),
+                    )
+                    .with_span(res.span.clone()),
+                );
+            }
+        } else if !etc.boot_critical
+            && let Err(err) = validate_live_etc_rel_path(rel)
+        {
+            diags.push(
+                Diagnostic::error(
+                    "E_INVALID_ETC_PATH",
+                    format!("EtcFile '{}': {err}", etc.path),
+                )
+                .with_span(res.span.clone()),
+            );
+        }
     }
     if etc.content.contains("/opt/loam/apps/") {
         diags.push(

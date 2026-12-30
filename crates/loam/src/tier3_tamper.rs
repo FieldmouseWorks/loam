@@ -785,6 +785,8 @@ mod tests {
                 ca_bundle_bytes: 1000,
                 vendor_passwd_entries: 5,
                 vendor_group_entries: 5,
+                pam_files: 27,
+                pam_tree_sha256: format!("sha256:{}", "e".repeat(64)),
             },
             external_objects,
         }

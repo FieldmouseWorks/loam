@@ -2,6 +2,46 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail, ensure};
 
+/// Validates any systemd unit name (`.service`, `.socket`, `.timer`, `.path`,
+/// `.target`, `.mount`, `.automount`, `.slice`, `.scope`, `.swap`, including
+/// template/instance `@` syntax, rejecting traversal, whitespace, and control
+/// or specifier characters).
+pub fn validate_systemd_unit_name(name: &str) -> Result<()> {
+    const VALID_SUFFIXES: &[&str] = &[
+        ".service",
+        ".socket",
+        ".timer",
+        ".path",
+        ".target",
+        ".mount",
+        ".automount",
+        ".slice",
+        ".scope",
+        ".swap",
+    ];
+    let suffix = VALID_SUFFIXES
+        .iter()
+        .find(|s| name.ends_with(*s))
+        .with_context(|| format!("unit name '{name}' has unsupported systemd unit suffix"))?;
+    let stem = &name[..name.len() - suffix.len()];
+    ensure!(!stem.is_empty(), "unit name '{name}' has empty stem");
+    ensure!(
+        !name.starts_with('.') && !name.starts_with('-') && !name.starts_with('@'),
+        "unit name '{name}' has invalid leading character"
+    );
+    ensure!(
+        name.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@' | b':'))
+            && !name.contains(".."),
+        "invalid characters in unit name '{name}'"
+    );
+    ensure!(
+        name.bytes().filter(|&b| b == b'@').count() <= 1,
+        "unit name '{name}' cannot contain multiple '@'"
+    );
+    Ok(())
+}
+
 /// Validates a managed systemd service unit name (strict `[A-Za-z0-9._-]+.service`).
 pub fn validate_unit_name(name: &str) -> Result<()> {
     ensure!(
@@ -81,6 +121,495 @@ pub fn systemd_quote_exec_arg(arg: &str) -> Result<String> {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '$' => out.push_str("$$"),
+            '%' => out.push_str("%%"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    Ok(out)
+}
+
+const FORBIDDEN_RUNTIME_DIR_ROOTS: &[&str] = &[
+    "loam",
+    "systemd",
+    "dbus",
+    "udev",
+    "lock",
+    "log",
+    "user",
+    "credentials",
+];
+
+const FORBIDDEN_RUN_SOCKET_ROOTS: &[&str] =
+    &["loam", "systemd", "dbus", "udev", "user", "credentials"];
+
+/// Returns the expected D-Bus loaded `ExecStart.argv` element corresponding to
+/// `systemd_quote_exec_arg(arg)`: systemd resolves `%%` specifiers at unit-load
+/// time, while preserving `$$` environment-variable escapes in exported argv
+/// (`dbus-execute.c`) and expanding them only at execution time (`S14`).
+pub fn systemd_expected_loaded_exec_arg(arg: &str) -> String {
+    arg.replace('$', "$$")
+}
+
+/// Validates and canonicalizes a single-line systemd `OnCalendar=` expression
+/// into the exact normalized string exported by systemd 263 over D-Bus
+/// `TimersCalendar` (`S6`, `S13`). Supports all standard `systemd.time(7)`
+/// named shorthands (`minutely`, `hourly`, `daily`, `weekly`, `monthly`,
+/// `quarterly`, `semiannually`, `semi-annually`, `yearly`, `annually`) and
+/// explicit `[<DAYS> ]<YYYY>-<MM>-<DD> <HH>:<MM>[:<SS>][ UTC]` specs.
+pub fn canonicalize_systemd_on_calendar(expr: &str) -> Result<String> {
+    ensure!(
+        !expr.is_empty() && expr.len() <= 256 && expr == expr.trim(),
+        "OnCalendar expression '{expr}' must be non-empty, <=256 bytes, without leading/trailing whitespace"
+    );
+    ensure!(
+        !expr.ends_with('\\') && !expr.bytes().any(|b| b.is_ascii_control()),
+        "OnCalendar expression '{expr}' contains control characters or line continuation"
+    );
+    if let Some(shorthand) = match expr.to_ascii_lowercase().as_str() {
+        "minutely" => Some("*-*-* *:*:00"),
+        "hourly" => Some("*-*-* *:00:00"),
+        "daily" => Some("*-*-* 00:00:00"),
+        "weekly" => Some("Mon *-*-* 00:00:00"),
+        "monthly" => Some("*-*-01 00:00:00"),
+        "quarterly" => Some("*-01,04,07,10-01 00:00:00"),
+        "semiannually" | "semi-annually" => Some("*-01,07-01 00:00:00"),
+        "yearly" | "annually" => Some("*-01-01 00:00:00"),
+        _ => None,
+    } {
+        return Ok(shorthand.to_string());
+    }
+
+    let tokens: Vec<&str> = expr.split(' ').collect();
+    ensure!(
+        !tokens.iter().any(|t| t.is_empty()),
+        "OnCalendar expression '{expr}' contains consecutive spaces"
+    );
+    let (has_utc, core) = match tokens.last().copied() {
+        Some("UTC") => (true, &tokens[..tokens.len() - 1]),
+        _ => (false, &tokens[..]),
+    };
+    let (days_opt, date_tok, time_tok) = match core {
+        [d, t] => (None, *d, *t),
+        [w, d, t] => (canonicalize_calendar_weekdays(w)?, *d, *t),
+        _ => bail!(
+            "unsupported OnCalendar expression '{expr}': expected shorthand or '[<DAYS> ]<YYYY>-<MM>-<DD> <HH>:<MM>[:<SS>][ UTC]'"
+        ),
+    };
+    let date_norm = canonicalize_calendar_date(date_tok)?;
+    let time_norm = canonicalize_calendar_time(time_tok)?;
+    let mut out = String::new();
+    if let Some(days) = days_opt {
+        out.push_str(&days);
+        out.push(' ');
+    }
+    out.push_str(&date_norm);
+    out.push(' ');
+    out.push_str(&time_norm);
+    if has_utc {
+        out.push_str(" UTC");
+    }
+    Ok(out)
+}
+
+pub fn validate_systemd_on_calendar(expr: &str) -> Result<()> {
+    canonicalize_systemd_on_calendar(expr).map(|_| ())
+}
+
+fn canonicalize_calendar_weekdays(spec: &str) -> Result<Option<String>> {
+    const NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    let mut mask = [false; 7];
+    let mut any = false;
+    for item in spec.split(',') {
+        ensure!(!item.is_empty(), "empty weekday token in '{spec}'");
+        if let Some((a, b)) = item.split_once("..") {
+            let start = parse_weekday_idx(a)?;
+            let end = parse_weekday_idx(b)?;
+            ensure!(
+                start <= end,
+                "descending weekday range '{item}' in '{spec}'"
+            );
+            for slot in &mut mask[start..=end] {
+                *slot = true;
+            }
+        } else {
+            mask[parse_weekday_idx(item)?] = true;
+        }
+        any = true;
+    }
+    ensure!(any, "empty weekday spec");
+    // Systemd 263 omits an all-week Mon..Sun weekday filter completely.
+    if mask.iter().all(|&b| b) {
+        return Ok(None);
+    }
+    // Format contiguous runs of >=3 days as `Start..End`, matching systemd 263 `calendar_spec_to_string`.
+    let mut parts = Vec::new();
+    let mut i = 0usize;
+    while i < 7 {
+        if !mask[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i + 1 < 7 && mask[i + 1] {
+            i += 1;
+        }
+        if i >= start + 2 {
+            parts.push(format!("{}..{}", NAMES[start], NAMES[i]));
+        } else {
+            for name in &NAMES[start..=i] {
+                parts.push((*name).to_string());
+            }
+        }
+        i += 1;
+    }
+    Ok(Some(parts.join(",")))
+}
+
+fn parse_weekday_idx(s: &str) -> Result<usize> {
+    match s.to_ascii_lowercase().as_str() {
+        "mon" | "monday" => Ok(0),
+        "tue" | "tuesday" => Ok(1),
+        "wed" | "wednesday" => Ok(2),
+        "thu" | "thursday" => Ok(3),
+        "fri" | "friday" => Ok(4),
+        "sat" | "saturday" => Ok(5),
+        "sun" | "sunday" => Ok(6),
+        _ => bail!("invalid weekday '{s}' in OnCalendar"),
+    }
+}
+
+fn canonicalize_calendar_date(date: &str) -> Result<String> {
+    let parts: Vec<&str> = date.split('-').collect();
+    ensure!(
+        parts.len() == 3,
+        "OnCalendar date '{date}' must have <year>-<month>-<day>"
+    );
+    let y = canonicalize_cal_field(parts[0], 1970, 9999, 4)?;
+    let m = canonicalize_cal_field(parts[1], 1, 12, 2)?;
+    let d = canonicalize_cal_field(parts[2], 1, 31, 2)?;
+    Ok(format!("{y}-{m}-{d}"))
+}
+
+fn canonicalize_calendar_time(time: &str) -> Result<String> {
+    let parts: Vec<&str> = time.split(':').collect();
+    ensure!(
+        parts.len() == 2 || parts.len() == 3,
+        "OnCalendar time '{time}' must have <HH>:<MM>[:<SS>]"
+    );
+    let h = canonicalize_cal_field(parts[0], 0, 23, 2)?;
+    let m = canonicalize_cal_field(parts[1], 0, 59, 2)?;
+    let s = if parts.len() == 3 {
+        canonicalize_cal_field(parts[2], 0, 59, 2)?
+    } else {
+        "00".to_string()
+    };
+    Ok(format!("{h}:{m}:{s}"))
+}
+
+fn canonicalize_cal_field(field: &str, min: u32, max: u32, width: usize) -> Result<String> {
+    if field == "*" {
+        return Ok("*".to_string());
+    }
+    let parts: Vec<&str> = field.split(',').collect();
+    // Single range or stepped item (e.g. `00..06`, `00/15`, `00..30/5`).
+    if parts.len() == 1 && (parts[0].contains("..") || parts[0].contains('/')) {
+        let part = parts[0];
+        let (base, step_opt) = match part.split_once('/') {
+            Some((b, st)) => {
+                ensure!(
+                    !st.is_empty() && st.bytes().all(|c| c.is_ascii_digit()),
+                    "invalid step '{st}' in '{field}'"
+                );
+                let step: u32 = st.parse().context("parsing calendar step")?;
+                ensure!(step > 0, "zero step in '{field}'");
+                (b, Some(step))
+            }
+            None => (part, None),
+        };
+        let norm_base = if let Some((a, b)) = base.split_once("..") {
+            let va = parse_cal_num(a, min, max)?;
+            let vb = parse_cal_num(b, min, max)?;
+            ensure!(va < vb, "calendar range '{base}' must satisfy start < end");
+            format!("{va:0width$}..{vb:0width$}")
+        } else {
+            let v = parse_cal_num(base, min, max)?;
+            format!("{v:0width$}")
+        };
+        return Ok(match step_opt {
+            Some(st) => format!("{norm_base}/{st}"),
+            None => norm_base,
+        });
+    }
+
+    // Comma-separated numeric values: deduplicate and sort ascending to match
+    // systemd 263 `calendar_spec_to_string` (`S13`), rejecting mixed range/step
+    // lists whose coalescing semantics could diverge.
+    let mut vals = BTreeSet::new();
+    for part in parts {
+        ensure!(
+            !part.is_empty() && !part.contains("..") && !part.contains('/'),
+            "unsupported comma-list calendar element '{part}' in '{field}'"
+        );
+        vals.insert(parse_cal_num(part, min, max)?);
+    }
+    let formatted: Vec<String> = vals.into_iter().map(|v| format!("{v:0width$}")).collect();
+    Ok(formatted.join(","))
+}
+
+fn parse_cal_num(s: &str, min: u32, max: u32) -> Result<u32> {
+    ensure!(
+        !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()),
+        "invalid calendar number '{s}'"
+    );
+    let v: u32 = s.parse().context("parsing calendar number")?;
+    ensure!(
+        (min..=max).contains(&v),
+        "calendar value {v} out of range {min}..={max}"
+    );
+    Ok(v)
+}
+
+/// Validates and parses a finite positive systemd monotonic timespan for
+/// `OnActiveSec=` into microseconds (`S6`, `S13`). Accepts space-separated
+/// positive `<N>(us|ms|s|m|h|d|w)` terms, rejecting newlines, continuations,
+/// specifiers, zero durations, and overflow.
+pub fn parse_systemd_timespan_usec(expr: &str) -> Result<u64> {
+    ensure!(
+        !expr.is_empty() && expr.len() <= 128 && expr == expr.trim(),
+        "OnActiveSec timespan '{expr}' must be non-empty, <=128 bytes, without leading/trailing whitespace"
+    );
+    ensure!(
+        !expr.ends_with('\\') && !expr.bytes().any(|b| b.is_ascii_control()),
+        "OnActiveSec timespan '{expr}' contains control characters or line continuation"
+    );
+    let mut total_usec: u64 = 0;
+    let mut terms = 0usize;
+    for token in expr.split(' ') {
+        ensure!(
+            !token.is_empty(),
+            "OnActiveSec timespan '{expr}' contains consecutive spaces"
+        );
+        let split_at = token
+            .bytes()
+            .position(|b| !b.is_ascii_digit())
+            .with_context(|| format!("OnActiveSec token '{token}' missing unit suffix"))?;
+        ensure!(
+            split_at > 0,
+            "OnActiveSec token '{token}' missing leading integer"
+        );
+        let value: u64 = token[..split_at]
+            .parse()
+            .with_context(|| format!("invalid OnActiveSec integer in '{token}'"))?;
+        let mult: u64 = match &token[split_at..] {
+            "us" => 1,
+            "ms" => 1_000,
+            "s" => 1_000_000,
+            "m" => 60 * 1_000_000,
+            "h" => 3_600 * 1_000_000,
+            "d" => 86_400 * 1_000_000,
+            "w" => 7 * 86_400 * 1_000_000,
+            other => bail!("unsupported OnActiveSec unit suffix '{other}' in '{expr}'"),
+        };
+        let part = value
+            .checked_mul(mult)
+            .context("OnActiveSec timespan overflow")?;
+        total_usec = total_usec
+            .checked_add(part)
+            .context("OnActiveSec total timespan overflow")?;
+        terms += 1;
+    }
+    ensure!(
+        terms > 0 && total_usec > 0,
+        "OnActiveSec timespan '{expr}' must be positive"
+    );
+    Ok(total_usec)
+}
+
+/// Validates strict `RuntimeDirectory=` grammar (`M2_SPEC.md` §4.2, `R3-10`):
+/// single relative token `^[a-z0-9][a-z0-9._-]*(/[a-z0-9][a-z0-9._-]*)?$`,
+/// rejecting whitespace, `:`, `%`, `$`, leading `/`, `.`, `..`, and reserved
+/// top-level roots (`loam`, `systemd`, `dbus`, `udev`, `lock`, `log`, `user`,
+/// `credentials`).
+pub fn validate_strict_runtime_directory(dir: &str) -> Result<()> {
+    ensure!(
+        !dir.is_empty() && !dir.starts_with('/') && !dir.ends_with('/'),
+        "RuntimeDirectory '{dir}' must be a non-empty relative path"
+    );
+    ensure!(
+        !dir.contains(|c: char| c.is_ascii_whitespace() || c == ':' || c == '%' || c == '$'),
+        "RuntimeDirectory '{dir}' contains forbidden separator/specifier characters"
+    );
+    let parts: Vec<&str> = dir.split('/').collect();
+    ensure!(
+        parts.len() == 1 || parts.len() == 2,
+        "RuntimeDirectory '{dir}' must have 1 or 2 path segments"
+    );
+    for seg in &parts {
+        ensure!(
+            is_valid_runtime_dir_segment(seg),
+            "RuntimeDirectory segment '{seg}' in '{dir}' violates ^[a-z0-9][a-z0-9._-]*$"
+        );
+    }
+    ensure!(
+        !FORBIDDEN_RUNTIME_DIR_ROOTS.contains(&parts[0]),
+        "RuntimeDirectory '{dir}' targets reserved runtime namespace '{}'",
+        parts[0]
+    );
+    Ok(())
+}
+
+fn is_valid_runtime_dir_segment(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    if bytes.is_empty() || seg == "." || seg == ".." {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Validates strict `ListenStream=` / `PathExists=` / runtime socket grammar
+/// (`M2_SPEC.md` §4.2, `R3-10`): canonical absolute path matching
+/// `^/run/[a-z0-9][a-z0-9._-]*(/[a-z0-9A-Za-z._-]+)+$`, rejecting `/var/run*`,
+/// `..`, `.`, `//`, `%`, `$`, whitespace, and reserved `/run` namespaces.
+pub fn validate_strict_runtime_socket_or_path(path: &str) -> Result<()> {
+    ensure!(
+        !path.contains(|c: char| c.is_ascii_whitespace()
+            || c.is_ascii_control()
+            || c == '%'
+            || c == '$'),
+        "runtime path '{path}' contains forbidden whitespace, control, or specifier characters"
+    );
+    let Some(rest) = path.strip_prefix("/run/") else {
+        bail!(
+            "runtime socket/path '{path}' must reside strictly under /run/<namespace>/<name> (never /var/run)"
+        );
+    };
+    ensure!(
+        !rest.contains("//") && !rest.ends_with('/'),
+        "runtime path '{path}' must be normalized without '//' or trailing '/'"
+    );
+    let parts: Vec<&str> = rest.split('/').collect();
+    ensure!(
+        parts.len() >= 2,
+        "runtime path '{path}' must include a managed subdirectory under /run/<ns>/<file>"
+    );
+    ensure!(
+        is_valid_runtime_dir_segment(parts[0]),
+        "runtime path '{path}' top-level dir '{}' violates ^[a-z0-9][a-z0-9._-]*$",
+        parts[0]
+    );
+    ensure!(
+        !FORBIDDEN_RUN_SOCKET_ROOTS.contains(&parts[0]),
+        "runtime path '{path}' targets reserved /run/{} namespace",
+        parts[0]
+    );
+    for seg in &parts[1..] {
+        ensure!(
+            !seg.is_empty()
+                && *seg != "."
+                && *seg != ".."
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+            "runtime path '{path}' has invalid segment '{seg}'"
+        );
+    }
+    Ok(())
+}
+
+/// Validates a live-managed `/etc` relative path (`etc_rel_path`, without
+/// leading `/etc/`) per `CANON.md` §5 and `M2_SPEC.md` §4.2 & §5.1 (`S4`, `R3-10`).
+pub fn validate_live_etc_rel_path(rel: &str) -> Result<()> {
+    ensure!(
+        !rel.is_empty() && !rel.starts_with('/') && !rel.ends_with('/') && !rel.contains("//"),
+        "live /etc relative path '{rel}' must be a normalized non-empty relative path"
+    );
+    let segments: Vec<&str> = rel.split('/').collect();
+    for seg in &segments {
+        ensure!(
+            !seg.is_empty()
+                && *seg != "."
+                && *seg != ".."
+                && !seg.contains('\0')
+                && !seg.chars().any(|c| c.is_ascii_control()),
+            "unsafe segment '{seg}' in live /etc path '{rel}'"
+        );
+    }
+    let first = segments[0];
+    if matches!(
+        first,
+        ".loam-etc-trash"
+            | "passwd"
+            | "group"
+            | "shadow"
+            | "gshadow"
+            | "subuid"
+            | "subgid"
+            | "nsswitch.conf"
+            | "fstab"
+            | "crypttab"
+            | "machine-id"
+            | "ld.so.cache"
+            | "ld.so.conf"
+            | "ld.so.conf.d"
+            | "ld.so.preload"
+            | "udev"
+            | "modprobe.d"
+            | "modules-load.d"
+            | "sysctl.conf"
+            | "sysctl.d"
+            | "tmpfiles.d"
+            | "sysusers.d"
+            | "binfmt.d"
+            | "pam.d"
+            | "security"
+            | "ssl"
+            | "ca-certificates"
+            | "hostname"
+            | "os-release"
+            | "localtime"
+            | "adjtime"
+    ) {
+        bail!("live /etc path '{rel}' targets boot-critical or reserved path '{first}'");
+    }
+    if first == "systemd" {
+        ensure!(
+            segments.len() == 3 && segments[1] == "user.conf.d" && segments[2].ends_with(".conf"),
+            "live /etc/systemd path '{rel}' is prohibited (only /etc/systemd/user.conf.d/*.conf is allowed in M2)"
+        );
+    }
+    Ok(())
+}
+
+/// Quotes a `KEY=VALUE` assignment for systemd `Environment=` per
+/// `systemd.exec(5)`: wraps in double quotes, escapes `\` and `"`, doubles `%`
+/// (`%%`) to prevent specifier expansion, and rejects ASCII control characters.
+pub fn systemd_quote_env_assignment(key: &str, value: &str) -> Result<String> {
+    ensure!(
+        !key.is_empty()
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'),
+        "invalid systemd Environment key '{key}'"
+    );
+    ensure!(
+        !value.bytes().any(|b| b.is_ascii_control()),
+        "systemd Environment value for '{key}' must not contain control characters"
+    );
+    let mut out = String::with_capacity(key.len() + value.len() + 4);
+    out.push('"');
+    out.push_str(key);
+    out.push('=');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
             '%' => out.push_str("%%"),
             other => out.push(other),
         }
@@ -202,6 +731,46 @@ mod tests {
             systemd_quote_exec_arg("hello world \"100%\" $HOME \\x").unwrap(),
             "\"hello world \\\"100%%\\\" $$HOME \\\\x\""
         );
+        assert_eq!(
+            systemd_expected_loaded_exec_arg("price=$100%"),
+            "price=$$100%"
+        );
+        assert_eq!(parse_systemd_timespan_usec("1m 30s").unwrap(), 90_000_000);
+        assert_eq!(parse_systemd_timespan_usec("500ms").unwrap(), 500_000);
+        assert!(parse_systemd_timespan_usec("1s\nExecStart=/bin/sh").is_err());
+        assert!(parse_systemd_timespan_usec("1s \\").is_err());
+        assert_eq!(
+            canonicalize_systemd_on_calendar("daily").unwrap(),
+            "*-*-* 00:00:00"
+        );
+        assert_eq!(
+            canonicalize_systemd_on_calendar("weekly").unwrap(),
+            "Mon *-*-* 00:00:00"
+        );
+        assert_eq!(
+            canonicalize_systemd_on_calendar("Fri,Mon *-*-* 08:00").unwrap(),
+            "Mon,Fri *-*-* 08:00:00"
+        );
+        assert_eq!(
+            canonicalize_systemd_on_calendar("*-*-* *:0/15:00").unwrap(),
+            "*-*-* *:00/15:00"
+        );
+        assert_eq!(
+            canonicalize_systemd_on_calendar("Mon..Fri *-*-* 08:00:00 UTC").unwrap(),
+            "Mon..Fri *-*-* 08:00:00 UTC"
+        );
+        assert_eq!(
+            canonicalize_systemd_on_calendar("Mon..Sun *-*-* 00:00").unwrap(),
+            "*-*-* 00:00:00"
+        );
+        assert_eq!(
+            canonicalize_systemd_on_calendar("*-*-* 9,3,9:0").unwrap(),
+            "*-*-* 03,09:00:00"
+        );
+        assert!(canonicalize_systemd_on_calendar("*-*-* 01..03,05:00:00").is_err());
+        assert!(validate_systemd_on_calendar("*-*-* 02:00:00").is_ok());
+        assert!(validate_systemd_on_calendar("daily\n[Service]").is_err());
+        assert!(validate_systemd_on_calendar("daily \\").is_err());
         assert!(systemd_quote_exec_arg("line1\nExecStartPost=/bin/evil").is_err());
         assert!(validate_service_message("hello with spaces & quotes!").is_ok());
         assert!(validate_service_message("bad\ninjection").is_err());

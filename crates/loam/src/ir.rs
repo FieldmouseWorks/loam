@@ -1,7 +1,12 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use loam_core::app_ref::AppRef;
 pub use loam_core::state_contract::StateContractSpec;
+use loam_core::units_manifest::{
+    ManagedRestartPolicy, ManagedServiceType, ManagedUnitEntry, ManagedUnitExec, ManagedUnitKind,
+};
+use loam_core::vendor_units::{VendorUnitsBaseline, VendorUnitsIndex};
 use serde::{Deserialize, Serialize};
 
 use crate::diag::{SourceMap, Span};
@@ -13,6 +18,7 @@ use crate::schema::{AppSpec, HostManifest};
 pub struct HostFacts<'a> {
     pub manifest: &'a HostManifest,
     pub source_map: &'a SourceMap,
+    pub fixture_dir: &'a Path,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -60,6 +66,32 @@ pub enum UnitExec {
     Static { program: String, args: Vec<String> },
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitRelations {
+    #[serde(default)]
+    pub wanted_by: Vec<String>,
+    #[serde(default)]
+    pub required_by: Vec<String>,
+    #[serde(default)]
+    pub after: Vec<String>,
+    #[serde(default)]
+    pub before: Vec<String>,
+    #[serde(default)]
+    pub wants: Vec<String>,
+    #[serde(default)]
+    pub requires: Vec<String>,
+    #[serde(default)]
+    pub requisite: Vec<String>,
+    #[serde(default)]
+    pub part_of: Vec<String>,
+    #[serde(default)]
+    pub binds_to: Vec<String>,
+    #[serde(default)]
+    pub conflicts: Vec<String>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnitSpec {
     pub name: String,
@@ -77,6 +109,65 @@ pub struct UnitSpec {
     pub is_runner: bool,
     pub socket: Option<String>,
     pub message: Option<String>,
+    #[serde(default)]
+    pub relations: Box<UnitRelations>,
+}
+
+impl UnitSpec {
+    /// Projects this compiler IR unit into the shared canonical
+    /// [`ManagedUnitEntry`] consumed by `loam-generator` and `loam-switch`.
+    pub fn to_managed_unit_entry(&self) -> ManagedUnitEntry {
+        let exec = match &self.exec {
+            UnitExec::AppRef { app_ref, args } => ManagedUnitExec::AppRef {
+                app_ref: app_ref.clone(),
+                args: args.clone(),
+            },
+            UnitExec::Static { program, args } => ManagedUnitExec::Static {
+                binary: program.clone(),
+                args: args.clone(),
+            },
+        };
+        ManagedUnitEntry {
+            name: self.name.clone(),
+            kind: ManagedUnitKind::Service,
+            description: self.description.clone(),
+            service_type: Some(match self.kind {
+                UnitKind::Simple => ManagedServiceType::Simple,
+                UnitKind::Oneshot => ManagedServiceType::Oneshot,
+            }),
+            restart_policy: match self.restart_policy {
+                RestartPolicy::RestartOnChange => ManagedRestartPolicy::RestartOnChange,
+                RestartPolicy::NeverRestartLive => ManagedRestartPolicy::NeverRestartLive,
+            },
+            inert: self.inert,
+            exec: Some(exec),
+            exec_stop: None,
+            user: self.user.clone(),
+            runtime_directory: self.runtime_directory.clone(),
+            environment: BTreeMap::new(),
+            timeout_stop_secs: self.timeout_stop_secs,
+            timeout_abort_secs: self.timeout_abort_secs,
+            timeout_start_secs: self.timeout_start_secs,
+            remain_after_exit: self.remain_after_exit,
+            wanted_by: self.relations.wanted_by.clone(),
+            required_by: self.relations.required_by.clone(),
+            after: self.relations.after.clone(),
+            before: self.relations.before.clone(),
+            wants: self.relations.wants.clone(),
+            requires: self.relations.requires.clone(),
+            requisite: self.relations.requisite.clone(),
+            part_of: self.relations.part_of.clone(),
+            binds_to: self.relations.binds_to.clone(),
+            conflicts: self.relations.conflicts.clone(),
+            socket_listen_stream: None,
+            timer_on_calendar: None,
+            timer_on_active_sec: None,
+            timer_persistent: false,
+            path_exists: None,
+            activation_sources: Vec::new(),
+            aliases: self.relations.aliases.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,6 +379,8 @@ pub struct LinkedHost {
     pub base_distribution: String,
     pub base_kernel_package: String,
     pub base_vendor_units_baseline: String,
+    pub vendor_units_baseline: VendorUnitsBaseline,
+    pub vendor_units_index: VendorUnitsIndex,
     pub base_packages: Vec<String>,
     pub confirm_seconds: u64,
     pub apps: BTreeMap<String, AppSpec>,

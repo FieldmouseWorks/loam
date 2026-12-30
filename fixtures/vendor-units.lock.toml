@@ -3,6 +3,34 @@
 format = 1
 snapshot_date = "2026-12-28"
 
+# Reviewed vendor units & targets that candidate managed units may reference in
+# activation/dependency edges (`Wants=`, `Requires=`, `Requisite=`, `BindsTo=`,
+# `PartOf=`, `WantedBy=`, `RequiredBy=`). Any other vendor unit edge is rejected
+# at compile, generate, and boot-verify time (`I3`, `R3-11`).
+allowed_vendor_edges = [
+  "basic.target",
+  "dbus.service",
+  "local-fs.target",
+  "multi-user.target",
+  "network-online.target",
+  "network.target",
+  "paths.target",
+  "sockets.target",
+  "sysinit.target",
+  "systemd-journald.service",
+  "timers.target",
+]
+
+# Reviewed entries produced by vendor systemd generators in shared generator
+# output directories (`/run/systemd/generator{,.early,.late}`).
+[generator_allowlist.early]
+
+[generator_allowlist.normal]
+"getty.target.wants/serial-getty@ttyS0.service" = "/usr/lib/systemd/system/serial-getty@.service"
+"local-fs.target.wants/systemd-remount-fs.service" = "/usr/lib/systemd/system/systemd-remount-fs.service"
+
+[generator_allowlist.late]
+
 [files]
 "archlinux-keyring-wkd-sync.service" = "399890c9ad32dfa65e4b4c18c6dc3e46240403b86a8255e3a1ed5ccd07f96109"
 "archlinux-keyring-wkd-sync.timer" = "b8840122040d6e12e780b5b625eb83b3f7cd2448a0296edaa40c3149c9aa4aab"

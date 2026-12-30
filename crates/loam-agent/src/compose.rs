@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -17,6 +17,10 @@ use loam_core::app_ref::validate_confined_rel_path;
 use loam_core::jcs::to_jcs_bytes;
 use loam_core::rpc::{AgentFinalizeSummary, LockedPkgSpec, ProductExternalObjectAnchor};
 use loam_core::seed::sha256_hex;
+use loam_core::units_manifest::{
+    STATIC_BOOT_VERIFY_SERVICE_TEXT, STATIC_REVERT_ESCALATE_SERVICE_TEXT,
+    STATIC_REVERT_SERVICE_TEXT,
+};
 use loam_core::vendor_units::VendorUnitsBaseline;
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, Timespec, Timestamps, openat, utimensat};
 use rustix::mount::{MountFlags, UnmountFlags, mount, mount_remount, unmount};
@@ -24,6 +28,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::finalize::{copy_tree, finalize_arch_base};
 use crate::pacman::install_locked_base;
+
+const DETERMINISTIC_CARGO_RUSTFLAGS: &str = "--remap-path-prefix=/mnt/loam-build/src=/loam-src --remap-path-prefix=/mnt/loam-build/cargo-home=/loam-cargo";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -124,28 +130,46 @@ fn build_all_products(
 
     let mut pacman_invocations = 0u64;
     let mut cargo_invocations = 0u64;
-    install_locked_base(
+    let finalize = assemble_and_finalize_base_usr(
         &base_root,
-        &in_dir.join("locked-arch"),
-        &req.packages,
+        in_dir,
+        cargo_home_ro,
+        work,
+        &req.expected_kernel_release,
+        &req.rust_toolchain,
         &req.keyring_filename,
+        &req.packages,
+        vendor_baseline,
         &mut pacman_invocations,
+        &mut cargo_invocations,
     )?;
 
-    let (m1_probe_bin, elf_interp, elf_needed, verneed_count) = build_and_verify_m1_probe_in_base(
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .context("creating tokio runtime for composefs ingestion")?;
+
+    // S12: Ingest and freeze the finalized base /usr BEFORE compiling app code,
+    // and bind-mount base/usr read-only during app compilation so Cargo build
+    // scripts can never mutate trusted /usr contents.
+    let base_usr = base_root.join("usr");
+    let base_digest = rt.block_on(ingest_dir_to_repo(&repo, &base_usr))?;
+    mount(&base_usr, &base_usr, "", MountFlags::BIND, None)
+        .context("bind-mounting finalized base/usr before app build")?;
+    mount_remount(&base_usr, MountFlags::BIND | MountFlags::RDONLY, "")
+        .context("remounting finalized base/usr read-only before app build")?;
+    let probe_res = build_and_verify_m1_probe_in_base(
         &req.rust_toolchain,
         in_dir,
         cargo_home_ro,
         &base_root,
         work,
         &mut cargo_invocations,
-    )?;
-
-    let finalize = finalize_arch_base(&base_root, &req.expected_kernel_release, vendor_baseline)?;
-
-    // Normalize all finalized base/usr timestamps to epoch-0 so wall-clock
-    // build times never leak into base.erofs_verity_digest (I1).
-    normalize_epoch0_tree(&base_root.join("usr"))?;
+    );
+    let umount_usr = unmount(&base_usr, UnmountFlags::DETACH);
+    let (m1_probe_bin, elf_interp, elf_needed, verneed_count) = probe_res?;
+    umount_usr.context("unmounting read-only base/usr after app build")?;
 
     let app_root_rel = validate_confined_rel_path(&req.app_name, "app_name")?;
     let app_bin_rel = validate_confined_rel_path(&req.app_binary_rel, "app_binary_rel")?;
@@ -161,20 +185,13 @@ fn build_all_products(
     normalize_dir_modes_0755(&config_root)?;
     normalize_epoch0_tree(&config_root)?;
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .context("creating tokio runtime for composefs ingestion")?;
-
-    let base_digest = rt.block_on(ingest_dir_to_repo(&repo, &base_root.join("usr")))?;
     let apps_digest = rt.block_on(ingest_dir_to_repo(&repo, &apps_root))?;
     let config_digest = rt.block_on(ingest_dir_to_repo(&repo, &config_root))?;
 
     let app_rel_str = format!("{}/{}", app_root_rel.display(), app_bin_rel.display());
     let external_objects = collect_external_object_anchors(
         &repo_path,
-        &base_root.join("usr"),
+        &base_usr,
         &apps_root,
         &config_root,
         &app_rel_str,
@@ -395,6 +412,138 @@ pub(crate) fn ensure_unpacked_rust_toolchain(
     Ok(())
 }
 
+/// Unified cold + warm `base` assembly & trusted-binary installation routine
+/// (`M2_SPEC.md` §4.1):
+/// 1. Install locked Arch packages,
+/// 2. Run `finalize_arch_base` FIRST over the pure Arch rootfs (vendor-units
+///    baseline, `/usr/local/lib/systemd/*` absence, zero reserved binaries,
+///    `/usr/share/loam/vendor-units-names.json`, retained PAM closure),
+/// 3. Compile `loam-switch` and `loam-generator` inside target `base` chroot
+///    with deterministic flags and verify full ELF/ldd/VERNEED ABI on both,
+/// 4. Install trusted binaries + static recovery/boot-verify units into `usr/`,
+/// 5. Normalize all `usr/` timestamps to epoch-0 (`I1`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assemble_and_finalize_base_usr(
+    base_root: &Path,
+    in_dir: &Path,
+    cargo_home_ro: &Path,
+    work: &Path,
+    expected_kernel_release: &str,
+    rust_toolchain: &str,
+    keyring_filename: &str,
+    packages: &[LockedPkgSpec],
+    vendor_baseline: &VendorUnitsBaseline,
+    pacman_invocations: &mut u64,
+    cargo_invocations: &mut u64,
+) -> Result<AgentFinalizeSummary> {
+    install_locked_base(
+        base_root,
+        &in_dir.join("locked-arch"),
+        packages,
+        keyring_filename,
+        pacman_invocations,
+    )?;
+    let finalize = finalize_arch_base(base_root, expected_kernel_release, vendor_baseline)?;
+
+    let tc_dir = work.join("toolchain");
+    let unpack_dir = work.join("tc-unpack");
+    ensure_unpacked_rust_toolchain(
+        rust_toolchain,
+        &in_dir.join("locked-rustup"),
+        &tc_dir,
+        &unpack_dir,
+    )?;
+
+    let ch_dir = work.join("base-cargo-home");
+    let target_dir = work.join("target-base-bins");
+    let _ = fs::remove_dir_all(&ch_dir);
+    let _ = fs::remove_dir_all(&target_dir);
+    fs::create_dir_all(ch_dir.join("registry/src"))?;
+    fs::create_dir_all(ch_dir.join("registry/cache"))?;
+    fs::create_dir_all(&target_dir)?;
+    copy_tree(
+        &cargo_home_ro.join("registry/index"),
+        &ch_dir.join("registry/index"),
+    )
+    .context("staging writable cargo registry index for trusted base binaries")?;
+
+    let mnt_base = base_root.join("mnt/loam-build");
+    let cache_reg = cargo_home_ro.join("registry/cache");
+    let ws_src = in_dir.join("workspace");
+    let sub_mounts = [
+        ("tc", tc_dir.as_path(), true),
+        ("cargo-home", ch_dir.as_path(), false),
+        ("cargo-home/registry/cache", cache_reg.as_path(), true),
+        ("src", ws_src.as_path(), true),
+        ("target", target_dir.as_path(), false),
+    ];
+    let build_res = run_chroot_cargo_build_packages(
+        base_root,
+        &mnt_base,
+        &sub_mounts,
+        &["loam-switch", "loam-generator"],
+        &[
+            "/mnt/loam-build/target/release/loam-switch",
+            "/mnt/loam-build/target/release/loam-generator",
+        ],
+        cargo_invocations,
+    );
+    let _ = fs::remove_dir_all(&mnt_base);
+    build_res?;
+
+    install_trusted_base_binaries_and_units(base_root, &target_dir)?;
+    let _ = fs::remove_dir_all(&ch_dir);
+    let _ = fs::remove_dir_all(&target_dir);
+
+    // Normalize all finalized base/usr timestamps to epoch-0 so wall-clock
+    // build times never leak into base.erofs_verity_digest (I1).
+    normalize_epoch0_tree(&base_root.join("usr"))?;
+    Ok(finalize)
+}
+
+fn install_trusted_base_binaries_and_units(base_root: &Path, target_dir: &Path) -> Result<()> {
+    let switch_src = target_dir.join("release/loam-switch");
+    let gen_src = target_dir.join("release/loam-generator");
+    ensure!(switch_src.is_file(), "built loam-switch missing");
+    ensure!(gen_src.is_file(), "built loam-generator missing");
+
+    let switch_dst = base_root.join("usr/bin/loam-switch");
+    fs::copy(&switch_src, &switch_dst).context("installing /usr/bin/loam-switch")?;
+    fs::set_permissions(&switch_dst, fs::Permissions::from_mode(0o755))?;
+
+    let gen_dir = base_root.join("usr/lib/systemd/system-generators");
+    fs::create_dir_all(&gen_dir)?;
+    fs::set_permissions(&gen_dir, fs::Permissions::from_mode(0o755))?;
+    let gen_dst = gen_dir.join("loam-generator");
+    fs::copy(&gen_src, &gen_dst)
+        .context("installing /usr/lib/systemd/system-generators/loam-generator")?;
+    fs::set_permissions(&gen_dst, fs::Permissions::from_mode(0o755))?;
+
+    let sys_dir = base_root.join("usr/lib/systemd/system");
+    for (name, body) in [
+        ("loam-revert@.service", STATIC_REVERT_SERVICE_TEXT),
+        (
+            "loam-revert-escalate@.service",
+            STATIC_REVERT_ESCALATE_SERVICE_TEXT,
+        ),
+        ("loam-boot-verify.service", STATIC_BOOT_VERIFY_SERVICE_TEXT),
+    ] {
+        let dst = sys_dir.join(name);
+        fs::write(&dst, body.as_bytes()).with_context(|| format!("installing {name}"))?;
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o644))?;
+    }
+
+    let req_dir = sys_dir.join("multi-user.target.requires");
+    fs::create_dir_all(&req_dir)?;
+    fs::set_permissions(&req_dir, fs::Permissions::from_mode(0o755))?;
+    symlink(
+        "../loam-boot-verify.service",
+        req_dir.join("loam-boot-verify.service"),
+    )
+    .context("wiring multi-user.target.requires/loam-boot-verify.service")?;
+    Ok(())
+}
+
 fn build_and_verify_m1_probe_in_base(
     rust_toolchain: &str,
     in_dir: &Path,
@@ -452,6 +601,25 @@ pub(crate) fn run_chroot_cargo_build(
     sub_mounts: &[(&str, &Path, bool)],
     cargo_invocations: &mut u64,
 ) -> Result<(String, Vec<String>, usize)> {
+    let mut results = run_chroot_cargo_build_packages(
+        base_root,
+        mnt_base,
+        sub_mounts,
+        &["m1-probe-svc"],
+        &["/mnt/loam-build/target/release/m1-probe-svc"],
+        cargo_invocations,
+    )?;
+    results.pop().context("missing ABI result for m1-probe-svc")
+}
+
+pub(crate) fn run_chroot_cargo_build_packages(
+    base_root: &Path,
+    mnt_base: &Path,
+    sub_mounts: &[(&str, &Path, bool)],
+    packages: &[&str],
+    verify_bins: &[&str],
+    cargo_invocations: &mut u64,
+) -> Result<Vec<(String, Vec<String>, usize)>> {
     let mut mounted: Vec<PathBuf> = Vec::new();
     let mount_res: Result<()> = (|| {
         for (src, rel, fstype, flags) in [
@@ -499,35 +667,44 @@ pub(crate) fn run_chroot_cargo_build(
 
     let build_res = mount_res.and_then(|()| {
         *cargo_invocations += 1;
-        let out = Command::new("/usr/bin/chroot")
-            .arg(base_root)
-            .args([
-                "/usr/bin/env",
-                "-i",
-                "PATH=/mnt/loam-build/tc/bin:/usr/bin",
-                "CARGO_HOME=/mnt/loam-build/cargo-home",
-                "CARGO_TARGET_DIR=/mnt/loam-build/target",
-                "TMPDIR=/tmp",
-                "/mnt/loam-build/tc/bin/cargo",
-                "build",
-                "--release",
-                "--frozen",
-                "--offline",
-                "--manifest-path",
-                "/mnt/loam-build/src/Cargo.toml",
-                "-p",
-                "m1-probe-svc",
-            ])
+        let mut cmd = Command::new("/usr/bin/chroot");
+        cmd.arg(base_root).args([
+            "/usr/bin/env",
+            "-i",
+            "PATH=/mnt/loam-build/tc/bin:/usr/bin",
+            "CARGO_HOME=/mnt/loam-build/cargo-home",
+            "CARGO_TARGET_DIR=/mnt/loam-build/target",
+            "CARGO_INCREMENTAL=0",
+            &format!("RUSTFLAGS={DETERMINISTIC_CARGO_RUSTFLAGS}"),
+            "TMPDIR=/tmp",
+            "/mnt/loam-build/tc/bin/cargo",
+            "build",
+            "--release",
+            "--locked",
+            "--frozen",
+            "--offline",
+            "--manifest-path",
+            "/mnt/loam-build/src/Cargo.toml",
+        ]);
+        for pkg in packages {
+            cmd.args(["-p", pkg]);
+        }
+        let out = cmd
             .output()
-            .context("running chroot cargo build for m1-probe-svc")?;
+            .with_context(|| format!("running chroot cargo build for {:?}", packages))?;
         ensure!(
             out.status.success(),
-            "chroot cargo build failed ({}):\nstdout: {}\nstderr: {}",
+            "chroot cargo build for {:?} failed ({}):\nstdout: {}\nstderr: {}",
+            packages,
             out.status,
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        verify_elf_abi_in_base(base_root, "/mnt/loam-build/target/release/m1-probe-svc")
+        let mut abi_results = Vec::with_capacity(verify_bins.len());
+        for bin in verify_bins {
+            abi_results.push(verify_elf_abi_in_base(base_root, bin)?);
+        }
+        Ok(abi_results)
     });
 
     for dst in mounted.into_iter().rev() {

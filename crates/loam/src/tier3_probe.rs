@@ -58,6 +58,14 @@ pub struct Tier3HappyReport {
     #[serde(default)]
     pub e1_no_nix_store: bool,
     #[serde(default)]
+    pub boot_verify_ok: bool,
+    #[serde(default)]
+    pub generator_fragment_ok: bool,
+    #[serde(default)]
+    pub etc_managed_symlinks_ok: bool,
+    #[serde(default)]
+    pub pam_user_manager_ok: bool,
+    #[serde(default)]
     pub failed_step: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
@@ -119,6 +127,10 @@ pub fn evaluate_happy_tier3(report: &Tier3HappyReport, exp: &Tier3HappyExpectati
         && report.e1_run_output.as_deref() == Some("E1_NATIVE_RUST_OK")
         && report.e1_elf_interp.as_deref() == Some("/lib64/ld-linux-x86-64.so.2")
         && report.e1_no_nix_store
+        && report.boot_verify_ok
+        && report.generator_fragment_ok
+        && report.etc_managed_symlinks_ok
+        && report.pam_user_manager_ok
 }
 
 pub fn evaluate_tier3_rejection(
@@ -253,13 +265,37 @@ RUNNERS_COUNT="$(grep -o '"[^"]*\.service"' /etc/loam/boot.json | wc -l || true)
 grep -Fq "\"unit\":\"${LOAM_PROBE_UNIT}\"" /etc/loam/health.d/m1-probe.json
 grep -Fq "\"socket\":\"${LOAM_PROBE_SOCKET}\"" /etc/loam/health.d/m1-probe.json
 [ -s /etc/loam/state-contracts.json ]
-grep -Fq 'TimeoutAbortSec=' "/etc/systemd/system/${LOAM_PROBE_UNIT}"
+
+STEP="check_generator_and_boot_verify"
+[ -z "$(ls -A /etc/systemd/system)" ]
+systemctl is-active --quiet loam-boot-verify.service
+[ -s /run/loam/boot-verify-result.json ]
+grep -Fq '"ok":true' /run/loam/boot-verify-result.json
+FRAG_PATH="$(systemctl show -p FragmentPath --value "$LOAM_PROBE_UNIT")"
+[ "$FRAG_PATH" = "/run/systemd/generator/${LOAM_PROBE_UNIT}" ]
+grep -Fq 'TimeoutStopSec=' "$FRAG_PATH"
+grep -Fq 'TimeoutAbortSec=' "$FRAG_PATH"
+EFF_STOP="$(systemctl show -p TimeoutStopUSec --value "$LOAM_PROBE_UNIT")"
+EFF_ABORT="$(systemctl show -p TimeoutAbortUSec --value "$LOAM_PROBE_UNIT")"
+[ -n "$EFF_STOP" ] && [ "$EFF_STOP" != "infinity" ]
+[ -n "$EFF_ABORT" ] && [ "$EFF_ABORT" != "infinity" ]
+[ -s /run/loam/etc-state/managed-etc.json ]
+[ -L /etc/loam/boot.json ]
+[ "$(readlink /etc/loam/boot.json)" = "/run/loam/current/config/boot.json" ]
+
+STEP="check_pam_user_manager"
+IFS=$'\t' read -r E1_UID_EXP E1_GID_EXP E1_HOME_EXP < /run/loam/e1-account.tsv
+[ -n "$E1_UID_EXP" ] && [ -n "$E1_GID_EXP" ] && [ -n "$E1_HOME_EXP" ]
+systemctl start "user@${E1_UID_EXP}.service"
+systemctl is-active --quiet "user@${E1_UID_EXP}.service"
+[ -S "/run/user/${E1_UID_EXP}/systemd/private" ]
+setpriv --reuid="$E1_UID_EXP" --regid="$E1_GID_EXP" --clear-groups -- \
+  env HOME="$E1_HOME_EXP" XDG_RUNTIME_DIR="/run/user/${E1_UID_EXP}" \
+  systemd-run --user --wait true
 
 STEP="e1_offline_rustup"
 E1_TOOLCHAIN="$(tr -d '\r\n' </run/loam/e1-toolchain.txt)"
 [ -n "$E1_TOOLCHAIN" ]
-IFS=$'\t' read -r E1_UID_EXP E1_GID_EXP E1_HOME_EXP < /run/loam/e1-account.tsv
-[ -n "$E1_UID_EXP" ] && [ -n "$E1_GID_EXP" ] && [ -n "$E1_HOME_EXP" ]
 mkdir -p /tmp/dev-e1
 chown "${E1_UID_EXP}:${E1_GID_EXP}" /tmp/dev-e1
 E1_TOOLCHAIN="$E1_TOOLCHAIN" E1_UID_EXP="$E1_UID_EXP" E1_HOME_EXP="$E1_HOME_EXP" \
@@ -312,7 +348,7 @@ if [ -e /nix/store ] || [ -e /run/current-system ]; then
 fi
 
 trap - EXIT
-printf '\nLOAM_REPORT_BEGIN\n{"ok":true,"mode":"tier3-boot","kernel_release":"%s","pid1_comm":"%s","base_mount_ok":true,"apps_mount_ok":true,"config_mount_ok":true,"current_links_ok":true,"probe_service_active":true,"probe_exec_confined":true,"probe_main_pid":%s,"probe_message":%s,"boot_json_runners":%s,"boot_json":%s,"health_probe_ok":true,"ca_bundle_ok":true,"ld_so_cache_ok":true,"accounts_ok":true,"verified_accounts_count":%s,"machine_id_ok":true,"machine_id":"%s","e1_uid":%s,"e1_run_output":"%s","e1_elf_interp":"%s","e1_no_nix_store":%s}\nLOAM_REPORT_END\n' \
+printf '\nLOAM_REPORT_BEGIN\n{"ok":true,"mode":"tier3-boot","kernel_release":"%s","pid1_comm":"%s","base_mount_ok":true,"apps_mount_ok":true,"config_mount_ok":true,"current_links_ok":true,"probe_service_active":true,"probe_exec_confined":true,"probe_main_pid":%s,"probe_message":%s,"boot_json_runners":%s,"boot_json":%s,"health_probe_ok":true,"ca_bundle_ok":true,"ld_so_cache_ok":true,"accounts_ok":true,"verified_accounts_count":%s,"machine_id_ok":true,"machine_id":"%s","e1_uid":%s,"e1_run_output":"%s","e1_elf_interp":"%s","e1_no_nix_store":%s,"boot_verify_ok":true,"generator_fragment_ok":true,"etc_managed_symlinks_ok":true,"pam_user_manager_ok":true}\nLOAM_REPORT_END\n' \
   "$KREL" "$PID1_COMM" "$MAIN_PID" "$PROBE_MSG_JSON" "$RUNNERS_COUNT" "$BOOT_JSON_RAW" "$VERIFIED_ACCOUNTS" "$ACTUAL_MACHINE_ID" "$E1_UID" "$E1_OUT" "$E1_INTERP" "$NO_NIX"
 "#;
 
@@ -354,6 +390,10 @@ mod tests {
             e1_run_output: Some("E1_NATIVE_RUST_OK".into()),
             e1_elf_interp: Some("/lib64/ld-linux-x86-64.so.2".into()),
             e1_no_nix_store: true,
+            boot_verify_ok: true,
+            generator_fragment_ok: true,
+            etc_managed_symlinks_ok: true,
+            pam_user_manager_ok: true,
             failed_step: None,
             error: None,
         };

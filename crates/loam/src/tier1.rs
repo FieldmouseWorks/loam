@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -6,7 +6,8 @@ use serde::Serialize;
 use crate::diag::{Diagnostic, Span};
 use crate::ir::{Capability, Contribution, HostFacts, OwnedCapability};
 use crate::linker::{
-    compile_manifest_str, compile_manifest_with_order, decode_and_declare, link_contributions,
+    compile_manifest_str_in_dir, compile_manifest_with_order_in_dir, decode_and_declare_in_dir,
+    link_contributions, manifest_fixture_dir,
 };
 use crate::registry::STATIC_MODULES;
 use crate::render::{render_config, render_config_erofs};
@@ -14,6 +15,13 @@ use crate::tier1_e6::{
     run_e6_decoder_cases, run_e6_ir_cases, run_e6_linker_cases, run_e6_postlink_cases,
 };
 use crate::tier1_plan::run_classifier_cases;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Tier1Manifest<'a> {
+    pub file: &'a str,
+    pub src: &'a str,
+    pub dir: &'a Path,
+}
 
 pub const EXPECTED_SIX_RUNNERS: &[&str] = &[
     "career-actions-runner.service",
@@ -46,19 +54,21 @@ pub fn run_tier1_compiler_suite(manifest_path: &Path) -> Result<Tier1SuiteReport
     let manifest_file = manifest_path.display().to_string();
     let manifest_src = std::fs::read_to_string(manifest_path)
         .with_context(|| format!("reading manifest {}", manifest_path.display()))?;
-    let manifest_dir = match manifest_path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => PathBuf::from("."),
+    let manifest_dir = manifest_fixture_dir(manifest_path);
+    let m = Tier1Manifest {
+        file: &manifest_file,
+        src: &manifest_src,
+        dir: &manifest_dir,
     };
 
     let mut cases = Vec::new();
-    run_e4_cases(&manifest_file, &manifest_src, &mut cases);
-    run_e5_cases(&manifest_file, &manifest_src, &mut cases);
+    run_e4_cases(m, &mut cases);
+    run_e5_cases(m, &mut cases);
     run_e6_decoder_cases(&manifest_dir, &mut cases);
-    run_e6_ir_cases(&manifest_file, &manifest_src, &mut cases);
-    run_e6_linker_cases(&manifest_file, &manifest_src, &mut cases);
-    run_e6_postlink_cases(&manifest_file, &manifest_src, &manifest_dir, &mut cases);
-    run_classifier_cases(&manifest_file, &manifest_src, &mut cases);
+    run_e6_ir_cases(m, &mut cases);
+    run_e6_linker_cases(m, &mut cases);
+    run_e6_postlink_cases(m, &mut cases);
+    run_classifier_cases(m, &mut cases);
 
     let passed_count = cases.iter().filter(|c| c.passed).count();
     let total_count = cases.len();
@@ -71,41 +81,41 @@ pub fn run_tier1_compiler_suite(manifest_path: &Path) -> Result<Tier1SuiteReport
     })
 }
 
-fn run_e4_cases(file: &str, src: &str, cases: &mut Vec<Tier1CaseOutcome>) {
+fn run_e4_cases(m: Tier1Manifest<'_>, cases: &mut Vec<Tier1CaseOutcome>) {
     push_result(
         cases,
         "e4-provenance-independence",
         "E4",
         "compiler",
-        check_e4_provenance_independence(file, src),
+        check_e4_provenance_independence(m),
     );
     push_result(
         cases,
         "e4-clean-rerender-determinism",
         "E4",
         "renderer",
-        check_e4_clean_rerender(file, src),
+        check_e4_clean_rerender(m),
     );
     push_result(
         cases,
         "e4-module-order-independence",
         "E4",
         "linker",
-        check_e4_module_permutations(file, src),
+        check_e4_module_permutations(m),
     );
 }
 
-fn check_e4_provenance_independence(file: &str, src: &str) -> Result<String, String> {
+fn check_e4_provenance_independence(m: Tier1Manifest<'_>) -> Result<String, String> {
     // Tier 1 honestly verifies the real production compiler + config EROFS
     // renderer (real base/apps/config 3-product assembly is verified by Tier 3
     // `e4-tier3-provenance-independence` in KVM, S3).
-    let src1 = format!("# unrelated doc comment rev 1\n{src}");
-    let l1 = compile_manifest_str(file, &src1).map_err(|d| format!("{d:?}"))?;
+    let src1 = format!("# unrelated doc comment rev 1\n{}", m.src);
+    let l1 = compile_manifest_str_in_dir(m.file, &src1, m.dir).map_err(|d| format!("{d:?}"))?;
     let r1 = render_config(&l1).map_err(|e| format!("{e:#}"))?;
     let (erofs1, verity1) = render_config_erofs(&r1.files).map_err(|e| format!("{e:#}"))?;
 
-    let src2 = format!("# unrelated doc comment rev 2 with extra prose\n{src}");
-    let l2 = compile_manifest_str(file, &src2).map_err(|d| format!("{d:?}"))?;
+    let src2 = format!("# unrelated doc comment rev 2 with extra prose\n{}", m.src);
+    let l2 = compile_manifest_str_in_dir(m.file, &src2, m.dir).map_err(|d| format!("{d:?}"))?;
     let r2 = render_config(&l2).map_err(|e| format!("{e:#}"))?;
     let (erofs2, verity2) = render_config_erofs(&r2.files).map_err(|e| format!("{e:#}"))?;
 
@@ -122,12 +132,12 @@ fn check_e4_provenance_independence(file: &str, src: &str) -> Result<String, Str
     ))
 }
 
-fn check_e4_clean_rerender(file: &str, src: &str) -> Result<String, String> {
-    let l1 = compile_manifest_str(file, src).map_err(|d| format!("{d:?}"))?;
+fn check_e4_clean_rerender(m: Tier1Manifest<'_>) -> Result<String, String> {
+    let l1 = compile_manifest_str_in_dir(m.file, m.src, m.dir).map_err(|d| format!("{d:?}"))?;
     let r1 = render_config(&l1).map_err(|e| format!("{e:#}"))?;
     let (erofs1, digest1) = render_config_erofs(&r1.files).map_err(|e| format!("{e:#}"))?;
 
-    let l2 = compile_manifest_str(file, src).map_err(|d| format!("{d:?}"))?;
+    let l2 = compile_manifest_str_in_dir(m.file, m.src, m.dir).map_err(|d| format!("{d:?}"))?;
     let r2 = render_config(&l2).map_err(|e| format!("{e:#}"))?;
     let (erofs2, digest2) = render_config_erofs(&r2.files).map_err(|e| format!("{e:#}"))?;
 
@@ -145,12 +155,13 @@ fn check_e4_clean_rerender(file: &str, src: &str) -> Result<String, String> {
     ))
 }
 
-fn check_e4_module_permutations(file: &str, src: &str) -> Result<String, String> {
-    let baseline_linked = compile_manifest_str(file, src).map_err(|d| format!("{d:?}"))?;
+fn check_e4_module_permutations(m: Tier1Manifest<'_>) -> Result<String, String> {
+    let baseline_linked =
+        compile_manifest_str_in_dir(m.file, m.src, m.dir).map_err(|d| format!("{d:?}"))?;
     let baseline_rendered = render_config(&baseline_linked).map_err(|e| format!("{e:#}"))?;
     let perms = all_permutations(STATIC_MODULES.len());
     for perm in &perms {
-        let linked = compile_manifest_with_order(file, src, perm)
+        let linked = compile_manifest_with_order_in_dir(m.file, m.src, perm, m.dir)
             .map_err(|d| format!("perm {perm:?} failed: {d:?}"))?;
         let rendered = render_config(&linked).map_err(|e| format!("{e:#}"))?;
         if linked != baseline_linked || rendered != baseline_rendered {
@@ -163,9 +174,10 @@ fn check_e4_module_permutations(file: &str, src: &str) -> Result<String, String>
     ))
 }
 
-fn run_e5_cases(file: &str, src: &str, cases: &mut Vec<Tier1CaseOutcome>) {
+fn run_e5_cases(m: Tier1Manifest<'_>, cases: &mut Vec<Tier1CaseOutcome>) {
     let pos = (|| -> Result<String, String> {
-        let linked = compile_manifest_str(file, src).map_err(|d| format!("{d:?}"))?;
+        let linked =
+            compile_manifest_str_in_dir(m.file, m.src, m.dir).map_err(|d| format!("{d:?}"))?;
         let rendered = render_config(&linked).map_err(|e| format!("{e:#}"))?;
         let boot_file = rendered
             .files
@@ -188,7 +200,7 @@ fn run_e5_cases(file: &str, src: &str, cases: &mut Vec<Tier1CaseOutcome>) {
     push_result(cases, "e5-positive-6-runners", "E5", "linker", pos);
 
     // E5 negative (a): runner missing its BootBlocker capability (S12: >=2 spans, S13: no panic).
-    let missing_res = run_e5_missing_blocker_case(file, src);
+    let missing_res = run_e5_missing_blocker_case(m);
     push_result(
         cases,
         "e5-neg-missing-boot-blocker",
@@ -198,7 +210,7 @@ fn run_e5_cases(file: &str, src: &str, cases: &mut Vec<Tier1CaseOutcome>) {
     );
 
     // E5 negative (b): duplicate BootBlocker for one runner (>=2 spans).
-    let neg_dup = run_linker_mutation(file, src, |contribs| {
+    let neg_dup = run_linker_mutation(m, |contribs| {
         let mut extra = Contribution::new("rogue_runner_module");
         extra.provides.push(OwnedCapability {
             owner: "rogue_runner_module".into(),
@@ -219,7 +231,7 @@ fn run_e5_cases(file: &str, src: &str, cases: &mut Vec<Tier1CaseOutcome>) {
     );
 
     // E5 negative (c): orphaned BootBlocker naming nonexistent runner (S12: >=2 spans).
-    let neg_orphan = run_linker_mutation(file, src, |contribs| {
+    let neg_orphan = run_linker_mutation(m, |contribs| {
         let mut extra = Contribution::new("orphan_blocker_module");
         extra.provides.push(OwnedCapability {
             owner: "orphan_blocker_module".into(),
@@ -240,9 +252,9 @@ fn run_e5_cases(file: &str, src: &str, cases: &mut Vec<Tier1CaseOutcome>) {
     );
 }
 
-fn run_e5_missing_blocker_case(file: &str, src: &str) -> Result<String, String> {
-    let (manifest, source_map, mut contribs) =
-        decode_and_declare(file, src).map_err(|d| format!("decode/declare failed: {d:?}"))?;
+fn run_e5_missing_blocker_case(m: Tier1Manifest<'_>) -> Result<String, String> {
+    let (manifest, source_map, mut contribs) = decode_and_declare_in_dir(m.file, m.src, m.dir)
+        .map_err(|d| format!("decode/declare failed: {d:?}"))?;
     let mut removed = false;
     for c in &mut contribs {
         if c.owner == "runners"
@@ -262,6 +274,7 @@ fn run_e5_missing_blocker_case(file: &str, src: &str) -> Result<String, String> 
     let facts = HostFacts {
         manifest: &manifest,
         source_map: &source_map,
+        fixture_dir: m.dir,
     };
     expect_diag(
         link_contributions(&facts, contribs),
@@ -271,18 +284,18 @@ fn run_e5_missing_blocker_case(file: &str, src: &str) -> Result<String, String> 
 }
 
 pub(crate) fn run_linker_mutation<F>(
-    file: &str,
-    src: &str,
+    m: Tier1Manifest<'_>,
     mutate: F,
 ) -> std::result::Result<crate::ir::LinkedHost, Vec<Diagnostic>>
 where
     F: FnOnce(&mut Vec<Contribution>),
 {
-    let (manifest, source_map, mut contribs) = decode_and_declare(file, src)?;
+    let (manifest, source_map, mut contribs) = decode_and_declare_in_dir(m.file, m.src, m.dir)?;
     mutate(&mut contribs);
     let facts = HostFacts {
         manifest: &manifest,
         source_map: &source_map,
+        fixture_dir: m.dir,
     };
     link_contributions(&facts, contribs)
 }
@@ -404,7 +417,12 @@ dev = 1001
 [accounts.users]
 dev = { uid = 1001, gid = 1001, home = "/home/dev", shell = "/bin/bash", login = true }
 "#;
-        let res = run_e5_missing_blocker_case("minimal.toml", minimal);
+        let dir = crate::linker::default_fixtures_dir();
+        let res = run_e5_missing_blocker_case(Tier1Manifest {
+            file: "minimal.toml",
+            src: minimal,
+            dir: &dir,
+        });
         assert!(res.is_err());
     }
 }

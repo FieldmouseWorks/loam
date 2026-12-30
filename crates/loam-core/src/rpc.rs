@@ -33,6 +33,8 @@ pub struct AgentFinalizeSummary {
     pub ca_bundle_bytes: u64,
     pub vendor_passwd_entries: usize,
     pub vendor_group_entries: usize,
+    pub pam_files: usize,
+    pub pam_tree_sha256: String,
 }
 
 /// Identifies a verified external (non-inlined, `> INLINE_CONTENT_MAX_V0`)
@@ -112,6 +114,7 @@ pub enum AgentRequest {
         target: String,
         expected_kernel_release: String,
         keyring_filename: String,
+        rust_toolchain: String,
         packages: Vec<LockedPkgSpec>,
     },
     BuildApps {

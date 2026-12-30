@@ -1,19 +1,17 @@
 use std::path::Path;
 
-use loam_core::vendor_units::{
-    VendorUnitsBaseline, check_forbidden_residual_paths, diff_vendor_units,
-};
+use loam_core::vendor_units::{check_forbidden_residual_paths, diff_vendor_units};
 
 use crate::ir::{
     AccountUserSpec, Capability, CapabilityKey, Cardinality, Contribution, EtcFileSpec,
     FirewallPortSpec, OverridePatch, OverrideSpec, OwnedCapability, OwnedRequirement,
     OwnedResource, ResourceBody, ResourceId, RestartPolicy, UnitExec, UnitKind, UnitSpec,
 };
-use crate::linker::{compile_manifest_str, decode_manifest_str};
+use crate::linker::{compile_manifest_str_in_dir, decode_manifest_str};
 use crate::schema::AppSpec;
 use crate::scratch::read_confined_fixture_file;
 use crate::tier1::{
-    Tier1CaseOutcome, expect_diag, push_result, run_linker_mutation, synthetic_span,
+    Tier1CaseOutcome, Tier1Manifest, expect_diag, push_result, run_linker_mutation, synthetic_span,
 };
 use crate::tier1_plan::check_i7_state_migration_cases;
 
@@ -87,7 +85,11 @@ pub(crate) fn run_e6_decoder_cases(manifest_dir: &Path, cases: &mut Vec<Tier1Cas
     for (id, layer, rel, expected_code, min_spans) in fixture_checks {
         let res = match read_confined_fixture_file(manifest_dir, rel) {
             Ok(bytes) => match String::from_utf8(bytes) {
-                Ok(text) => expect_diag(compile_manifest_str(rel, &text), expected_code, min_spans),
+                Ok(text) => expect_diag(
+                    compile_manifest_str_in_dir(rel, &text, manifest_dir),
+                    expected_code,
+                    min_spans,
+                ),
                 Err(e) => Err(format!("fixture {rel} non-UTF8: {e}")),
             },
             Err(e) => Err(format!("reading fixture {rel}: {e:#}")),
@@ -96,21 +98,21 @@ pub(crate) fn run_e6_decoder_cases(manifest_dir: &Path, cases: &mut Vec<Tier1Cas
     }
 }
 
-pub(crate) fn run_e6_ir_cases(file: &str, src: &str, cases: &mut Vec<Tier1CaseOutcome>) {
-    run_e6_ir_timeout_and_port_cases(file, src, cases);
-    run_e6_ir_secret_and_account_cases(file, src, cases);
-    run_e6_ir_opaque_cases(file, src, cases);
+pub(crate) fn run_e6_ir_cases(m: Tier1Manifest<'_>, cases: &mut Vec<Tier1CaseOutcome>) {
+    run_e6_ir_timeout_and_port_cases(m, cases);
+    run_e6_ir_secret_and_account_cases(m, cases);
+    run_e6_ir_opaque_cases(m, cases);
     push_result(
         cases,
         "e6-ir-state-schema-and-ownership-i7",
         "E6",
         "ir",
-        check_i7_state_migration_cases(file, src),
+        check_i7_state_migration_cases(m),
     );
 }
 
-fn run_e6_ir_timeout_and_port_cases(file: &str, src: &str, cases: &mut Vec<Tier1CaseOutcome>) {
-    let neg_abort = run_linker_mutation(file, src, |contribs| {
+fn run_e6_ir_timeout_and_port_cases(m: Tier1Manifest<'_>, cases: &mut Vec<Tier1CaseOutcome>) {
+    let neg_abort = run_linker_mutation(m, |contribs| {
         for c in contribs.iter_mut() {
             for r in &mut c.resources {
                 if let ResourceBody::Unit(u) = &mut r.body
@@ -129,7 +131,7 @@ fn run_e6_ir_timeout_and_port_cases(file: &str, src: &str, cases: &mut Vec<Tier1
         expect_diag(neg_abort, "E_UNBOUNDED_ABORT_TIMEOUT", 1),
     );
 
-    let neg_oneshot_none = run_linker_mutation(file, src, |contribs| {
+    let neg_oneshot_none = run_linker_mutation(m, |contribs| {
         let mut c = Contribution::new("oneshot_test");
         c.resources
             .push(sample_oneshot("sync-task.service", true, None));
@@ -143,7 +145,7 @@ fn run_e6_ir_timeout_and_port_cases(file: &str, src: &str, cases: &mut Vec<Tier1
         expect_diag(neg_oneshot_none, "E_UNBOUNDED_ONESHOT_START", 1),
     );
 
-    let neg_oneshot_over = run_linker_mutation(file, src, |contribs| {
+    let neg_oneshot_over = run_linker_mutation(m, |contribs| {
         let mut c = Contribution::new("oneshot_test");
         c.resources
             .push(sample_oneshot("slow-task.service", false, Some(61)));
@@ -157,7 +159,7 @@ fn run_e6_ir_timeout_and_port_cases(file: &str, src: &str, cases: &mut Vec<Tier1
         expect_diag(neg_oneshot_over, "E_UNBOUNDED_ONESHOT_START", 1),
     );
 
-    let neg_port = run_linker_mutation(file, src, |contribs| {
+    let neg_port = run_linker_mutation(m, |contribs| {
         let mut c = Contribution::new("net_test");
         c.resources.push(OwnedResource {
             id: ResourceId::FirewallPort {
@@ -183,8 +185,8 @@ fn run_e6_ir_timeout_and_port_cases(file: &str, src: &str, cases: &mut Vec<Tier1
     );
 }
 
-fn run_e6_ir_secret_and_account_cases(file: &str, src: &str, cases: &mut Vec<Tier1CaseOutcome>) {
-    let neg_pw = run_linker_mutation(file, src, |contribs| {
+fn run_e6_ir_secret_and_account_cases(m: Tier1Manifest<'_>, cases: &mut Vec<Tier1CaseOutcome>) {
+    let neg_pw = run_linker_mutation(m, |contribs| {
         let mut c = Contribution::new("acct_test");
         c.resources.push(OwnedResource {
             id: ResourceId::AccountUser("baduser".into()),
@@ -218,11 +220,11 @@ fn run_e6_ir_secret_and_account_cases(file: &str, src: &str, cases: &mut Vec<Tie
         "e6-ir-secret-redaction-complete",
         "E6",
         "ir",
-        check_complete_secret_redaction(file, src),
+        check_complete_secret_redaction(m),
     );
 
     // R2-4: non-root home directories targeting /etc OR nested inside another home rejected.
-    let neg_etc_home = run_linker_mutation(file, src, |contribs| {
+    let neg_etc_home = run_linker_mutation(m, |contribs| {
         let mut c = Contribution::new("unsafe_home_test");
         c.resources.push(OwnedResource {
             id: ResourceId::AccountUser("etcuser".into()),
@@ -280,14 +282,14 @@ fn run_e6_ir_secret_and_account_cases(file: &str, src: &str, cases: &mut Vec<Tie
         "e6-decoder-single-quoted-keys-spans",
         "E6",
         "decoder",
-        check_single_quoted_toml_spans(),
+        check_single_quoted_toml_spans(m.dir),
     );
-    run_e6_ir_runner_and_delim_cases(file, src, cases);
+    run_e6_ir_runner_and_delim_cases(m, cases);
 }
 
-fn run_e6_ir_runner_and_delim_cases(file: &str, src: &str, cases: &mut Vec<Tier1CaseOutcome>) {
+fn run_e6_ir_runner_and_delim_cases(m: Tier1Manifest<'_>, cases: &mut Vec<Tier1CaseOutcome>) {
     // S11: undeclared `root` runner rejected & passwd delimiter rejected.
-    let neg_root_runner = run_linker_mutation(file, src, |contribs| {
+    let neg_root_runner = run_linker_mutation(m, |contribs| {
         for c in contribs.iter_mut() {
             for r in &mut c.resources {
                 if let ResourceBody::Unit(u) = &mut r.body
@@ -307,7 +309,7 @@ fn run_e6_ir_runner_and_delim_cases(file: &str, src: &str, cases: &mut Vec<Tier1
         expect_diag(neg_root_runner, "E_RUNNER_UNKNOWN_USER", 1),
     );
 
-    let neg_delim = run_linker_mutation(file, src, |contribs| {
+    let neg_delim = run_linker_mutation(m, |contribs| {
         let mut c = Contribution::new("acct_delim");
         c.resources.push(OwnedResource {
             id: ResourceId::AccountUser("badacct".into()),
@@ -335,8 +337,8 @@ fn run_e6_ir_runner_and_delim_cases(file: &str, src: &str, cases: &mut Vec<Tier1
     );
 }
 
-fn run_e6_ir_opaque_cases(file: &str, src: &str, cases: &mut Vec<Tier1CaseOutcome>) {
-    let neg_opaque_app = run_linker_mutation(file, src, |contribs| {
+fn run_e6_ir_opaque_cases(m: Tier1Manifest<'_>, cases: &mut Vec<Tier1CaseOutcome>) {
+    let neg_opaque_app = run_linker_mutation(m, |contribs| {
         let mut c = Contribution::new("etc_test");
         c.resources.push(OwnedResource {
             id: ResourceId::EtcFile("/etc/loam/custom.conf".into()),
@@ -359,7 +361,7 @@ fn run_e6_ir_opaque_cases(file: &str, src: &str, cases: &mut Vec<Tier1CaseOutcom
         expect_diag(neg_opaque_app, "E_OPAQUE_APP_LITERAL", 1),
     );
 
-    let neg_opaque_unit = run_linker_mutation(file, src, |contribs| {
+    let neg_opaque_unit = run_linker_mutation(m, |contribs| {
         let mut c = Contribution::new("etc_test");
         c.resources.push(OwnedResource {
             id: ResourceId::EtcFile("/etc/systemd/system/rogue.service".into()),
@@ -381,19 +383,155 @@ fn run_e6_ir_opaque_cases(file: &str, src: &str, cases: &mut Vec<Tier1CaseOutcom
         "ir",
         expect_diag(neg_opaque_unit, "E_OPAQUE_UNIT_BYPASS", 1),
     );
+
+    run_e6_m2_policy_cases(m, cases);
 }
 
-pub(crate) fn run_e6_linker_cases(file: &str, src: &str, cases: &mut Vec<Tier1CaseOutcome>) {
-    run_e6_linker_resource_and_override_cases(file, src, cases);
-    run_e6_linker_capability_cases(file, src, cases);
+fn run_e6_m2_policy_cases(m: Tier1Manifest<'_>, cases: &mut Vec<Tier1CaseOutcome>) {
+    run_e6_m2_namespace_and_continuity_cases(m, cases);
+    run_e6_m2_path_grammar_cases(m, cases);
+}
+
+fn run_e6_m2_namespace_and_continuity_cases(
+    m: Tier1Manifest<'_>,
+    cases: &mut Vec<Tier1CaseOutcome>,
+) {
+    let neg_res_edge = run_linker_mutation(m, |contribs| {
+        let mut c = Contribution::new("m2_neg");
+        let mut res = sample_oneshot("m2-edge.service", false, Some(10));
+        if let ResourceBody::Unit(u) = &mut res.body {
+            u.relations.before.push("loam-revert@abc.service".into());
+        }
+        c.resources.push(res);
+        contribs.push(c);
+    });
+    push_result(
+        cases,
+        "e6-m2-reserved-recovery-edge",
+        "E6",
+        "ir",
+        expect_diag(neg_res_edge, "E_RESERVED_RECOVERY_UNIT", 1),
+    );
+
+    let neg_vendor_shadow = run_linker_mutation(m, |contribs| {
+        let mut c = Contribution::new("m2_neg");
+        c.resources
+            .push(sample_oneshot("dbus.service", false, Some(10)));
+        contribs.push(c);
+    });
+    push_result(
+        cases,
+        "e6-m2-vendor-unit-shadow",
+        "E6",
+        "ir",
+        expect_diag(neg_vendor_shadow, "E_VENDOR_UNIT_SHADOW", 1),
+    );
+
+    let neg_vendor_edge = run_linker_mutation(m, |contribs| {
+        let mut c = Contribution::new("m2_neg");
+        let mut res = sample_oneshot("m2-vendor-edge.service", false, Some(10));
+        if let ResourceBody::Unit(u) = &mut res.body {
+            u.relations.wants.push("auditd.service".into());
+        }
+        c.resources.push(res);
+        contribs.push(c);
+    });
+    push_result(
+        cases,
+        "e6-m2-unreviewed-vendor-edge",
+        "E6",
+        "ir",
+        expect_diag(neg_vendor_edge, "E_UNREVIEWED_VENDOR_EDGE", 1),
+    );
+
+    let neg_prop = run_linker_mutation(m, |contribs| {
+        let mut c = Contribution::new("m2_neg");
+        let mut worker = sample_oneshot("m2-worker.service", false, Some(10));
+        if let ResourceBody::Unit(u) = &mut worker.body {
+            u.restart_policy = RestartPolicy::NeverRestartLive;
+            u.relations.part_of.push("m1-probe.service".into());
+        }
+        c.resources.push(worker);
+        contribs.push(c);
+    });
+    push_result(
+        cases,
+        "e6-m2-never-restart-live-propagation",
+        "E6",
+        "ir",
+        expect_diag(neg_prop, "E_NEVER_RESTART_LIVE_PROPAGATION", 2),
+    );
+}
+
+fn run_e6_m2_path_grammar_cases(m: Tier1Manifest<'_>, cases: &mut Vec<Tier1CaseOutcome>) {
+    let neg_rdir = run_linker_mutation(m, |contribs| {
+        let mut c = Contribution::new("m2_neg");
+        let mut res = sample_oneshot("m2-rdir.service", false, Some(10));
+        if let ResourceBody::Unit(u) = &mut res.body {
+            u.runtime_directory = Some("ok:loam/tx".into());
+        }
+        c.resources.push(res);
+        contribs.push(c);
+    });
+    push_result(
+        cases,
+        "e6-m2-strict-runtime-dir",
+        "E6",
+        "ir",
+        expect_diag(neg_rdir, "E_INVALID_RUNTIME_DIR", 1),
+    );
+
+    let neg_var_run = run_linker_mutation(m, |contribs| {
+        let mut c = Contribution::new("m2_neg");
+        let mut res = sample_oneshot("m2-sock.service", false, Some(10));
+        if let ResourceBody::Unit(u) = &mut res.body {
+            u.socket = Some("/var/run/loam/probe.sock".into());
+        }
+        c.resources.push(res);
+        contribs.push(c);
+    });
+    push_result(
+        cases,
+        "e6-m2-var-run-socket-rejected",
+        "E6",
+        "ir",
+        expect_diag(neg_var_run, "E_INVALID_SOCKET", 1),
+    );
+
+    let neg_etc_gen = run_linker_mutation(m, |contribs| {
+        let mut c = Contribution::new("m2_neg");
+        c.resources.push(OwnedResource {
+            id: ResourceId::EtcFile("/etc/systemd/system-generators/evil".into()),
+            owner: "m2_neg".into(),
+            span: synthetic_span("m2_neg", 22),
+            body: ResourceBody::EtcFile(EtcFileSpec {
+                path: "/etc/systemd/system-generators/evil".into(),
+                mode: 0o755,
+                content: "#!/bin/sh\n".into(),
+                boot_critical: false,
+            }),
+        });
+        contribs.push(c);
+    });
+    push_result(
+        cases,
+        "e6-m2-etc-systemd-generators-bypass",
+        "E6",
+        "ir",
+        expect_diag(neg_etc_gen, "E_OPAQUE_UNIT_BYPASS", 1),
+    );
+}
+
+pub(crate) fn run_e6_linker_cases(m: Tier1Manifest<'_>, cases: &mut Vec<Tier1CaseOutcome>) {
+    run_e6_linker_resource_and_override_cases(m, cases);
+    run_e6_linker_capability_cases(m, cases);
 }
 
 fn run_e6_linker_resource_and_override_cases(
-    file: &str,
-    src: &str,
+    m: Tier1Manifest<'_>,
     cases: &mut Vec<Tier1CaseOutcome>,
 ) {
-    let neg_dup_unit = run_linker_mutation(file, src, |contribs| {
+    let neg_dup_unit = run_linker_mutation(m, |contribs| {
         let mut c = Contribution::new("conflicting_module");
         c.resources.push(OwnedResource {
             id: ResourceId::Unit("m1-probe.service".into()),
@@ -418,6 +556,7 @@ fn run_e6_linker_resource_and_override_cases(
                 is_runner: false,
                 socket: None,
                 message: None,
+                relations: Box::default(),
             }),
         });
         contribs.push(c);
@@ -431,7 +570,7 @@ fn run_e6_linker_resource_and_override_cases(
     );
 
     // S5: forged ResourceId targeting synthesized /etc/loam/boot.json rejected.
-    let neg_forged_id = run_linker_mutation(file, src, |contribs| {
+    let neg_forged_id = run_linker_mutation(m, |contribs| {
         let mut c = Contribution::new("forged_id_module");
         c.resources.push(OwnedResource {
             id: ResourceId::EtcFile("/etc/loam/decoy.json".into()),
@@ -454,7 +593,7 @@ fn run_e6_linker_resource_and_override_cases(
         expect_diag(neg_forged_id, "E_RESOURCE_ID_MISMATCH", 1),
     );
 
-    let neg_ov_missing = run_linker_mutation(file, src, |contribs| {
+    let neg_ov_missing = run_linker_mutation(m, |contribs| {
         let mut c = Contribution::new("override_module");
         c.overrides.push(OverrideSpec {
             target: ResourceId::Unit("nonexistent.service".into()),
@@ -473,7 +612,7 @@ fn run_e6_linker_resource_and_override_cases(
         expect_diag(neg_ov_missing, "E_OVERRIDE_MISSING_TARGET", 1),
     );
 
-    let neg_ov_owner = run_linker_mutation(file, src, |contribs| {
+    let neg_ov_owner = run_linker_mutation(m, |contribs| {
         let mut c = Contribution::new("override_module");
         c.overrides.push(OverrideSpec {
             target: ResourceId::Unit("m1-probe.service".into()),
@@ -493,8 +632,8 @@ fn run_e6_linker_resource_and_override_cases(
     );
 }
 
-fn run_e6_linker_capability_cases(file: &str, src: &str, cases: &mut Vec<Tier1CaseOutcome>) {
-    let neg_second_git = run_linker_mutation(file, src, |contribs| {
+fn run_e6_linker_capability_cases(m: Tier1Manifest<'_>, cases: &mut Vec<Tier1CaseOutcome>) {
+    let neg_second_git = run_linker_mutation(m, |contribs| {
         let mut c = Contribution::new("second_git_module");
         c.provides.push(OwnedCapability {
             owner: "second_git_module".into(),
@@ -513,7 +652,7 @@ fn run_e6_linker_capability_cases(file: &str, src: &str, cases: &mut Vec<Tier1Ca
         expect_diag(neg_second_git, "E_DUPLICATE_SINGLETON", 2),
     );
 
-    let neg_unresolved = run_linker_mutation(file, src, |contribs| {
+    let neg_unresolved = run_linker_mutation(m, |contribs| {
         let mut c = Contribution::new("conary_module");
         c.requires.push(OwnedRequirement {
             owner: "conary_module".into(),
@@ -532,21 +671,16 @@ fn run_e6_linker_capability_cases(file: &str, src: &str, cases: &mut Vec<Tier1Ca
     );
 }
 
-pub(crate) fn run_e6_postlink_cases(
-    file: &str,
-    src: &str,
-    manifest_dir: &Path,
-    cases: &mut Vec<Tier1CaseOutcome>,
-) {
-    let baseline = match load_vendor_baseline(file, src, manifest_dir) {
-        Ok(b) => b,
-        Err(err) => {
+pub(crate) fn run_e6_postlink_cases(m: Tier1Manifest<'_>, cases: &mut Vec<Tier1CaseOutcome>) {
+    let baseline = match compile_manifest_str_in_dir(m.file, m.src, m.dir) {
+        Ok(linked) => linked.vendor_units_baseline,
+        Err(diags) => {
             push_result(
                 cases,
                 "e6-postlink-vendor-baseline-load",
                 "E6",
                 "post-link",
-                Err(err),
+                Err(format!("{diags:?}")),
             );
             return;
         }
@@ -627,25 +761,60 @@ pub(crate) fn run_e6_postlink_cases(
         };
         push_result(cases, id, "E6", "post-link", res);
     }
+    run_e6_baseline_and_timeout_cases(m, cases);
 }
 
-fn load_vendor_baseline(
-    file: &str,
-    src: &str,
-    manifest_dir: &Path,
-) -> Result<VendorUnitsBaseline, String> {
-    let linked = compile_manifest_str(file, src).map_err(|d| format!("{d:?}"))?;
-    let raw = read_confined_fixture_file(manifest_dir, &linked.base_vendor_units_baseline)
-        .map_err(|e| format!("{e:#}"))?;
-    let text = String::from_utf8(raw).map_err(|e| e.to_string())?;
-    let b: VendorUnitsBaseline = toml::from_str(&text).map_err(|e| e.to_string())?;
-    b.validate().map_err(|e| format!("{e:#}"))?;
-    Ok(b)
+fn run_e6_baseline_and_timeout_cases(m: Tier1Manifest<'_>, cases: &mut Vec<Tier1CaseOutcome>) {
+    // S9: Nonexistent manifest-selected vendor_units_baseline must fail compilation (not use embedded fallback).
+    let bad_baseline_res = match decode_manifest_str(m.file, m.src) {
+        Ok((mut doc, _)) => {
+            doc.base.vendor_units_baseline = "nonexistent-baseline.lock.toml".into();
+            match toml::to_string(&doc) {
+                Ok(text) => expect_diag(
+                    compile_manifest_str_in_dir(m.file, &text, m.dir),
+                    "E_VENDOR_BASELINE",
+                    1,
+                ),
+                Err(e) => Err(format!("serializing mutated manifest: {e}")),
+            }
+        }
+        Err(d) => Err(format!("{d:?}")),
+    };
+    push_result(
+        cases,
+        "e6-postlink-missing-selected-vendor-baseline",
+        "E6",
+        "post-link",
+        bad_baseline_res,
+    );
+
+    // S15: Bounded 90s stop_timeout (which propagates to TimeoutAbortSec) remains valid.
+    let timeout_90s_res = match decode_manifest_str(m.file, m.src) {
+        Ok((mut doc, _)) => {
+            if let Some(svc) = doc.modules.app_service.as_mut() {
+                svc.stop_timeout = "90s".into();
+            }
+            match toml::to_string(&doc) {
+                Ok(text) => compile_manifest_str_in_dir(m.file, &text, m.dir)
+                    .map(|_| "stop_timeout=90s compiled cleanly with abort_timeout=90s".into())
+                    .map_err(|d| format!("expected 90s stop_timeout to compile, got {d:?}")),
+                Err(e) => Err(format!("serializing 90s manifest: {e}")),
+            }
+        }
+        Err(d) => Err(format!("{d:?}")),
+    };
+    push_result(
+        cases,
+        "e6-ir-stop-timeout-90s-preserved",
+        "E6",
+        "ir",
+        timeout_90s_res,
+    );
 }
 
-fn check_complete_secret_redaction(file: &str, src: &str) -> Result<String, String> {
+fn check_complete_secret_redaction(m: Tier1Manifest<'_>) -> Result<String, String> {
     let secret = "AGE-SECRET-KEY-1DUMMYSECRETVALUE";
-    let (base, _) = decode_manifest_str(file, src).map_err(|d| format!("{d:?}"))?;
+    let (base, _) = decode_manifest_str(m.file, m.src).map_err(|d| format!("{d:?}"))?;
 
     // Mutate decoded structs directly (R3-4) and verify expected diagnostic codes + zero leaks!
     let mut m_msg = base.clone();
@@ -709,7 +878,7 @@ fn check_complete_secret_redaction(file: &str, src: &str) -> Result<String, Stri
     ];
 
     for (label, mutated, expected_code) in variants {
-        let Err(diags) = compile_manifest_str(file, &mutated) else {
+        let Err(diags) = compile_manifest_str_in_dir(m.file, &mutated, m.dir) else {
             return Err(format!("secret variant '{label}' unexpectedly compiled"));
         };
         if !diags.iter().any(|d| d.code == expected_code) {
@@ -727,7 +896,7 @@ fn check_complete_secret_redaction(file: &str, src: &str) -> Result<String, Stri
     Ok("all 6 secret-injection surfaces rejected with exact codes and complete diagnostic/label redaction".into())
 }
 
-fn check_single_quoted_toml_spans() -> Result<String, String> {
+fn check_single_quoted_toml_spans(fixture_dir: &Path) -> Result<String, String> {
     // R2-7 & R3-5: dotted implicit-parent keys, single-quoted keys, AND Unicode escapes.
     let toml_src = "\
 schema = 1
@@ -749,7 +918,7 @@ packages = ['base', 'linux-lts', 'systemd', 'git']
 [deploy]
 confirm_seconds = 600
 ";
-    let Err(diags) = compile_manifest_str("tricky-keys.toml", toml_src) else {
+    let Err(diags) = compile_manifest_str_in_dir("tricky-keys.toml", toml_src, fixture_dir) else {
         return Err("expected duplicate UID failure".into());
     };
     let dup = diags
@@ -793,6 +962,7 @@ fn sample_oneshot(
             is_runner: false,
             socket: None,
             message: None,
+            relations: Box::default(),
         }),
     }
 }

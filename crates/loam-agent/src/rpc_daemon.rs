@@ -27,11 +27,10 @@ use rustix::fs::CWD;
 use rustix::mount::{MountFlags, UnmountFlags, mount, unmount};
 
 use crate::compose::{
-    ensure_unpacked_rust_toolchain, ingest_dir_to_repo, normalize_dir_modes_0755,
-    normalize_epoch0_tree,
+    assemble_and_finalize_base_usr, ensure_unpacked_rust_toolchain, ingest_dir_to_repo,
+    normalize_dir_modes_0755, normalize_epoch0_tree,
 };
-use crate::finalize::{copy_tree, finalize_arch_base};
-use crate::pacman::install_locked_base;
+use crate::finalize::copy_tree;
 use crate::tier2::{
     AbiNegativeHelperReq, AbiNegativeHelperResp, AppRefEscapeHelperReq, AppRefEscapeHelperResp,
     BuildAppsHelperReq, BuildAppsHelperResp, Tier2VerifyHelperReq, Tier2VerifyHelperResp,
@@ -168,12 +167,14 @@ fn dispatch_request(
             target,
             expected_kernel_release,
             keyring_filename,
+            rust_toolchain,
             packages,
         } => Ok(handle_build_base(
             state,
             &target,
             &expected_kernel_release,
             &keyring_filename,
+            &rust_toolchain,
             &packages,
         )?),
         AgentRequest::BuildApps {
@@ -331,6 +332,7 @@ fn handle_build_base(
     target: &str,
     expected_kernel_release: &str,
     keyring_filename: &str,
+    rust_toolchain: &str,
     packages: &[LockedPkgSpec],
 ) -> Result<AgentPayload> {
     let repo = Arc::clone(state.require_repo()?);
@@ -341,20 +343,25 @@ fn handle_build_base(
     vendor_baseline.validate()?;
 
     let seq = state.next_seq();
-    let base_root = PathBuf::from(format!("/tmp/loam-base-root-{seq}"));
-    let _ = fs::remove_dir_all(&base_root);
+    let work = PathBuf::from(format!("/tmp/loam-base-work-{seq}"));
+    let base_root = work.join("base-root");
+    let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&base_root)?;
 
     let build_res = (|| -> Result<AgentPayload> {
-        install_locked_base(
+        let finalize = assemble_and_finalize_base_usr(
             &base_root,
-            &state.in_dir.join("locked-arch"),
-            packages,
+            &state.in_dir,
+            &state.cargo_home_ro,
+            &work,
+            expected_kernel_release,
+            rust_toolchain,
             keyring_filename,
+            packages,
+            &vendor_baseline,
             &mut state.counters.pacman_invocations,
+            &mut state.counters.cargo_invocations,
         )?;
-        let finalize = finalize_arch_base(&base_root, expected_kernel_release, &vendor_baseline)?;
-        normalize_epoch0_tree(&base_root.join("usr"))?;
         state.counters.base_ingest_invocations += 1;
         let base_digest = state
             .rt
@@ -372,7 +379,7 @@ fn handle_build_base(
         })
     })();
 
-    let _ = fs::remove_dir_all(&base_root);
+    let _ = fs::remove_dir_all(&work);
     build_res
 }
 

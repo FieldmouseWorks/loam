@@ -4,18 +4,19 @@ use std::io::ErrorKind;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use loam_core::app_ref::AppRef;
 use loam_core::durable::kernel_boot_id;
+use loam_core::etc_reconcile::{EtcManifest, init_boot_etc_symlinks};
 use loam_core::jcs::to_jcs_bytes;
 use loam_core::manifests::{
     BOOT_CONTEXT_SCHEMA, BOOT_CRITICAL_MASKS, BootContext, MOUNT_REGISTRY_SCHEMA,
-    VerifiedMountRecord, VerifiedMountRegistry,
+    TrustedInitrdProbe, VerifiedMountRecord, VerifiedMountRegistry,
 };
-use loam_core::seed::SeedManifest;
-use loam_core::systemd::{
-    systemd_quote_exec_arg, validate_finite_stop_timeout, validate_runtime_socket,
-    validate_service_message, validate_unit_name,
+use loam_core::seed::{SeedManifest, sha256_hex};
+use loam_core::systemd::{validate_service_message, validate_unit_name};
+use loam_core::units_manifest::{
+    ManagedUnitExec, UnitsManifest, validate_strict_runtime_socket_or_path,
 };
 use rustix::fs::{Gid, Uid, chown};
 use rustix::mount::{MountFlags, mount, mount_remount};
@@ -53,15 +54,13 @@ struct ConfigUser {
     system: bool,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConfigAppService {
+struct ProbeServiceConfig {
     unit_name: String,
     app_ref: AppRef,
     socket: String,
     message: String,
-    stop_timeout: String,
-    abort_timeout: String,
+    stop_secs: u64,
+    abort_secs: u64,
 }
 
 struct VendorAccountsText {
@@ -86,7 +85,6 @@ pub(crate) fn init_sysroot_skeleton() -> Result<()> {
         "etc",
         "etc/loam",
         "etc/systemd/system",
-        "etc/systemd/system/multi-user.target.wants",
         "var",
         "var/lib",
         "var/log",
@@ -170,15 +168,13 @@ pub(crate) fn prepare_sysroot(
         &etc,
         vendor_accounts,
         &accounts_raw,
+        &auth.seed_sha256,
     )
     .map_err(|e| {
         InitFailure::from_anyhow("project_config_etc", "project_config_error", insecure, e)
     })?;
 
-    stage_run_loam_runtime(auth, mounted)
-        .map_err(|e| InitFailure::from_anyhow("prepare_sysroot", "sysroot_error", insecure, e))?;
-
-    let (resolved_in_sysroot, runtime_exec, stop_secs, abort_secs) =
+    let (resolved_in_sysroot, runtime_exec) =
         resolve_app_service_exec(manifest, mounted, sysroot, &app_svc).map_err(|e| {
             InitFailure::from_anyhow("resolve_app_ref", "resolve_app_error", insecure, e)
         })?;
@@ -186,9 +182,6 @@ pub(crate) fn prepare_sysroot(
     // S3: isolate opening and cold-reading the targeted apps backing object.
     cold_read_verified_app_binary(&resolved_in_sysroot)
         .map_err(|e| InitFailure::from_anyhow("read_apps_exec", "read_apps_error", insecure, e))?;
-
-    write_app_service_unit(sysroot, &app_svc, &runtime_exec, stop_secs, abort_secs)
-        .map_err(|e| InitFailure::from_anyhow("write_app_unit", "write_unit_error", insecure, e))?;
 
     // Pre-PID-1 mandatory vendor masks in /run/systemd/system (M2_SPEC.md §3.4, R2-8).
     let run_unit_dir = Path::new("/run/systemd/system");
@@ -201,22 +194,43 @@ pub(crate) fn prepare_sysroot(
         })?;
     }
 
-    let unit_dir = etc.join("systemd/system");
-    if enable_e1 {
-        stage_tier3_e1_probe(
-            mounted,
-            &host_cfg,
-            &accounts,
-            &app_svc,
-            &runtime_exec,
-            &unit_dir,
+    // Optional initrd-injected KVM verification probes live strictly in
+    // /run/systemd/system (keeping /etc/systemd/system 100% empty!) and are
+    // authenticated via read-only /run/loam/trust/boot-context.json.
+    let trusted_initrd_probe = if enable_e1 {
+        Some(
+            stage_tier3_e1_probe(
+                mounted,
+                &host_cfg,
+                &accounts,
+                &app_svc,
+                &runtime_exec,
+                run_unit_dir,
+            )
+            .map_err(|e| {
+                InitFailure::from_anyhow("prepare_sysroot", "sysroot_error", insecure, e)
+            })?,
         )
-        .map_err(|e| InitFailure::from_anyhow("prepare_sysroot", "sysroot_error", insecure, e))?;
     } else if enable_m2_probe {
-        stage_m2_boot_probe(auth, mounted, &app_svc, &runtime_exec, &unit_dir).map_err(|e| {
-            InitFailure::from_anyhow("prepare_sysroot", "sysroot_error", insecure, e)
-        })?;
-    }
+        Some(
+            stage_m2_boot_probe(
+                auth,
+                mounted,
+                &accounts,
+                &app_svc,
+                &runtime_exec,
+                run_unit_dir,
+            )
+            .map_err(|e| {
+                InitFailure::from_anyhow("prepare_sysroot", "sysroot_error", insecure, e)
+            })?,
+        )
+    } else {
+        None
+    };
+
+    stage_run_loam_runtime(auth, mounted, trusted_initrd_probe)
+        .map_err(|e| InitFailure::from_anyhow("prepare_sysroot", "sysroot_error", insecure, e))?;
 
     Ok(())
 }
@@ -233,6 +247,10 @@ fn project_base_vendor_etc(
     )
     .context("projecting retained ca-certificates")?;
     copy_tree(&vendor_etc.join("ssl"), &etc.join("ssl")).context("projecting retained etc/ssl")?;
+    copy_tree(&vendor_etc.join("pam.d"), &etc.join("pam.d"))
+        .context("projecting retained etc/pam.d")?;
+    copy_tree(&vendor_etc.join("security"), &etc.join("security"))
+        .context("projecting retained etc/security")?;
 
     Ok(VendorAccountsText {
         passwd: fs::read_to_string(vendor_etc.join("passwd"))
@@ -252,7 +270,8 @@ fn project_config_etc(
     etc: &Path,
     vendor_accounts: VendorAccountsText,
     accounts_raw: &[u8],
-) -> Result<(ConfigHost, ConfigAccounts, ConfigAppService)> {
+    generation_seed: &str,
+) -> Result<(ConfigHost, ConfigAccounts, ProbeServiceConfig)> {
     let accounts: ConfigAccounts =
         serde_json::from_slice(accounts_raw).context("parsing config accounts.json")?;
     materialize_accounts(vendor_accounts, sysroot, &accounts)?;
@@ -269,27 +288,64 @@ fn project_config_etc(
         etc.join("nsswitch.conf"),
         "passwd: files\ngroup: files\nshadow: files\ngshadow: files\nhosts: files\n",
     )?;
-    let boot_raw = fs::read(config_dir.join("boot.json")).context("reading config boot.json")?;
-    fs::write(etc.join("loam/boot.json"), boot_raw).context("projecting boot.json")?;
 
-    let health_src = config_dir.join("health.d");
-    if health_src.is_dir() {
-        copy_tree(&health_src, &etc.join("loam/health.d")).context("projecting health.d probes")?;
-    }
-    for name in ["state-contracts.json", "runners.json", "deploy.json"] {
-        let src = config_dir.join(name);
-        if src.is_file() {
-            let bytes = fs::read(&src).with_context(|| format!("reading config {name}"))?;
-            fs::write(etc.join("loam").join(name), bytes)
-                .with_context(|| format!("projecting {name}"))?;
+    // Project live-managed /etc symlinks from etc-manifest.json and seed
+    // /run/loam/etc-state/managed-etc.json with verified inodes (M2_SPEC.md §3.4 & §5.3).
+    let etc_manifest_raw = fs::read(config_dir.join("etc-manifest.json"))
+        .context("reading config etc-manifest.json")?;
+    let etc_manifest: EtcManifest =
+        serde_json::from_slice(&etc_manifest_raw).context("parsing config etc-manifest.json")?;
+    let etc_state_dir = Path::new("/run/loam/etc-state");
+    fs::create_dir_all(etc_state_dir)?;
+    fs::set_permissions(etc_state_dir, fs::Permissions::from_mode(0o700))?;
+    init_boot_etc_symlinks(
+        etc,
+        etc_state_dir,
+        &etc_manifest,
+        "/run/loam/current/config",
+        generation_seed,
+    )
+    .context("initializing live-managed /etc symlinks from etc-manifest.json")?;
+
+    let units_raw = fs::read(config_dir.join("units-manifest.json"))
+        .context("reading config units-manifest.json")?;
+    let units_manifest: UnitsManifest =
+        serde_json::from_slice(&units_raw).context("parsing config units-manifest.json")?;
+    let app_svc = extract_probe_service_config(&units_manifest)?;
+    Ok((host_cfg, accounts, app_svc))
+}
+
+fn extract_probe_service_config(units_manifest: &UnitsManifest) -> Result<ProbeServiceConfig> {
+    let unit = units_manifest
+        .units
+        .iter()
+        .find(|u| u.name == "m1-probe.service" && !u.inert)
+        .context("units-manifest.json missing active m1-probe.service")?;
+    let Some(ManagedUnitExec::AppRef { app_ref, args }) = &unit.exec else {
+        bail!("m1-probe.service in units-manifest.json must use AppRef exec");
+    };
+    let mut socket = None;
+    let mut message = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--socket" => socket = iter.next().cloned(),
+            "--message" => message = iter.next().cloned(),
+            _ => {}
         }
     }
-
-    let app_svc_raw =
-        fs::read(config_dir.join("app-service.json")).context("reading config app-service.json")?;
-    let app_svc: ConfigAppService =
-        serde_json::from_slice(&app_svc_raw).context("parsing config app-service.json")?;
-    Ok((host_cfg, accounts, app_svc))
+    Ok(ProbeServiceConfig {
+        unit_name: unit.name.clone(),
+        app_ref: app_ref.clone(),
+        socket: socket.context("m1-probe.service missing --socket arg")?,
+        message: message.context("m1-probe.service missing --message arg")?,
+        stop_secs: unit
+            .timeout_stop_secs
+            .context("m1-probe.service missing timeout_stop_secs")?,
+        abort_secs: unit
+            .timeout_abort_secs
+            .context("m1-probe.service missing timeout_abort_secs")?,
+    })
 }
 
 /// Materializes the unified M2 runtime layout under `/run/loam/` before
@@ -298,7 +354,11 @@ fn project_config_etc(
 /// - symlink `/run/loam/current -> /run/loam/generations/<seed_sha256>` (S20)
 /// - read-only bind-mounted `/run/loam/trust/{pubkey.ed25519,expect.json,boot-context.json}`
 /// - `STATX_MNT_ID_UNIQUE` mount registry `/run/loam/mounts.json` (R2-11)
-fn stage_run_loam_runtime(auth: &ResolvedBootAuth, mounted: &MountedProducts) -> Result<()> {
+fn stage_run_loam_runtime(
+    auth: &ResolvedBootAuth,
+    mounted: &MountedProducts,
+    trusted_initrd_probe: Option<TrustedInitrdProbe>,
+) -> Result<()> {
     let run_loam = Path::new("/run/loam");
     let gen_dir = run_loam.join("generations").join(&auth.seed_sha256);
     fs::create_dir_all(&gen_dir)?;
@@ -339,6 +399,7 @@ fn stage_run_loam_runtime(auth: &ResolvedBootAuth, mounted: &MountedProducts) ->
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
+        trusted_initrd_probe,
     };
 
     let trust_dir = run_loam.join("trust");
@@ -404,21 +465,19 @@ fn stage_run_loam_runtime(auth: &ResolvedBootAuth, mounted: &MountedProducts) ->
     Ok(())
 }
 
-fn stage_m2_boot_probe(
-    auth: &ResolvedBootAuth,
-    mounted: &MountedProducts,
-    app_svc: &ConfigAppService,
-    runtime_exec: &str,
-    unit_dir: &Path,
-) -> Result<()> {
-    let probe_dst = Path::new("/run/loam/m2-boot-probe.sh");
-    let script = r#"#!/usr/bin/bash
+const M2_BOOT_PROBE_SCRIPT: &str = r#"#!/usr/bin/bash
 set -euo pipefail
 KREL="$(uname -r)"
 PID1_COMM="$(cat /proc/1/comm 2>/dev/null || echo unknown)"
 STEP="init"
 emit_fail() {
-  local msg="failed at step ${STEP}"
+  local bv=""
+  if [ -r /run/loam/boot-verify-result.json ]; then
+    bv=" bv=$(tr -d '\n' </run/loam/boot-verify-result.json)"
+  fi
+  local msg="failed at step ${STEP}${bv}"
+  msg="${msg//\"/\'}"
+  msg="${msg//\\/\/}"
   printf '\nLOAM_REPORT_BEGIN\n{"ok":false,"mode":"m2-boot-probe","kernel_release":"%s","pid1_comm":"%s","failed_step":"%s","error":"%s"}\nLOAM_REPORT_END\n' \
     "$KREL" "$PID1_COMM" "$STEP" "$msg"
 }
@@ -457,6 +516,26 @@ STEP="check_pre_pid1_masks"
 [ "$(systemctl show -p LoadState --value systemd-sysusers.service)" = "masked" ]
 [ "$(systemctl show -p LoadState --value systemd-firstboot.service)" = "masked" ]
 
+STEP="check_boot_verify_and_generator"
+[ -z "$(ls -A /etc/systemd/system)" ]
+systemctl is-active --quiet loam-boot-verify.service
+[ -s /run/loam/boot-verify-result.json ]
+BOOT_VERIFY_JSON="$(cat /run/loam/boot-verify-result.json)"
+[ "$(systemctl show -p FragmentPath --value "$LOAM_PROBE_UNIT")" = "/run/systemd/generator/${LOAM_PROBE_UNIT}" ]
+[ -s /run/loam/etc-state/managed-etc.json ]
+[ -L /etc/loam/boot.json ]
+[ "$(readlink /etc/loam/boot.json)" = "/run/loam/current/config/boot.json" ]
+
+STEP="check_pam_user_manager"
+IFS=$'\t' read -r E1_UID_EXP E1_GID_EXP E1_HOME_EXP < /run/loam/e1-account.tsv
+[ -n "$E1_UID_EXP" ] && [ -n "$E1_GID_EXP" ] && [ -n "$E1_HOME_EXP" ]
+systemctl start "user@${E1_UID_EXP}.service"
+systemctl is-active --quiet "user@${E1_UID_EXP}.service"
+[ -S "/run/user/${E1_UID_EXP}/systemd/private" ]
+setpriv --reuid="$E1_UID_EXP" --regid="$E1_GID_EXP" --clear-groups -- \
+  env HOME="$E1_HOME_EXP" XDG_RUNTIME_DIR="/run/user/${E1_UID_EXP}" \
+  systemd-run --user --wait true
+
 STEP="check_probe_service"
 LOAM_PROBE_EXEC="$(cat /run/loam/probe-exec.txt)"
 for _ in $(seq 1 40); do
@@ -472,18 +551,41 @@ AUTH_JSON="$(cat /persist/var/lib/loam/deployments/authorized.json)"
 MOUNTS_JSON="$(cat /run/loam/mounts.json)"
 
 trap - EXIT
-printf '\nLOAM_REPORT_BEGIN\n{"ok":true,"mode":"m2-boot-probe","kernel_release":"%s","pid1_comm":"%s","current_target":"%s","trust_ro":true,"persist_rw":true,"sysusers_masked":true,"probe_message":%s,"boot_context":%s,"authorized":%s,"mounts":%s}\nLOAM_REPORT_END\n' \
-  "$KREL" "$PID1_COMM" "$CUR_TARGET" "$PROBE_MSG_JSON" "$BOOT_CTX_JSON" "$AUTH_JSON" "$MOUNTS_JSON"
+printf '\nLOAM_REPORT_BEGIN\n{"ok":true,"mode":"m2-boot-probe","kernel_release":"%s","pid1_comm":"%s","current_target":"%s","trust_ro":true,"persist_rw":true,"sysusers_masked":true,"pam_user_manager_ok":true,"probe_message":%s,"boot_context":%s,"boot_verify":%s,"authorized":%s,"mounts":%s}\nLOAM_REPORT_END\n' \
+  "$KREL" "$PID1_COMM" "$CUR_TARGET" "$PROBE_MSG_JSON" "$BOOT_CTX_JSON" "$BOOT_VERIFY_JSON" "$AUTH_JSON" "$MOUNTS_JSON"
 "#;
-    fs::write(probe_dst, script)?;
+
+fn write_primary_user_probe_account(accounts: &ConfigAccounts) -> Result<()> {
+    let dev_user = accounts
+        .users
+        .get("dev")
+        .context("PAM/E1 probe requires declared 'dev' user in accounts.json")?;
+    fs::write(
+        "/run/loam/e1-account.tsv",
+        format!("{}\t{}\t{}\n", dev_user.uid, dev_user.gid, dev_user.home),
+    )
+    .context("writing /run/loam/e1-account.tsv")
+}
+
+fn stage_m2_boot_probe(
+    auth: &ResolvedBootAuth,
+    mounted: &MountedProducts,
+    accounts: &ConfigAccounts,
+    app_svc: &ProbeServiceConfig,
+    runtime_exec: &str,
+    run_unit_dir: &Path,
+) -> Result<TrustedInitrdProbe> {
+    let probe_dst = Path::new("/run/loam/m2-boot-probe.sh");
+    fs::write(probe_dst, M2_BOOT_PROBE_SCRIPT)?;
     fs::set_permissions(probe_dst, fs::Permissions::from_mode(0o755))?;
     fs::write("/run/loam/expected-message.txt", &app_svc.message)?;
     fs::write("/run/loam/probe-exec.txt", runtime_exec)?;
+    write_primary_user_probe_account(accounts)?;
 
     let probe_unit = format!(
         "[Unit]\n\
-         Description=Loam M2 Step 2 Boot Auth Verification Probe\n\
-         After=multi-user.target {}\n\
+         Description=Loam M2 Boot Auth & Generator Verification Probe\n\
+         After=multi-user.target loam-boot-verify.service {}\n\
          SuccessAction=poweroff-immediate\n\
          FailureAction=poweroff-immediate\n\
          \n\
@@ -508,24 +610,33 @@ printf '\nLOAM_REPORT_BEGIN\n{"ok":true,"mode":"m2-boot-probe","kernel_release":
         mounted.apps_hex,
         mounted.config_hex
     );
-    fs::write(unit_dir.join("loam-m2-boot-probe.service"), probe_unit)?;
-    symlink(
-        "../loam-m2-boot-probe.service",
-        unit_dir.join("multi-user.target.wants/loam-m2-boot-probe.service"),
-    )?;
-    Ok(())
+    let unit_name = "loam-m2-boot-probe.service".to_string();
+    let unit_sha256 = sha256_hex(probe_unit.as_bytes());
+    let wants_dir = run_unit_dir.join("multi-user.target.wants");
+    fs::create_dir_all(&wants_dir)?;
+    let unit_path = run_unit_dir.join(&unit_name);
+    fs::write(&unit_path, &probe_unit)?;
+    fs::set_permissions(&unit_path, fs::Permissions::from_mode(0o644))?;
+    symlink(format!("../{unit_name}"), wants_dir.join(&unit_name))?;
+    Ok(TrustedInitrdProbe {
+        unit_name,
+        unit_sha256,
+        ordered_after_service: app_svc.unit_name.clone(),
+    })
 }
 
 fn resolve_app_service_exec(
     manifest: &SeedManifest,
     mounted: &MountedProducts,
     sysroot: &Path,
-    app_svc: &ConfigAppService,
-) -> Result<(std::path::PathBuf, String, u64, u64)> {
+    app_svc: &ProbeServiceConfig,
+) -> Result<(std::path::PathBuf, String)> {
     validate_unit_name(&app_svc.unit_name)?;
-    validate_runtime_socket(&app_svc.socket)?;
-    let stop_secs = validate_finite_stop_timeout(&app_svc.stop_timeout)?;
-    let abort_secs = validate_finite_stop_timeout(&app_svc.abort_timeout)?;
+    validate_strict_runtime_socket_or_path(&app_svc.socket)?;
+    ensure!(
+        (1..=300).contains(&app_svc.stop_secs) && (1..=300).contains(&app_svc.abort_secs),
+        "m1-probe.service timeouts out of bounds"
+    );
     validate_service_message(&app_svc.message)?;
 
     let entry = manifest
@@ -546,7 +657,7 @@ fn resolve_app_service_exec(
         .strip_prefix(sysroot)
         .context("resolved AppRef path not inside /sysroot")?;
     let runtime_exec = format!("/{}", rel_exec.display());
-    Ok((resolved_in_sysroot, runtime_exec, stop_secs, abort_secs))
+    Ok((resolved_in_sysroot, runtime_exec))
 }
 
 fn cold_read_verified_app_binary(resolved_in_sysroot: &Path) -> Result<()> {
@@ -570,49 +681,14 @@ fn cold_read_verified_app_binary(resolved_in_sysroot: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_app_service_unit(
-    sysroot: &Path,
-    app_svc: &ConfigAppService,
-    runtime_exec: &str,
-    stop_secs: u64,
-    abort_secs: u64,
-) -> Result<()> {
-    let unit_dir = sysroot.join("etc/systemd/system");
-    let wants_dir = unit_dir.join("multi-user.target.wants");
-    let q_exec = systemd_quote_exec_arg(runtime_exec)?;
-    let q_sock = systemd_quote_exec_arg(&app_svc.socket)?;
-    let q_msg = systemd_quote_exec_arg(&app_svc.message)?;
-    let svc_unit = format!(
-        "[Unit]\n\
-         Description=Loam M1 Probe Service\n\
-         After=local-fs.target\n\
-         \n\
-         [Service]\n\
-         Type=simple\n\
-         RuntimeDirectory=m1-probe\n\
-         ExecStart={q_exec} --socket {q_sock} --message {q_msg}\n\
-         TimeoutStopSec={stop_secs}s\n\
-         TimeoutAbortSec={abort_secs}s\n\
-         \n\
-         [Install]\n\
-         WantedBy=multi-user.target\n"
-    );
-    fs::write(unit_dir.join(&app_svc.unit_name), svc_unit)?;
-    symlink(
-        format!("../{}", app_svc.unit_name),
-        wants_dir.join(&app_svc.unit_name),
-    )?;
-    Ok(())
-}
-
 fn stage_tier3_e1_probe(
     mounted: &MountedProducts,
     host_cfg: &ConfigHost,
     accounts: &ConfigAccounts,
-    app_svc: &ConfigAppService,
+    app_svc: &ProbeServiceConfig,
     runtime_exec: &str,
-    unit_dir: &Path,
-) -> Result<()> {
+    run_unit_dir: &Path,
+) -> Result<TrustedInitrdProbe> {
     sys::mount_9p_ro("loam_rustup", "/sysroot/mnt/rustup-mirror")?;
     let probe_dst = Path::new("/run/loam/tier3-probe.sh");
     fs::copy("/etc/loam/e1/tier3-probe.sh", probe_dst)
@@ -635,26 +711,19 @@ fn stage_tier3_e1_probe(
     }
     fs::write("/run/loam/expected-accounts.tsv", &accounts_tsv)
         .context("writing /run/loam/expected-accounts.tsv")?;
-    let dev_user = accounts
-        .users
-        .get("dev")
-        .context("E1 probe requires declared 'dev' user in accounts.json")?;
-    fs::write(
-        "/run/loam/e1-account.tsv",
-        format!("{}\t{}\t{}\n", dev_user.uid, dev_user.gid, dev_user.home),
-    )
-    .context("writing /run/loam/e1-account.tsv")?;
+    write_primary_user_probe_account(accounts)?;
     fs::copy(
         "/etc/loam/e1/e1-toolchain.txt",
         "/run/loam/e1-toolchain.txt",
     )
     .context("staging authenticated /run/loam/e1-toolchain.txt from verifier initrd")?;
 
+    // M2_SPEC.md §7.1: NO Wants=m1-probe.service here so E8 genuinely proves
+    // generator-driven multi-user.target.wants/m1-probe.service enablement.
     let probe_unit = format!(
         "[Unit]\n\
          Description=Loam M1 Tier 3 Cold-Boot & E1 Verification Probe\n\
-         After=multi-user.target {}\n\
-         Wants={}\n\
+         After=multi-user.target loam-boot-verify.service {}\n\
          SuccessAction=poweroff-immediate\n\
          FailureAction=poweroff-immediate\n\
          \n\
@@ -671,19 +740,21 @@ fn stage_tier3_e1_probe(
          \n\
          [Install]\n\
          WantedBy=multi-user.target\n",
-        app_svc.unit_name,
-        app_svc.unit_name,
-        app_svc.unit_name,
-        app_svc.socket,
-        mounted.apps_hex,
-        mounted.config_hex
+        app_svc.unit_name, app_svc.unit_name, app_svc.socket, mounted.apps_hex, mounted.config_hex
     );
-    fs::write(unit_dir.join("loam-tier3-probe.service"), probe_unit)?;
-    symlink(
-        "../loam-tier3-probe.service",
-        unit_dir.join("multi-user.target.wants/loam-tier3-probe.service"),
-    )?;
-    Ok(())
+    let unit_name = "loam-tier3-probe.service".to_string();
+    let unit_sha256 = sha256_hex(probe_unit.as_bytes());
+    let wants_dir = run_unit_dir.join("multi-user.target.wants");
+    fs::create_dir_all(&wants_dir)?;
+    let unit_path = run_unit_dir.join(&unit_name);
+    fs::write(&unit_path, &probe_unit)?;
+    fs::set_permissions(&unit_path, fs::Permissions::from_mode(0o644))?;
+    symlink(format!("../{unit_name}"), wants_dir.join(&unit_name))?;
+    Ok(TrustedInitrdProbe {
+        unit_name,
+        unit_sha256,
+        ordered_after_service: app_svc.unit_name.clone(),
+    })
 }
 
 fn materialize_accounts(

@@ -497,6 +497,8 @@ pub(crate) fn stage_workspace_sources(dst_ws: &Path) -> Result<()> {
         "loam-init",
         "loam-agent",
         "m1-probe-svc",
+        "loam-generator",
+        "loam-switch",
     ] {
         let member_fd = open_nofollow_child_dir(&crates_fd, member)?;
         let dst_crate = ensure_confined_dir(&dst_ws.join("crates").join(member))?;

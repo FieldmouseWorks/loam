@@ -12,12 +12,11 @@ use loam_core::seed::{
     SeedProducts, StateProduct, TrustExpectation, UnsignedSeedManifest, sha256_hex,
     sign_domain_payload, sign_seed, verify_domain_payload, verify_seed,
 };
-use loam_core::vendor_units::VendorUnitsBaseline;
 use serde::{Deserialize, Serialize};
 
 use crate::appliance::{DEFAULT_RPC_TIMEOUT, HostCounters};
 use crate::builder::create_unique_subdir;
-use crate::cache::{CachedAppsEntry, CachedBaseEntry, CachedConfigEntry};
+use crate::cache::{CACHE_INDEX_FILENAME, CachedAppsEntry, CachedBaseEntry, CachedConfigEntry};
 use crate::classify::{
     BuildReason, BuiltProductDigests, PlanReport, TransitionClass, plan_against_seed,
     plan_between_configs, plan_initial,
@@ -26,12 +25,9 @@ use crate::initrd::pack_tier3_assets;
 use crate::ir::{LinkedHost, UnitExec};
 use crate::linker::compile_manifest_file;
 use crate::modules::app_service;
-use crate::render::{RenderedConfig, render_config};
+use crate::render::{RenderedConfig, render_config_with_base_inputs};
 use crate::resolver::{ProductCacheKeys, ResolvedProducts, WarmProductSession};
-use crate::scratch::{
-    confine_scratch_path, ensure_confined_dir, read_confined_fixture_file,
-    write_atomic_scratch_file_group,
-};
+use crate::scratch::{confine_scratch_path, ensure_confined_dir, write_atomic_scratch_file_group};
 use crate::seed_lock::SeedLock;
 use crate::tier3::{
     KEY_ID, ensure_host_signing_key, validate_lock_satisfies_base_packages, validate_m1_tier3_apps,
@@ -206,11 +202,17 @@ pub fn verify_candidate_seed_and_attestation(
         cand_rendered.host_name,
         cand_rendered.target
     );
+    let expected_base_inputs = cand_rendered
+        .build_base_inputs_digest
+        .as_deref()
+        .context(
+            "candidate seed attestation verification requires explicit lock and workspace build inputs (pass --lock <seed.lock> and --workspace <dir>)",
+        )?;
     ensure!(
-        att.base_inputs_digest == cand_rendered.base_inputs_digest,
-        "build attestation base_inputs_digest '{}' != candidate '{}' (manifest base inputs diverged)",
+        att.base_inputs_digest == expected_base_inputs,
+        "build attestation base_inputs_digest '{}' != candidate '{}' (manifest/lock/workspace base inputs diverged)",
         att.base_inputs_digest,
-        cand_rendered.base_inputs_digest
+        expected_base_inputs
     );
     ensure!(
         att.apps_inputs_digest == cand_rendered.apps_inputs_digest,
@@ -276,23 +278,18 @@ pub fn run_loam_build(opts: &BuildOptions) -> Result<BuildReport> {
     let mut host_counters = HostCounters::default();
     let linked = compile_manifest_file(&opts.manifest_path)
         .map_err(|diags| anyhow::anyhow!("manifest compilation failed: {diags:?}"))?;
-    host_counters.config_render_count += 1;
-    let rendered = render_config(&linked)?;
-
-    let (probe_app, app_entry, expected_msg) = extract_probe_app_contract(&linked, &rendered)?;
     let (lock, lock_sha256, lock_dir) = SeedLock::from_file(&opts.lock_path)?;
     validate_lock_satisfies_base_packages(&linked, &lock)?;
     let cache_dir = confine_scratch_path(&scratch_dir.join("cache"))?;
     let verified = lock.verify_cache(&cache_dir, &lock_dir)?;
-    let vendor_baseline = load_vendor_baseline(&opts.manifest_path, &linked)?;
+    let vendor_baseline = linked.vendor_units_baseline.clone();
 
     let prev_seed_opt = load_optional_against_seed(opts, &linked)?;
-    let prev_rendered_opt = load_optional_prev_manifest(opts)?;
     let (sk, pk) = ensure_host_signing_key(&scratch_dir)?;
 
     let warm_dir = ensure_confined_dir(&scratch_dir.join("warm-store"))?;
     let store_disk = warm_dir.join("seed-store.ext4");
-    let cache_index_path = warm_dir.join("cache-index.json");
+    let cache_index_path = warm_dir.join(CACHE_INDEX_FILENAME);
     let run_dir = create_unique_subdir(&scratch_dir, "build-runs")?;
 
     let mut sess = WarmProductSession::start(
@@ -307,6 +304,13 @@ pub fn run_loam_build(opts: &BuildOptions) -> Result<BuildReport> {
         &pk,
         &mut host_counters,
     )?;
+
+    // S11 & R2-5: Compute rendered config & base_inputs_digest from the exact staged
+    // workspace snapshot and selected SeedLock shared with base cache key.
+    let prev_rendered_opt = load_optional_prev_manifest(opts, &sess.staged_workspace, &lock)?;
+    host_counters.config_render_count += 1;
+    let rendered = render_config_with_base_inputs(&linked, &sess.staged_workspace, &lock)?;
+    let (probe_app, app_entry, expected_msg) = extract_probe_app_contract(&linked, &rendered)?;
 
     let empty_raw = BTreeMap::new();
     let empty_b64 = BTreeMap::new();
@@ -574,12 +578,20 @@ fn pack_and_sign_seed(
     Ok((tier3_assets, signed, signed_bytes, seed_sha256))
 }
 
-fn load_optional_prev_manifest(opts: &BuildOptions) -> Result<Option<RenderedConfig>> {
+fn load_optional_prev_manifest(
+    opts: &BuildOptions,
+    workspace_dir: &Path,
+    lock: &SeedLock,
+) -> Result<Option<RenderedConfig>> {
     match &opts.against_manifest {
         Some(p) => {
             let l = compile_manifest_file(p)
                 .map_err(|diags| anyhow::anyhow!("previous manifest failed: {diags:?}"))?;
-            Ok(Some(render_config(&l)?))
+            Ok(Some(render_config_with_base_inputs(
+                &l,
+                workspace_dir,
+                lock,
+            )?))
         }
         None => Ok(None),
     }
@@ -677,23 +689,6 @@ pub(crate) fn extract_probe_app_contract(
         .clone()
         .context("m1-probe.service missing message")?;
     Ok((app_ref.app.clone(), entry, msg))
-}
-
-pub(crate) fn load_vendor_baseline(
-    manifest_path: &Path,
-    linked: &LinkedHost,
-) -> Result<VendorUnitsBaseline> {
-    let manifest_dir = match manifest_path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => PathBuf::from("."),
-    };
-    let raw = read_confined_fixture_file(&manifest_dir, &linked.base_vendor_units_baseline)
-        .context("reading confined vendor units baseline")?;
-    let text = String::from_utf8(raw).context("vendor units baseline is not UTF-8")?;
-    let b: VendorUnitsBaseline =
-        toml::from_str(&text).context("parsing vendor units baseline TOML")?;
-    b.validate()?;
-    Ok(b)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -810,16 +805,16 @@ mod tests {
             ca_bundle_bytes: 1,
             vendor_passwd_entries: 1,
             vendor_group_entries: 1,
+            pam_files: 27,
+            pam_tree_sha256: format!("sha256:{}", "f".repeat(64)),
         }
     }
 
-    #[test]
-    fn candidate_attestation_rejects_added_package_extra_app_or_tamper() {
-        let (sk, pk) = generate_ed25519_keypair().unwrap();
-        let src = include_str!("../../../fixtures/m1-host.toml");
-        let linked = compile_manifest_str("fixtures/m1-host.toml", src).unwrap();
-        let rendered = render_config(&linked).unwrap();
-
+    fn make_signed_test_candidate(
+        linked: &LinkedHost,
+        rendered: &RenderedConfig,
+        sk: &[u8; 32],
+    ) -> (Vec<u8>, Vec<u8>) {
         let base = CachedBaseEntry {
             base_erofs_verity_digest: format!("fsverity-sha256:{}", "a".repeat(64)),
             base_abi_id: format!("sha256:{}", "1".repeat(64)),
@@ -840,8 +835,8 @@ mod tests {
             binary: "m1-probe/bin/m1-probe-svc".into(),
         };
         let unsigned = assemble_unsigned_seed(
-            &linked,
-            &rendered,
+            linked,
+            rendered,
             &base,
             &apps,
             &cfg,
@@ -851,7 +846,7 @@ mod tests {
             "m1-probe",
             app_entry,
         );
-        let (_, seed_bytes, seed_sha) = sign_seed(unsigned, &sk, KEY_ID).unwrap();
+        let (_, seed_bytes, seed_sha) = sign_seed(unsigned, sk, KEY_ID).unwrap();
         let att = BuildAttestation {
             schema: BUILD_ATTESTATION_SCHEMA,
             seed_sha256: seed_sha,
@@ -869,20 +864,66 @@ mod tests {
             apps_requires_base: apps.requires_base.clone(),
             config_erofs_verity_digest: cfg.config_erofs_verity_digest.clone(),
         };
-        let att_bytes = att.to_signed_bytes(&sk).unwrap();
+        (seed_bytes, att.to_signed_bytes(sk).unwrap())
+    }
+
+    #[test]
+    fn candidate_attestation_rejects_added_package_extra_app_or_tamper() {
+        let (sk, pk) = generate_ed25519_keypair().unwrap();
+        let ws_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let (lock, _, _) = SeedLock::from_file(&ws_root.join("fixtures/seed.lock")).unwrap();
+        let src = include_str!("../../../fixtures/m1-host.toml");
+        let linked = compile_manifest_str("fixtures/m1-host.toml", src).unwrap();
+        let rendered = render_config_with_base_inputs(&linked, ws_root, &lock).unwrap();
+        let (seed_bytes, att_bytes) = make_signed_test_candidate(&linked, &rendered, &sk);
 
         // Matching candidate passes.
         verify_candidate_seed_and_attestation(&seed_bytes, &att_bytes, &pk, &rendered)
             .expect("matching candidate seed + attestation must verify");
 
+        // R2-5: pure render without lock/workspace build inputs must fail closed!
+        let pure_rendered = crate::render::render_config(&linked).unwrap();
+        assert!(
+            verify_candidate_seed_and_attestation(&seed_bytes, &att_bytes, &pk, &pure_rendered)
+                .is_err()
+        );
+
+        // S11 & R2-5: changing selected SeedLock (e.g. different Arch snapshot or toolchain)
+        // invalidates base_inputs_digest and rejects a stale attestation!
+        let mut alt_lock = lock.clone();
+        alt_lock.arch_archive.snapshot_date = "2026-12-29".into();
+        let alt_lock_rendered =
+            render_config_with_base_inputs(&linked, ws_root, &alt_lock).unwrap();
+        let err_lock =
+            verify_candidate_seed_and_attestation(&seed_bytes, &att_bytes, &pk, &alt_lock_rendered)
+                .expect_err("must reject candidate rendered with different lock");
+        assert!(err_lock.to_string().contains("base_inputs_digest"));
+
         // R2-1: adding an undeclared package (`jq`) to candidate manifest MUST reject.
         let mut with_jq = linked.clone();
         with_jq.base_packages.push("jq".into());
-        let with_jq_rendered = render_config(&with_jq).unwrap();
+        let with_jq_rendered = render_config_with_base_inputs(&with_jq, ws_root, &lock).unwrap();
         let err_jq =
             verify_candidate_seed_and_attestation(&seed_bytes, &att_bytes, &pk, &with_jq_rendered)
                 .expect_err("must reject candidate manifest with added package");
         assert!(err_jq.to_string().contains("base_inputs_digest"));
+
+        // S11: changing reviewed vendor baseline contents MUST invalidate base_inputs_digest
+        // and reject a stale attestation!
+        let mut with_alt_baseline = linked.clone();
+        with_alt_baseline
+            .vendor_units_baseline
+            .allowed_vendor_edges
+            .insert("extra-reviewed.target".into());
+        let with_alt_rendered =
+            render_config_with_base_inputs(&with_alt_baseline, ws_root, &lock).unwrap();
+        let err_base =
+            verify_candidate_seed_and_attestation(&seed_bytes, &att_bytes, &pk, &with_alt_rendered)
+                .expect_err("must reject candidate with changed vendor baseline contents");
+        assert!(err_base.to_string().contains("base_inputs_digest"));
 
         // R2-1: adding a second app to candidate manifest MUST reject.
         let mut with_extra_app = linked;
@@ -893,7 +934,8 @@ mod tests {
                 binary: "bin/extra".into(),
             },
         );
-        let with_extra_rendered = render_config(&with_extra_app).unwrap();
+        let with_extra_rendered =
+            render_config_with_base_inputs(&with_extra_app, ws_root, &lock).unwrap();
         let err_app = verify_candidate_seed_and_attestation(
             &seed_bytes,
             &att_bytes,

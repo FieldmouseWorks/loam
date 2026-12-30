@@ -10,19 +10,20 @@ use crate::classify::{
     BuiltProductDigests, TransitionClass, plan_against_seed, plan_between_configs,
 };
 use crate::ir::StateContractSpec;
-use crate::linker::{compile_manifest_str, decode_manifest_str};
+use crate::linker::{compile_manifest_str_in_dir, decode_manifest_str};
 use crate::render::{RenderedConfig, render_config};
 use crate::schema::HostManifest;
-use crate::tier1::{Tier1CaseOutcome, push_result};
+use crate::tier1::{Tier1CaseOutcome, Tier1Manifest, push_result};
 
-pub(crate) fn run_classifier_cases(file: &str, src: &str, cases: &mut Vec<Tier1CaseOutcome>) {
+pub(crate) fn run_classifier_cases(m: Tier1Manifest<'_>, cases: &mut Vec<Tier1CaseOutcome>) {
     let res = (|| -> Result<String, String> {
-        let (base_manifest, _) = decode_manifest_str(file, src).map_err(|d| format!("{d:?}"))?;
-        let r1 = compile_and_render_manifest(file, &base_manifest)?;
+        let (base_manifest, _) =
+            decode_manifest_str(m.file, m.src).map_err(|d| format!("{d:?}"))?;
+        let r1 = compile_and_render_manifest(m, &base_manifest)?;
         let abi = format!("sha256:{}", "a".repeat(64));
-        check_live_and_noop_plans(file, &base_manifest, &r1, &abi)?;
-        check_trial_boot_and_abi_plans(file, &base_manifest, &r1, &abi)?;
-        check_seed_fail_closed_plans(file, &base_manifest, &r1)?;
+        check_live_and_noop_plans(m, &base_manifest, &r1, &abi)?;
+        check_trial_boot_and_abi_plans(m, &base_manifest, &r1, &abi)?;
+        check_seed_fail_closed_plans(m, &base_manifest, &r1)?;
         Ok("verified no-deploy, live config/runner/app-input, trial-boot, ABI-rejected, and fail-closed seed planning".into())
     })();
     push_result(
@@ -34,8 +35,8 @@ pub(crate) fn run_classifier_cases(file: &str, src: &str, cases: &mut Vec<Tier1C
     );
 }
 
-pub(crate) fn check_i7_state_migration_cases(file: &str, src: &str) -> Result<String, String> {
-    let l1 = compile_manifest_str(file, src).map_err(|d| format!("{d:?}"))?;
+pub(crate) fn check_i7_state_migration_cases(m: Tier1Manifest<'_>) -> Result<String, String> {
+    let l1 = compile_manifest_str_in_dir(m.file, m.src, m.dir).map_err(|d| format!("{d:?}"))?;
     let r1 = render_config(&l1).map_err(|e| format!("{e:#}"))?;
     let existing = BTreeMap::from([("/persist/var/lib/loam".into(), 1u32)]);
 
@@ -213,14 +214,18 @@ fn check_i7_reintroduced_fallback_case(r1: &RenderedConfig) -> Result<(), String
     Ok(())
 }
 
-fn compile_and_render_manifest(file: &str, m: &HostManifest) -> Result<RenderedConfig, String> {
+fn compile_and_render_manifest(
+    ctx: Tier1Manifest<'_>,
+    m: &HostManifest,
+) -> Result<RenderedConfig, String> {
     let toml_text = toml::to_string(m).map_err(|e| format!("serializing mutated manifest: {e}"))?;
-    let linked = compile_manifest_str(file, &toml_text).map_err(|d| format!("{d:?}"))?;
+    let linked =
+        compile_manifest_str_in_dir(ctx.file, &toml_text, ctx.dir).map_err(|d| format!("{d:?}"))?;
     render_config(&linked).map_err(|e| format!("{e:#}"))
 }
 
 fn check_live_and_noop_plans(
-    file: &str,
+    ctx: Tier1Manifest<'_>,
     base_manifest: &HostManifest,
     r1: &RenderedConfig,
     abi: &str,
@@ -253,7 +258,7 @@ fn check_live_and_noop_plans(
         .as_mut()
         .ok_or_else(|| "manifest missing [modules.app_service]".to_string())?;
     svc.message.push_str("-edited");
-    let r_msg = compile_and_render_manifest(file, &m_msg)?;
+    let r_msg = compile_and_render_manifest(ctx, &m_msg)?;
     if r_msg.boot_critical_digest != r1.boot_critical_digest {
         return Err("message-only edit mutated boot_critical_digest".into());
     }
@@ -284,7 +289,7 @@ fn check_live_and_noop_plans(
     if let Some(spec) = m_app.apps.get_mut("m1-probe") {
         spec.source.push_str("-v2");
     }
-    let r_app = compile_and_render_manifest(file, &m_app)?;
+    let r_app = compile_and_render_manifest(ctx, &m_app)?;
     let p_app = plan_between_configs(
         r1,
         &r_app,
@@ -304,11 +309,11 @@ fn check_live_and_noop_plans(
     }
 
     // S9 + R2-8: runner definition, timezone, and confirm_seconds edits classify Live.
-    check_runner_and_deploy_live_plans(file, base_manifest, r1, abi)
+    check_runner_and_deploy_live_plans(ctx, base_manifest, r1, abi)
 }
 
 fn check_runner_and_deploy_live_plans(
-    file: &str,
+    ctx: Tier1Manifest<'_>,
     base_manifest: &HostManifest,
     r1: &RenderedConfig,
     abi: &str,
@@ -324,7 +329,7 @@ fn check_runner_and_deploy_live_plans(
         .ok_or_else(|| "manifest has no [[runner]] entries".to_string())?;
     let expected_runner_unit = format!("{}.service", first_runner.name);
     first_runner.repository.push_str("-moved");
-    let r_runner = compile_and_render_manifest(file, &m_runner)?;
+    let r_runner = compile_and_render_manifest(ctx, &m_runner)?;
     let p_runner = plan_between_configs(
         r1,
         &r_runner,
@@ -350,7 +355,7 @@ fn check_runner_and_deploy_live_plans(
     } else {
         "UTC".into()
     };
-    let r_tz = compile_and_render_manifest(file, &m_tz)?;
+    let r_tz = compile_and_render_manifest(ctx, &m_tz)?;
     let p_tz = plan_between_configs(
         r1,
         &r_tz,
@@ -373,7 +378,7 @@ fn check_runner_and_deploy_live_plans(
     } else {
         600
     };
-    let r_confirm = compile_and_render_manifest(file, &m_confirm)?;
+    let r_confirm = compile_and_render_manifest(ctx, &m_confirm)?;
     let p_confirm = plan_between_configs(
         r1,
         &r_confirm,
@@ -395,7 +400,7 @@ fn check_runner_and_deploy_live_plans(
 }
 
 fn check_trial_boot_and_abi_plans(
-    file: &str,
+    ctx: Tier1Manifest<'_>,
     base_manifest: &HostManifest,
     r1: &RenderedConfig,
     abi: &str,
@@ -406,7 +411,7 @@ fn check_trial_boot_and_abi_plans(
     // S8: base package change -> TrialBoot AND invalidates apps (cannot reuse apps across base ABI).
     let mut m_pkg = base_manifest.clone();
     m_pkg.base.packages.push("jq".into());
-    let r_pkg = compile_and_render_manifest(file, &m_pkg)?;
+    let r_pkg = compile_and_render_manifest(ctx, &m_pkg)?;
     let p_pkg = plan_between_configs(
         r1,
         &r_pkg,
@@ -446,7 +451,7 @@ fn check_trial_boot_and_abi_plans(
 }
 
 fn check_seed_fail_closed_plans(
-    file: &str,
+    ctx: Tier1Manifest<'_>,
     base_manifest: &HostManifest,
     r1: &RenderedConfig,
 ) -> Result<(), String> {
@@ -466,7 +471,7 @@ fn check_seed_fail_closed_plans(
     }
     let mut m_jq = base_manifest.clone();
     m_jq.base.packages.push("jq".into());
-    let r_jq = compile_and_render_manifest(file, &m_jq)?;
+    let r_jq = compile_and_render_manifest(ctx, &m_jq)?;
     let p_jq_both = plan_against_seed(
         &prev_seed,
         &r_jq,
@@ -494,7 +499,7 @@ fn check_seed_fail_closed_plans(
         .next()
         .ok_or_else(|| "manifest has no declared users".to_string())?;
     first_user.uid = unused_uid;
-    let r_uid = compile_and_render_manifest(file, &m_uid)?;
+    let r_uid = compile_and_render_manifest(ctx, &m_uid)?;
     let p_uid_no_prev = plan_against_seed(
         &prev_seed,
         &r_uid,
@@ -528,7 +533,7 @@ fn check_seed_fail_closed_plans(
 
     // S2 + R2-3 + R3-6: built-digest path checks existing_schemas, stale config digest,
     // and never emits app restarts alongside NoDeploy when built app digest is unchanged.
-    check_seed_built_digest_guards(file, base_manifest, &prev_seed, r1)
+    check_seed_built_digest_guards(ctx, base_manifest, &prev_seed, r1)
 }
 
 fn pick_unused_uid(used: &BTreeSet<u32>) -> Result<u32, String> {
@@ -538,7 +543,7 @@ fn pick_unused_uid(used: &BTreeSet<u32>) -> Result<u32, String> {
 }
 
 fn check_seed_built_digest_guards(
-    file: &str,
+    ctx: Tier1Manifest<'_>,
     base_manifest: &HostManifest,
     prev_seed: &SeedManifest,
     r1: &RenderedConfig,
@@ -568,7 +573,7 @@ fn check_seed_built_digest_guards(
     if let Some(spec) = m_alt_src.apps.get_mut("m1-probe") {
         spec.source.push_str("-alt");
     }
-    let r_alt_src = compile_and_render_manifest(file, &m_alt_src)?;
+    let r_alt_src = compile_and_render_manifest(ctx, &m_alt_src)?;
     let p_noop_src = plan_against_seed(
         prev_seed,
         r1,

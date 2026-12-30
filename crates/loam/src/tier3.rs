@@ -33,8 +33,8 @@ use crate::pinned_fd::write_new_pinned_readonly_scratch_file;
 use crate::render::{RenderedConfig, render_config};
 use crate::scratch::{
     confine_scratch_file, confine_scratch_path, create_exclusive_scratch_file, ensure_confined_dir,
-    hardlink_to_new_scratch_file, open_readonly_scratch_file, read_confined_fixture_file,
-    write_new_scratch_file, write_new_scratch_file_with_mode,
+    hardlink_to_new_scratch_file, open_readonly_scratch_file, write_new_scratch_file,
+    write_new_scratch_file_with_mode,
 };
 use crate::seed_lock::{SeedLock, VerifiedSeedCache};
 use crate::tier1::EXPECTED_SIX_RUNNERS;
@@ -287,15 +287,8 @@ fn build_and_sign_step2_seed(
     let (lock, lock_sha256, lock_dir) = SeedLock::from_file(lock_path)?;
     let cache_dir = confine_scratch_path(&scratch_dir.join("cache"))?;
     let verified = lock.verify_cache(&cache_dir, &lock_dir)?;
-
-    let baseline_bytes =
-        read_confined_fixture_file(manifest_dir, &linked.base_vendor_units_baseline)
-            .context("reading confined vendor units baseline")?;
-    let baseline_text =
-        String::from_utf8(baseline_bytes).context("vendor units baseline is not UTF-8")?;
-    let vendor_baseline: VendorUnitsBaseline =
-        toml::from_str(&baseline_text).context("parsing vendor units baseline TOML")?;
-    vendor_baseline.validate()?;
+    let vendor_baseline = &linked.vendor_units_baseline;
+    let _ = manifest_dir;
 
     let (sk, pk) = ensure_host_signing_key(scratch_dir)?;
     let loam_init = build_fhs_binary("loam-init", scratch_dir, tmpdir)?;
@@ -310,14 +303,8 @@ fn build_and_sign_step2_seed(
     )?;
 
     let in_dir = ensure_confined_dir(&run_dir.join("in"))?;
-    let (app_entry_name, app_entry) = stage_builder_inputs(
-        linked,
-        rendered,
-        &lock,
-        &verified,
-        &vendor_baseline,
-        &in_dir,
-    )?;
+    let (app_entry_name, app_entry) =
+        stage_builder_inputs(linked, rendered, &lock, &verified, vendor_baseline, &in_dir)?;
 
     let store_disk = create_sparse_raw_disk(&run_dir.join("seed-store.ext4"), STORE_SIZE_BYTES)?;
     let overlay = create_builder_overlay(

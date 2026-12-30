@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use loam_core::app_ref::AppRef;
+use loam_core::vendor_units::{VendorUnitsBaseline, VendorUnitsIndex};
 
 use crate::diag::{
     Diagnostic, SourceMap, Span, byte_offset_to_line_col, contains_forbidden_secret_marker,
@@ -14,7 +15,22 @@ use crate::ir::{
 use crate::modules::{boot_inv, health};
 use crate::registry::{STATIC_MODULES, declare_all, declare_in_order};
 use crate::schema::{CANONICAL_TARGET, HostManifest, SUPPORTED_SCHEMA};
+use crate::scratch::read_confined_fixture_file;
 use crate::validate::validate_linked;
+
+/// Returns the compile-time repository `fixtures/` directory for pure
+/// in-memory unit tests without a manifest path (never depends on process CWD).
+pub fn default_fixtures_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
+}
+
+/// Normalizes a manifest file's parent directory (turning empty parent into `.`).
+pub fn manifest_fixture_dir(path: &Path) -> PathBuf {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
 
 /// Runs the full 5-phase compiler pipeline (`Decode -> Declare -> Resolve ->
 /// Link -> Validate`) on a TOML manifest file.
@@ -26,26 +42,42 @@ pub fn compile_manifest_file(path: &Path) -> Result<LinkedHost, Vec<Diagnostic>>
             format!("failed to read manifest '{file}': {e}"),
         )]
     })?;
-    compile_manifest_str(&file, &src)
+    let fixture_dir = manifest_fixture_dir(path);
+    compile_manifest_str_in_dir(&file, &src, &fixture_dir)
 }
 
-/// Runs the full 5-phase compiler pipeline on an in-memory TOML manifest string.
+/// Runs the full 5-phase compiler pipeline on an in-memory TOML manifest string,
+/// resolving supplemental baselines against the repository `fixtures/` directory
+/// independently of process working directory (`R2-1`).
 pub fn compile_manifest_str(file: &str, src: &str) -> Result<LinkedHost, Vec<Diagnostic>> {
+    let fixture_dir = default_fixtures_dir();
+    compile_manifest_str_in_dir(file, src, &fixture_dir)
+}
+
+/// Runs the full 5-phase compiler pipeline on an in-memory TOML manifest string
+/// using an explicit `fixture_dir` (`R2-1`).
+pub fn compile_manifest_str_in_dir(
+    file: &str,
+    src: &str,
+    fixture_dir: &Path,
+) -> Result<LinkedHost, Vec<Diagnostic>> {
     let order: Vec<usize> = (0..STATIC_MODULES.len()).collect();
-    compile_manifest_with_order(file, src, &order)
+    compile_manifest_with_order_in_dir(file, src, &order, fixture_dir)
 }
 
 /// Runs the full 5-phase pipeline with an explicit module declaration
 /// permutation (used by `E4` to prove declaration-order independence).
-pub fn compile_manifest_with_order(
+pub fn compile_manifest_with_order_in_dir(
     file: &str,
     src: &str,
     module_order: &[usize],
+    fixture_dir: &Path,
 ) -> Result<LinkedHost, Vec<Diagnostic>> {
     let (manifest, source_map) = decode_manifest_str(file, src)?;
     let facts = HostFacts {
         manifest: &manifest,
         source_map: &source_map,
+        fixture_dir,
     };
     let contributions = declare_in_order(&facts, module_order)?;
     link_contributions(&facts, contributions)
@@ -93,17 +125,48 @@ pub fn decode_manifest_str(
 
 /// Runs Phase 1 + Phase 2 and returns raw `Contribution`s before linking so
 /// `E5`/`E6` negative tests can inject linker-level defects directly.
-pub fn decode_and_declare(
+pub fn decode_and_declare_in_dir(
     file: &str,
     src: &str,
+    fixture_dir: &Path,
 ) -> Result<(HostManifest, SourceMap, Vec<Contribution>), Vec<Diagnostic>> {
     let (manifest, source_map) = decode_manifest_str(file, src)?;
     let facts = HostFacts {
         manifest: &manifest,
         source_map: &source_map,
+        fixture_dir,
     };
     let contributions = declare_all(&facts)?;
     Ok((manifest, source_map, contributions))
+}
+
+/// Resolves and fully validates (`S9`) the manifest-selected
+/// `base.vendor_units_baseline` strictly from `facts.fixture_dir` (`R2-1`,
+/// zero CWD-dependent guessing).
+fn resolve_manifest_vendor_baseline(
+    facts: &HostFacts<'_>,
+) -> Result<(VendorUnitsBaseline, VendorUnitsIndex), Diagnostic> {
+    let rel = &facts.manifest.base.vendor_units_baseline;
+    let span = facts.source_map.span_for(
+        "base.vendor_units_baseline",
+        Some("linker"),
+        Some("vendor units baseline"),
+    );
+    let make_err =
+        |msg: String| Diagnostic::error("E_VENDOR_BASELINE", msg).with_span(span.clone());
+    let raw = read_confined_fixture_file(facts.fixture_dir, rel)
+        .map_err(|e| make_err(format!("loading vendor_units_baseline '{rel}': {e:#}")))?;
+    let text = String::from_utf8(raw)
+        .map_err(|e| make_err(format!("vendor_units_baseline '{rel}' is not UTF-8: {e}")))?;
+    let baseline: VendorUnitsBaseline = toml::from_str(&text)
+        .map_err(|e| make_err(format!("parsing vendor_units_baseline '{rel}': {e}")))?;
+    baseline
+        .validate()
+        .map_err(|e| make_err(format!("validating vendor_units_baseline '{rel}': {e:#}")))?;
+    let index = baseline
+        .to_index()
+        .map_err(|e| make_err(format!("indexing vendor_units_baseline '{rel}': {e:#}")))?;
+    Ok((baseline, index))
 }
 
 /// Runs Phases 3 (`Resolve`), 4 (`Link`), and 5 (`Validate`) over pure module
@@ -114,9 +177,18 @@ pub fn link_contributions(
     contributions: Vec<Contribution>,
 ) -> Result<LinkedHost, Vec<Diagnostic>> {
     let mut diags = Vec::new();
+    let (vendor_units_baseline, vendor_units_index) = match resolve_manifest_vendor_baseline(facts)
+    {
+        Ok(pair) => pair,
+        Err(diag) => {
+            diags.push(diag);
+            sort_diagnostics(&mut diags);
+            return Err(diags);
+        }
+    };
     let resolved = resolve_capabilities(&contributions, &mut diags);
     let (resources, boot_blockers) = link_resources(facts, &contributions, &resolved, &mut diags);
-    let state_contracts = validate_linked(facts, &resources, &mut diags);
+    let state_contracts = validate_linked(facts, &resources, &vendor_units_index, &mut diags);
 
     if !diags.is_empty() {
         sort_diagnostics(&mut diags);
@@ -135,6 +207,8 @@ pub fn link_contributions(
         base_distribution: facts.manifest.base.distribution.clone(),
         base_kernel_package: facts.manifest.base.kernel_package.clone(),
         base_vendor_units_baseline: facts.manifest.base.vendor_units_baseline.clone(),
+        vendor_units_baseline,
+        vendor_units_index,
         base_packages,
         confirm_seconds: facts.manifest.deploy.confirm_seconds,
         apps: facts.manifest.apps.clone(),

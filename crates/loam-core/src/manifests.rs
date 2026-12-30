@@ -74,6 +74,16 @@ pub enum BootSelection {
     DirectSeed,
 }
 
+/// Optional initrd-injected KVM verification probe unit recorded inside the
+/// read-only `/run/loam/trust/boot-context.json` (`None` on all production boots).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedInitrdProbe {
+    pub unit_name: String,
+    pub unit_sha256: String,
+    pub ordered_after_service: String,
+}
+
 /// Read-only runtime boot context written by `loam-init` inside
 /// `/run/loam/trust/boot-context.json` before `switch_root` (`M2_SPEC.md` §3.4).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -95,6 +105,8 @@ pub struct BootContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consumed_trial_id: Option<String>,
     pub boot_critical_masks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_initrd_probe: Option<TrustedInitrdProbe>,
 }
 
 /// Atomic boot-verification result published by `loam-boot-verify.service` at
