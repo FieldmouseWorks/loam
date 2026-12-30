@@ -1,0 +1,91 @@
+{
+  "conary": "note v1",
+  "change": "0gwm608mmwffmcfh45rqprqt3e",
+  "repo": {
+    "owner": "FieldmouseWorks",
+    "name": "loam"
+  },
+  "pr": 13,
+  "url": "https://github.com/FieldmouseWorks/loam/pull/13",
+  "summary": "loam: use test binary directory instead of hardcoded target path in scratch test",
+  "task": null,
+  "author": {
+    "kind": "agent",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "375495344ee2832e8b8f159377e7b5e279576a50f967dd82f5034c03b78dff69",
+    "before": "32101ad4133de36bf775f07929873b0633c77015",
+    "after": "74037d5f9fb0d6f4b821d75f311e61e7a1b80fc9",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1798671992000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "CodeQL",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/runs/163633984523"
+    },
+    {
+      "kind": "ci",
+      "check": "changes",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/52858495625/job/163633738595"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/52858494839/job/163633733748"
+    },
+    {
+      "kind": "ci",
+      "check": "Analyze (actions)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/52858490735/job/163633729985"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#13)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/52858494839"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#13)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/52858494839"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#13)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/52858494839"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#13)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/52858494839"
+    },
+    {
+      "kind": "ci",
+      "check": "attest / attest",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/52858495625/job/163634621914"
+    },
+    {
+      "kind": "ci",
+      "check": "cargo",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/52858495625/job/163633847965"
+    }
+  ]
+}
