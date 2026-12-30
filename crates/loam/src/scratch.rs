@@ -860,10 +860,12 @@ mod tests {
             }
         }
 
-        let target_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target")
+        let target_dir = std::env::current_exe()
+            .expect("test binary path")
+            .parent()
+            .expect("test binary has parent directory")
             .canonicalize()
-            .expect("workspace target dir exists");
+            .expect("test binary directory exists");
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
