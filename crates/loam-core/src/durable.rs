@@ -123,8 +123,33 @@ pub fn write_atomic_durable_under(
     bytes: &[u8],
     mode: u32,
 ) -> Result<()> {
+    write_atomic_durable_under_with_pre_rename_check(root_dir, rel_path, bytes, mode, || Ok(()))
+}
+
+/// Variant of [`write_atomic_durable_under`] that runs `pre_rename_check`
+/// AFTER writing, chmodding, and `fsync`ing the temporary file and IMMEDIATELY
+/// BEFORE the authoritative `renameat` (`M2_SPEC.md` §6.3 step 6, `S4`). If
+/// `pre_rename_check` returns `Err`, the temporary file is unlinked and the
+/// previous target remains untouched.
+pub fn write_atomic_durable_under_with_pre_rename_check<E, F>(
+    root_dir: &Path,
+    rel_path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    pre_rename_check: F,
+) -> std::result::Result<(), E>
+where
+    E: From<anyhow::Error>,
+    F: FnOnce() -> std::result::Result<(), E>,
+{
     let (parent_fd, file_name) = open_parent_dir_under(root_dir, rel_path, true, 0o755)?;
-    write_atomic_durable_in_dir(parent_fd.as_fd(), &file_name, bytes, mode)
+    write_atomic_durable_in_dir_with_pre_rename_check(
+        parent_fd.as_fd(),
+        &file_name,
+        bytes,
+        mode,
+        pre_rename_check,
+    )
 }
 
 /// Durably and atomically writes `bytes` to `file_name` directly inside
@@ -135,6 +160,22 @@ pub fn write_atomic_durable_in_dir(
     bytes: &[u8],
     mode: u32,
 ) -> Result<()> {
+    write_atomic_durable_in_dir_with_pre_rename_check(parent_fd, file_name, bytes, mode, || Ok(()))
+}
+
+/// Core checked atomic durable write running `pre_rename_check` right after
+/// temp-file `fsync` and immediately before `renameat` (`S4`).
+pub fn write_atomic_durable_in_dir_with_pre_rename_check<E, F>(
+    parent_fd: BorrowedFd<'_>,
+    file_name: &str,
+    bytes: &[u8],
+    mode: u32,
+    pre_rename_check: F,
+) -> std::result::Result<(), E>
+where
+    E: From<anyhow::Error>,
+    F: FnOnce() -> std::result::Result<(), E>,
+{
     validate_single_component(file_name)?;
     let mut rand = [0u8; 8];
     getrandom::fill(&mut rand).map_err(|e| anyhow::anyhow!("CSPRNG failed: {e}"))?;
@@ -162,6 +203,11 @@ pub fn write_atomic_durable_in_dir(
     drop(tmp_file);
     if let Err(err) = write_res {
         let _ = unlinkat(parent_fd, tmp_name.as_str(), AtFlags::empty());
+        return Err(err.into());
+    }
+
+    if let Err(err) = pre_rename_check() {
+        let _ = unlinkat(parent_fd, tmp_name.as_str(), AtFlags::empty());
         return Err(err);
     }
 
@@ -169,7 +215,7 @@ pub fn write_atomic_durable_in_dir(
         .with_context(|| format!("renameat '{tmp_name}' -> '{file_name}'"))
     {
         let _ = unlinkat(parent_fd, tmp_name.as_str(), AtFlags::empty());
-        return Err(err);
+        return Err(err.into());
     }
 
     fsync(parent_fd).with_context(|| format!("fsync parent directory after '{file_name}'"))?;
@@ -443,15 +489,29 @@ fn validate_single_component(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Generates a fresh 128-bit lowercase hex transaction / trial identifier from
+/// the OS CSPRNG (`getrandom`).
+pub fn random_tx_id() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("CSPRNG failed: {e}"))?;
+    Ok(hex::encode(bytes))
+}
+
 /// Returns Linux `CLOCK_MONOTONIC` milliseconds (strictly monotonic within one
 /// kernel boot session, immune to wall-clock jumps).
 pub fn monotonic_now_ms() -> Result<u64> {
+    Ok(monotonic_now_usec()? / 1_000)
+}
+
+/// Returns Linux `CLOCK_MONOTONIC` microseconds (matching systemd D-Bus
+/// `NextElapseUSecMonotonic`).
+pub fn monotonic_now_usec() -> Result<u64> {
     let ts = clock_gettime(ClockId::Monotonic);
     let secs = u64::try_from(ts.tv_sec).context("negative CLOCK_MONOTONIC seconds")?;
     let nsecs = u64::try_from(ts.tv_nsec).context("negative CLOCK_MONOTONIC nanoseconds")?;
-    secs.checked_mul(1000)
-        .and_then(|ms| ms.checked_add(nsecs / 1_000_000))
-        .context("CLOCK_MONOTONIC milliseconds overflow")
+    secs.checked_mul(1_000_000)
+        .and_then(|us| us.checked_add(nsecs / 1_000))
+        .context("CLOCK_MONOTONIC microseconds overflow")
 }
 
 /// Reads and validates the kernel boot session UUID from
@@ -684,6 +744,27 @@ mod tests {
             let err = read_confined_root_owned_file_under(&root, rel).unwrap_err();
             assert!(format!("{err:#}").contains("owned by root"));
         }
+
+        // S4: Pre-rename check failure leaves existing target untouched and cleans temp file.
+        let aborted: Result<()> = write_atomic_durable_under_with_pre_rename_check(
+            &root,
+            rel,
+            b"{\"rev\":2}",
+            0o644,
+            || bail!("deadline expired right before rename"),
+        );
+        assert!(aborted.is_err());
+        assert_eq!(fs::read(root.join(rel)).unwrap(), b"{\"ok\":true}");
+        let entries: Vec<_> = fs::read_dir(root.join("dir"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".auth.json.tmp."))
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "aborted temp file left behind: {entries:?}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

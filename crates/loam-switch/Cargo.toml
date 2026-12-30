@@ -8,12 +8,13 @@ repository.workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+composefs.workspace = true
 hex.workspace = true
 loam-core.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["net", "time"] }
 zbus.workspace = true
 
 [lints]

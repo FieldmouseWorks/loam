@@ -117,7 +117,6 @@ pub fn verify_generator_dirs_stage_b(
 
 /// Stage A verification over a private `0700` preflight generator directory
 /// triple `(normal_dir, early_dir, late_dir)` (`M2_SPEC.md` §5.2).
-#[allow(dead_code)]
 pub fn verify_private_generator_dirs_stage_a(
     normal_dir: &Path,
     early_dir: &Path,

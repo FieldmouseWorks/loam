@@ -256,9 +256,16 @@ pub fn run_tier3_boot(cmdline: &BTreeMap<String, String>) -> Result<()> {
     }
     drop(repo);
 
-    let enable_e1 = cmdline.get("loam.e1_probe").map(String::as_str) == Some("1");
-    let enable_m2_probe = cmdline.get("loam.m2_boot_probe").map(String::as_str) == Some("1");
-    if let Err(fail) = prepare_sysroot(&auth, &mounted, enable_e1, enable_m2_probe) {
+    let probe_mode = if cmdline.get("loam.e1_probe").map(String::as_str) == Some("1") {
+        crate::tier3_sysroot::InitrdProbeMode::Tier3E1
+    } else if cmdline.get("loam.m2_switch_smoke").map(String::as_str) == Some("1") {
+        crate::tier3_sysroot::InitrdProbeMode::M2SwitchSmoke
+    } else if cmdline.get("loam.m2_boot_probe").map(String::as_str) == Some("1") {
+        crate::tier3_sysroot::InitrdProbeMode::M2Boot
+    } else {
+        crate::tier3_sysroot::InitrdProbeMode::None
+    };
+    if let Err(fail) = prepare_sysroot(&auth, &mounted, probe_mode) {
         cleanup_failed_boot(auth.persist_mounted);
         emit_failure("tier3-boot", fail);
         return Ok(());

@@ -40,8 +40,11 @@ pub struct StageBVerifyContext<'a> {
 }
 
 /// Verifies every managed unit, mask, trusted recovery template instance, and
-/// forbidden bare reserved unit against live PID 1 via D-Bus.
-pub fn verify_systemd_stage_b(client: &SystemdClient, ctx: &StageBVerifyContext<'_>) -> Result<()> {
+/// forbidden bare reserved unit against live PID 1 via resilient D-Bus (`R2-6`).
+pub fn verify_systemd_stage_b(
+    client: &mut SystemdClient,
+    ctx: &StageBVerifyContext<'_>,
+) -> Result<()> {
     let expected_graph =
         build_expected_effective_edges(ctx.manifest, ctx.vendor_index, ctx.trusted_initrd_probe);
 
@@ -61,8 +64,8 @@ pub fn verify_systemd_stage_b(client: &SystemdClient, ctx: &StageBVerifyContext<
         all_masks.insert(m.as_str());
     }
     for mask in all_masks {
-        let path = client.load_unit(mask)?;
-        let props = client.get_unit_properties(&path.as_ref())?;
+        let path = client.load_unit_resilient(mask)?;
+        let props = client.get_unit_properties_resilient(&path.as_ref())?;
         ensure!(
             props.load_state == "masked",
             "expected masked unit '{mask}' to have LoadState='masked', got '{}'",
@@ -76,13 +79,13 @@ pub fn verify_systemd_stage_b(client: &SystemdClient, ctx: &StageBVerifyContext<
 }
 
 fn verify_managed_unit(
-    client: &SystemdClient,
+    client: &mut SystemdClient,
     unit: &ManagedUnitEntry,
     expected_edges: &ExpectedEdges,
     ctx: &StageBVerifyContext<'_>,
 ) -> Result<()> {
-    let obj_path = client.load_unit(&unit.name)?;
-    let props = client.get_unit_properties(&obj_path.as_ref())?;
+    let obj_path = client.load_unit_resilient(&unit.name)?;
+    let props = client.get_unit_properties_resilient(&obj_path.as_ref())?;
 
     ensure!(
         props.load_state == "loaded",
@@ -128,10 +131,10 @@ fn verify_managed_unit(
     )
 }
 
-fn verify_target_wiring(client: &SystemdClient, unit: &ManagedUnitEntry) -> Result<()> {
+fn verify_target_wiring(client: &mut SystemdClient, unit: &ManagedUnitEntry) -> Result<()> {
     for target in &unit.wanted_by {
-        let t_path = client.load_unit(target)?;
-        let t_props = client.get_unit_properties(&t_path.as_ref())?;
+        let t_path = client.load_unit_resilient(target)?;
+        let t_props = client.get_unit_properties_resilient(&t_path.as_ref())?;
         ensure!(
             t_props.wants.iter().any(|w| w == &unit.name),
             "target '{target}' Wants does not include '{}'",
@@ -139,8 +142,8 @@ fn verify_target_wiring(client: &SystemdClient, unit: &ManagedUnitEntry) -> Resu
         );
     }
     for target in &unit.required_by {
-        let t_path = client.load_unit(target)?;
-        let t_props = client.get_unit_properties(&t_path.as_ref())?;
+        let t_path = client.load_unit_resilient(target)?;
+        let t_props = client.get_unit_properties_resilient(&t_path.as_ref())?;
         ensure!(
             t_props.requires.iter().any(|r| r == &unit.name),
             "target '{target}' Requires does not include '{}'",
@@ -151,7 +154,7 @@ fn verify_target_wiring(client: &SystemdClient, unit: &ManagedUnitEntry) -> Resu
 }
 
 fn verify_unit_kind_props(
-    client: &SystemdClient,
+    client: &mut SystemdClient,
     obj_path: &zbus::zvariant::ObjectPath<'_>,
     unit: &ManagedUnitEntry,
     props: &UnitProperties,
@@ -169,7 +172,7 @@ fn verify_unit_kind_props(
             ctx.runtime_apps_prefix,
         )?,
         ManagedUnitKind::Socket => {
-            let sp = client.get_socket_properties(obj_path)?;
+            let sp = client.get_socket_properties_resilient(obj_path)?;
             let expected_listen = unit
                 .socket_listen_stream
                 .as_deref()
@@ -196,11 +199,11 @@ fn verify_unit_kind_props(
             );
         }
         ManagedUnitKind::Timer => {
-            let tp = client.get_timer_properties(obj_path)?;
+            let tp = client.get_timer_properties_resilient(obj_path)?;
             verify_timer_props(unit, &tp, ctx.manifest, ctx.vendor_index)?;
         }
         ManagedUnitKind::Path => {
-            let pp = client.get_path_properties(obj_path)?;
+            let pp = client.get_path_properties_resilient(obj_path)?;
             let target_svc = canonicalize_unit_name(
                 ctx.manifest,
                 ctx.vendor_index,
@@ -232,7 +235,7 @@ fn verify_unit_kind_props(
 }
 
 fn verify_service_props(
-    client: &SystemdClient,
+    client: &mut SystemdClient,
     obj_path: &zbus::zvariant::ObjectPath<'_>,
     unit: &ManagedUnitEntry,
     fragment_path: &str,
@@ -240,7 +243,7 @@ fn verify_service_props(
     apps_mount_root: &Path,
     runtime_apps_prefix: &str,
 ) -> Result<()> {
-    let sp = client.get_service_properties(obj_path)?;
+    let sp = client.get_service_properties_resilient(obj_path)?;
     let expected_type = match unit.service_type.unwrap_or(ManagedServiceType::Simple) {
         ManagedServiceType::Simple => "simple",
         ManagedServiceType::Oneshot => "oneshot",
@@ -722,7 +725,7 @@ fn add_unit_kind_defaults(
     }
 }
 
-fn verify_trusted_recovery_units(client: &SystemdClient, tag: &str) -> Result<()> {
+pub(crate) fn verify_trusted_recovery_units(client: &mut SystemdClient, tag: &str) -> Result<()> {
     verify_trusted_template_instance(
         client,
         &format!("loam-revert@{tag}.service"),
@@ -746,16 +749,16 @@ fn verify_trusted_recovery_units(client: &SystemdClient, tag: &str) -> Result<()
 }
 
 fn verify_trusted_template_instance(
-    client: &SystemdClient,
+    client: &mut SystemdClient,
     unit_name: &str,
     expected_fragment: &str,
     expected_argv: &[&str],
     timeouts: (u64, u64, u64, Option<u64>),
 ) -> Result<()> {
     let (job_usec, start_usec, stop_usec, abort_usec) = timeouts;
-    let path = client.load_unit(unit_name)?;
-    let u = client.get_unit_properties(&path.as_ref())?;
-    let s = client.get_service_properties(&path.as_ref())?;
+    let path = client.load_unit_resilient(unit_name)?;
+    let u = client.get_unit_properties_resilient(&path.as_ref())?;
+    let s = client.get_service_properties_resilient(&path.as_ref())?;
     ensure!(
         u.load_state == "loaded"
             && u.fragment_path == expected_fragment
@@ -792,10 +795,10 @@ fn verify_trusted_template_instance(
     Ok(())
 }
 
-fn verify_boot_verify_service(client: &SystemdClient) -> Result<()> {
-    let bv_path = client.load_unit("loam-boot-verify.service")?;
-    let bv_u = client.get_unit_properties(&bv_path.as_ref())?;
-    let bv_s = client.get_service_properties(&bv_path.as_ref())?;
+fn verify_boot_verify_service(client: &mut SystemdClient) -> Result<()> {
+    let bv_path = client.load_unit_resilient("loam-boot-verify.service")?;
+    let bv_u = client.get_unit_properties_resilient(&bv_path.as_ref())?;
+    let bv_s = client.get_service_properties_resilient(&bv_path.as_ref())?;
     ensure!(
         bv_u.load_state == "loaded"
             && bv_u.fragment_path == "/usr/lib/systemd/system/loam-boot-verify.service"
@@ -818,8 +821,8 @@ fn verify_boot_verify_service(client: &SystemdClient) -> Result<()> {
         bv_s.exec_start
     );
 
-    let mu_path = client.load_unit("multi-user.target")?;
-    let mu_u = client.get_unit_properties(&mu_path.as_ref())?;
+    let mu_path = client.load_unit_resilient("multi-user.target")?;
+    let mu_u = client.get_unit_properties_resilient(&mu_path.as_ref())?;
     ensure!(
         mu_u.requires
             .iter()
@@ -829,10 +832,10 @@ fn verify_boot_verify_service(client: &SystemdClient) -> Result<()> {
     Ok(())
 }
 
-fn verify_forbidden_bare_reserved_units(client: &SystemdClient) -> Result<()> {
+fn verify_forbidden_bare_reserved_units(client: &mut SystemdClient) -> Result<()> {
     for name in FORBIDDEN_BARE_RESERVED_UNITS {
-        let path = client.load_unit(name)?;
-        let props = client.get_unit_properties(&path.as_ref())?;
+        let path = client.load_unit_resilient(name)?;
+        let props = client.get_unit_properties_resilient(&path.as_ref())?;
         ensure!(
             props.load_state == "not-found",
             "forbidden bare reserved unit '{name}' must have LoadState='not-found', got '{}'",
@@ -924,6 +927,7 @@ mod tests {
             failure_action: "none".to_string(),
             job_timeout_usec: u64::MAX,
             job_timeout_action: "none".to_string(),
+            invocation_id: Vec::new(),
         }
     }
 
@@ -1071,6 +1075,7 @@ mod tests {
             persistent: false,
             timers_calendar: vec![("OnCalendar".into(), "*-*-* 00:00:00".into(), 12345)],
             timers_monotonic: vec![("OnActiveUSec".into(), 90_000_000, 67890)],
+            next_elapse_usec_monotonic: 0,
         };
         verify_timer_props(&timer, &ok_tp, &m2, &vendor).unwrap();
         let dbus_tp = TimerProperties {
@@ -1078,6 +1083,7 @@ mod tests {
             persistent: false,
             timers_calendar: vec![("OnCalendar".into(), "*-*-* 00:00:00".into(), 12345)],
             timers_monotonic: vec![("OnActiveUSec".into(), 90_000_000, 67890)],
+            next_elapse_usec_monotonic: 0,
         };
         verify_timer_props(&dbus_timer, &dbus_tp, &m2, &vendor).unwrap();
         let mut raw_cal = ok_tp.clone();

@@ -131,11 +131,18 @@ pub(crate) fn init_sysroot_skeleton() -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InitrdProbeMode {
+    None,
+    Tier3E1,
+    M2Boot,
+    M2SwitchSmoke,
+}
+
 pub(crate) fn prepare_sysroot(
     auth: &ResolvedBootAuth,
     mounted: &MountedProducts,
-    enable_e1: bool,
-    enable_m2_probe: bool,
+    probe_mode: InitrdProbeMode,
 ) -> std::result::Result<(), InitFailure> {
     let manifest = &auth.manifest;
     let sysroot = Path::new(SYSROOT);
@@ -197,8 +204,8 @@ pub(crate) fn prepare_sysroot(
     // Optional initrd-injected KVM verification probes live strictly in
     // /run/systemd/system (keeping /etc/systemd/system 100% empty!) and are
     // authenticated via read-only /run/loam/trust/boot-context.json.
-    let trusted_initrd_probe = if enable_e1 {
-        Some(
+    let trusted_initrd_probe = match probe_mode {
+        InitrdProbeMode::Tier3E1 => Some(
             stage_tier3_e1_probe(
                 mounted,
                 &host_cfg,
@@ -210,9 +217,8 @@ pub(crate) fn prepare_sysroot(
             .map_err(|e| {
                 InitFailure::from_anyhow("prepare_sysroot", "sysroot_error", insecure, e)
             })?,
-        )
-    } else if enable_m2_probe {
-        Some(
+        ),
+        InitrdProbeMode::M2Boot => Some(
             stage_m2_boot_probe(
                 auth,
                 mounted,
@@ -224,9 +230,26 @@ pub(crate) fn prepare_sysroot(
             .map_err(|e| {
                 InitFailure::from_anyhow("prepare_sysroot", "sysroot_error", insecure, e)
             })?,
-        )
-    } else {
-        None
+        ),
+        InitrdProbeMode::M2SwitchSmoke => {
+            write_primary_user_probe_account(&accounts).map_err(|e| {
+                InitFailure::from_anyhow("prepare_sysroot", "sysroot_error", insecure, e)
+            })?;
+            Some(
+                crate::m2_smoke::stage_m2_switch_smoke_probe(
+                    auth,
+                    &app_svc.unit_name,
+                    &app_svc.socket,
+                    &app_svc.message,
+                    &runtime_exec,
+                    run_unit_dir,
+                )
+                .map_err(|e| {
+                    InitFailure::from_anyhow("prepare_sysroot", "sysroot_error", insecure, e)
+                })?,
+            )
+        }
+        InitrdProbeMode::None => None,
     };
 
     stage_run_loam_runtime(auth, mounted, trusted_initrd_probe)
@@ -363,6 +386,11 @@ fn stage_run_loam_runtime(
     let gen_dir = run_loam.join("generations").join(&auth.seed_sha256);
     fs::create_dir_all(&gen_dir)?;
     fs::set_permissions(&gen_dir, fs::Permissions::from_mode(0o755))?;
+    for priv_sub in ["tx", "tx/done", "gc-roots", "user-reexec"] {
+        let p = run_loam.join(priv_sub);
+        fs::create_dir_all(&p)?;
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o700))?;
+    }
 
     let seed_dst = gen_dir.join("seed.json");
     fs::write(&seed_dst, &auth.seed_bytes)?;
@@ -429,6 +457,10 @@ fn stage_run_loam_runtime(
     )
     .context("remounting /run/loam/trust read-only")?;
 
+    write_mount_registry(run_loam, kboot, mounted)
+}
+
+fn write_mount_registry(run_loam: &Path, kboot: String, mounted: &MountedProducts) -> Result<()> {
     let mut mounts = BTreeMap::new();
     mounts.insert(
         "/usr".to_string(),
