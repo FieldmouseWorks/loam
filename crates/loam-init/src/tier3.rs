@@ -1,39 +1,35 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use composefs::fsverity::{FsVerityHashValue, Sha256HashValue};
 use composefs::mount::{MountOptions, mount_at};
 use composefs::repository::{IntegrityPolicy, Repository, VerityState};
-use loam_core::app_ref::AppRef;
 use loam_core::seed::{
     AuthPolicy, SeedManifest, TrustExpectation, strip_digest_prefix, verify_seed,
 };
-use loam_core::systemd::{
-    systemd_quote_exec_arg, validate_finite_stop_timeout, validate_runtime_socket,
-    validate_service_message, validate_unit_name,
-};
-use rustix::fs::{CWD, Gid, Uid, chown};
+use rustix::fs::CWD;
 use rustix::mount::{MountFlags, mount, mount_move};
 use rustix::process::chroot;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::spike0::{classify_error, emit_report, verify_mount_line};
 use crate::sys;
+use crate::tier3_sysroot::{init_sysroot_skeleton, prepare_sysroot};
 
 const STORE_DEV: &str = "/dev/vda";
 const MANIFEST_DEV: &str = "/dev/vdb";
 const BUILDER_ROOT_DEV: &str = "/dev/vda3";
 const STORE_MNT: &str = "/mnt/store";
-const MANIFEST_MNT: &str = "/mnt/manifest";
+pub(crate) const MANIFEST_MNT: &str = "/mnt/manifest";
 const BUILDER_MNT: &str = "/mnt/builder";
-const SYSROOT: &str = "/sysroot";
+pub(crate) const SYSROOT: &str = "/sysroot";
 const TRUST_PUBKEY_PATH: &str = "/etc/loam/trust/pubkey.ed25519";
 const TRUST_EXPECT_PATH: &str = "/etc/loam/trust/expect.json";
 
@@ -42,48 +38,64 @@ pub struct Tier3InitReport {
     pub ok: bool,
     pub mode: &'static str,
     pub kernel_release: String,
+    pub detected_insecure: Option<bool>,
     pub failed_phase: Option<String>,
     pub error_kind: Option<String>,
+    pub errno: Option<i32>,
     pub error: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConfigHost {
-    name: String,
-    machine_id: String,
+pub(crate) struct InitFailure {
+    pub phase: &'static str,
+    pub kind: &'static str,
+    pub errno: Option<i32>,
+    pub detected_insecure: Option<bool>,
+    pub msg: String,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConfigAccounts {
-    groups: BTreeMap<String, u32>,
-    users: BTreeMap<String, ConfigUser>,
+impl InitFailure {
+    pub(crate) fn simple(
+        phase: &'static str,
+        kind: &'static str,
+        detected_insecure: Option<bool>,
+        msg: String,
+    ) -> Self {
+        Self {
+            phase,
+            kind,
+            errno: None,
+            detected_insecure,
+            msg,
+        }
+    }
+
+    pub(crate) fn from_anyhow(
+        phase: &'static str,
+        default_kind: &'static str,
+        detected_insecure: Option<bool>,
+        err: anyhow::Error,
+    ) -> Self {
+        let kind = classify_error(&err).unwrap_or(default_kind);
+        let errno = err
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .and_then(std::io::Error::raw_os_error);
+        Self {
+            phase,
+            kind,
+            errno,
+            detected_insecure,
+            msg: format!("{err:#}"),
+        }
+    }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConfigUser {
-    uid: u32,
-    gid: u32,
-    home: String,
-    #[serde(default)]
-    shell: Option<String>,
-    #[serde(default)]
-    login: bool,
-    #[serde(default)]
-    system: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConfigAppService {
-    unit_name: String,
-    app_ref: AppRef,
-    socket: String,
-    message: String,
-    stop_timeout: String,
-    abort_timeout: String,
+pub(crate) struct MountedProducts {
+    pub detected_insecure: bool,
+    pub apps_hex: String,
+    pub config_hex: String,
+    pub apps_sysroot_path: PathBuf,
+    pub config_sysroot_path: PathBuf,
 }
 
 /// Runs inside the disposable Arch builder KVM guest: mounts `/dev/vda3`
@@ -159,85 +171,185 @@ pub fn run_builder_boot(cmdline: &BTreeMap<String, String>) -> Result<()> {
 
 /// Runs Tier 3 cold-boot verification: verifies `seed.json` on `/dev/vdb`,
 /// mounts all three verity-protected `composefs` products from read-only
-/// `/dev/vda`, materializes `/sysroot/etc`, and `switch_root`s into Arch
-/// `systemd`. On any verification/mount failure, emits a structured
-/// `Tier3InitReport` and returns `Ok(())` so PID 1 powers off cleanly.
+/// `/dev/vda`, materializes `/sysroot/etc`, cold-reads verified product inputs,
+/// and `switch_root`s into Arch `systemd`. On any verification/mount/read
+/// failure, emits a structured `Tier3InitReport` and returns `Ok(())` so PID 1
+/// powers off cleanly.
 pub fn run_tier3_boot(cmdline: &BTreeMap<String, String>) -> Result<()> {
     sys::load_modules_from_order_file(Path::new("/usr/lib/modules/load-order.txt"))?;
 
     let expected_seed = match cmdline.get("loam.seed") {
         Some(v) => v.as_str(),
         None => {
-            emit_failure("parse_cmdline", "missing_loam_seed", "missing loam.seed");
+            emit_failure(
+                "tier3-boot",
+                InitFailure::simple(
+                    "parse_cmdline",
+                    "missing_loam_seed",
+                    None,
+                    "missing loam.seed".into(),
+                ),
+            );
             return Ok(());
         }
     };
 
     let manifest = match verify_manifest_from_vdb(expected_seed) {
         Ok(m) => m,
-        Err((phase, kind, msg)) => {
-            emit_failure(phase, kind, &msg);
+        Err(fail) => {
+            emit_failure("tier3-boot", fail);
             return Ok(());
         }
     };
 
-    let mounted = match mount_three_products(&manifest) {
+    let mounted = match mount_three_products(&manifest, false) {
         Ok(m) => m,
-        Err((phase, kind, msg)) => {
-            emit_failure(phase, kind, &msg);
+        Err(fail) => {
+            emit_failure("tier3-boot", fail);
             return Ok(());
         }
     };
 
     let enable_e1 = cmdline.get("loam.e1_probe").map(String::as_str) == Some("1");
-    if let Err(err) = prepare_sysroot(&manifest, &mounted, enable_e1) {
-        emit_failure("prepare_sysroot", "sysroot_error", &format!("{err:#}"));
+    if let Err(fail) = prepare_sysroot(&manifest, &mounted, enable_e1) {
+        emit_failure("tier3-boot", fail);
         return Ok(());
     }
 
     switch_root_to_systemd()
 }
 
-struct MountedProducts {
-    apps_hex: String,
-    config_hex: String,
-    apps_sysroot_path: PathBuf,
-    config_sysroot_path: PathBuf,
+/// Read-only negative verification probe for `E7` Case 9b across `base`,
+/// `apps`, and `config`: verifies signed `seed.json` on `/dev/vdb`, asserts
+/// that plain `meta.json` actually causes `repo.require_verity()` to fail,
+/// then applies `IntegrityPolicy::Explicit(VerityState::Enabled)` and proves
+/// that a downgraded plain product EROFS image is still rejected with
+/// `VerityMissing`. Strictly NEVER calls `switch_root`.
+pub fn run_tier3_verify_explicit_only(cmdline: &BTreeMap<String, String>) -> Result<()> {
+    const MODE: &str = "tier3-verify-explicit-only";
+    sys::load_modules_from_order_file(Path::new("/usr/lib/modules/load-order.txt"))?;
+
+    let expected_seed = match cmdline.get("loam.seed") {
+        Some(v) => v.as_str(),
+        None => {
+            emit_failure(
+                MODE,
+                InitFailure::simple(
+                    "parse_cmdline",
+                    "missing_loam_seed",
+                    None,
+                    "missing loam.seed".into(),
+                ),
+            );
+            return Ok(());
+        }
+    };
+
+    let manifest = match verify_manifest_from_vdb(expected_seed) {
+        Ok(m) => m,
+        Err(fail) => {
+            emit_failure(MODE, fail);
+            return Ok(());
+        }
+    };
+
+    let res = mount_three_products(&manifest, true);
+    if let Ok(apps_hex) = strip_digest_prefix(
+        &manifest.products.apps.erofs_verity_digest,
+        "fsverity-sha256:",
+    ) {
+        let _ = sys::unmount_clean(&format!("{SYSROOT}/opt/loam/apps/{apps_hex}"));
+    }
+    if let Ok(cfg_hex) = strip_digest_prefix(
+        &manifest.products.config.erofs_verity_digest,
+        "fsverity-sha256:",
+    ) {
+        let _ = sys::unmount_clean(&format!("{SYSROOT}/opt/loam/configs/{cfg_hex}"));
+    }
+    let _ = sys::unmount_clean(&format!("{SYSROOT}/usr"));
+    let _ = sys::unmount_clean(MANIFEST_MNT);
+    let _ = sys::unmount_clean(STORE_MNT);
+
+    match res {
+        Err(fail) => emit_failure(MODE, fail),
+        Ok(mounted) => emit_failure(
+            MODE,
+            InitFailure::simple(
+                "unexpected_pass",
+                "explicit_only_mounted_all",
+                Some(mounted.detected_insecure),
+                "expected Explicit(VerityState::Enabled) to reject downgraded plain image".into(),
+            ),
+        ),
+    }
+    Ok(())
 }
 
-fn verify_manifest_from_vdb(
-    expected_seed: &str,
-) -> std::result::Result<SeedManifest, (&'static str, &'static str, String)> {
+fn verify_manifest_from_vdb(expected_seed: &str) -> std::result::Result<SeedManifest, InitFailure> {
     sys::wait_for_device(Path::new(MANIFEST_DEV), Duration::from_secs(10))
         .and_then(|()| sys::mount_erofs_ro(MANIFEST_DEV, MANIFEST_MNT))
-        .map_err(|e| ("mount_manifest", "mount_error", format!("{e:#}")))?;
+        .map_err(|e| {
+            InitFailure::simple("mount_manifest", "mount_error", None, format!("{e:#}"))
+        })?;
 
-    let pubkey_bytes = fs::read(TRUST_PUBKEY_PATH)
-        .map_err(|e| ("load_trust_anchor", "trust_anchor_error", format!("{e}")))?;
-    let pubkey: [u8; 32] = pubkey_bytes.try_into().map_err(|_| {
-        (
+    let pubkey_bytes = fs::read(TRUST_PUBKEY_PATH).map_err(|e| {
+        InitFailure::simple(
             "load_trust_anchor",
             "trust_anchor_error",
+            None,
+            format!("{e}"),
+        )
+    })?;
+    let pubkey: [u8; 32] = pubkey_bytes.try_into().map_err(|_| {
+        InitFailure::simple(
+            "load_trust_anchor",
+            "trust_anchor_error",
+            None,
             "embedded pubkey must be 32 bytes".to_string(),
         )
     })?;
-    let expect_bytes = fs::read(TRUST_EXPECT_PATH)
-        .map_err(|e| ("load_trust_anchor", "trust_anchor_error", format!("{e}")))?;
-    let expectation: TrustExpectation = serde_json::from_slice(&expect_bytes)
-        .map_err(|e| ("load_trust_anchor", "trust_anchor_error", format!("{e}")))?;
+    let expect_bytes = fs::read(TRUST_EXPECT_PATH).map_err(|e| {
+        InitFailure::simple(
+            "load_trust_anchor",
+            "trust_anchor_error",
+            None,
+            format!("{e}"),
+        )
+    })?;
+    let expectation: TrustExpectation = serde_json::from_slice(&expect_bytes).map_err(|e| {
+        InitFailure::simple(
+            "load_trust_anchor",
+            "trust_anchor_error",
+            None,
+            format!("{e}"),
+        )
+    })?;
 
     let seed_bytes = fs::read(Path::new(MANIFEST_MNT).join("seed.json"))
-        .map_err(|e| ("read_seed", "missing_seed_json", format!("{e}")))?;
+        .map_err(|e| InitFailure::simple("read_seed", "missing_seed_json", None, format!("{e}")))?;
 
     let auth_policy_path = Path::new(MANIFEST_MNT).join("auth-policy.json");
     let auth_policy = match fs::read(&auth_policy_path) {
         Ok(raw) => {
-            let parsed: AuthPolicy = serde_json::from_slice(&raw)
-                .map_err(|e| ("read_auth_policy", "auth_policy_error", format!("{e}")))?;
+            let parsed: AuthPolicy = serde_json::from_slice(&raw).map_err(|e| {
+                InitFailure::simple(
+                    "read_auth_policy",
+                    "auth_policy_error",
+                    None,
+                    format!("{e}"),
+                )
+            })?;
             Some(parsed)
         }
         Err(e) if e.kind() == ErrorKind::NotFound => None,
-        Err(e) => return Err(("read_auth_policy", "auth_policy_error", format!("{e}"))),
+        Err(e) => {
+            return Err(InitFailure::simple(
+                "read_auth_policy",
+                "auth_policy_error",
+                None,
+                format!("{e}"),
+            ));
+        }
     };
 
     verify_seed(
@@ -247,41 +359,105 @@ fn verify_manifest_from_vdb(
         &expectation,
         auth_policy.as_ref(),
     )
-    .map_err(|e| ("verify_seed", e.kind(), e.to_string()))
+    .map_err(|e| InitFailure::simple("verify_seed", e.kind(), None, e.to_string()))
+}
+
+fn open_and_enforce_repo_policy(
+    explicit_only_probe: bool,
+) -> std::result::Result<(Repository<Sha256HashValue>, bool), InitFailure> {
+    sys::wait_for_device(Path::new(STORE_DEV), Duration::from_secs(10))
+        .and_then(|()| sys::mount_ext4(STORE_DEV, STORE_MNT, true))
+        .map_err(|e| {
+            InitFailure::simple("mount_store_ro", "mount_error", None, format!("{e:#}"))
+        })?;
+
+    let mut repo = Repository::<Sha256HashValue>::open_path(CWD, "/mnt/store/repo")
+        .map_err(|e| InitFailure::simple("open_repo", "open_repo_error", None, format!("{e:#}")))?;
+    let detected_insecure = repo.is_insecure();
+    if explicit_only_probe {
+        if repo.require_verity().is_ok() || !detected_insecure {
+            return Err(InitFailure::simple(
+                "assert_meta_downgraded",
+                "meta_not_downgraded",
+                Some(detected_insecure),
+                "expected plain meta.json to fail require_verity() and report is_insecure=true"
+                    .into(),
+            ));
+        }
+    } else {
+        repo.require_verity().map_err(|e| {
+            InitFailure::simple(
+                "require_verity",
+                "verity_required",
+                Some(detected_insecure),
+                format!("{e:#}"),
+            )
+        })?;
+    }
+    repo.set_integrity_policy(IntegrityPolicy::Explicit(VerityState::Enabled))
+        .map_err(|e| {
+            InitFailure::simple(
+                "set_policy",
+                "policy_error",
+                Some(detected_insecure),
+                format!("{e:#}"),
+            )
+        })?;
+    Ok((repo, detected_insecure))
 }
 
 fn mount_three_products(
     manifest: &SeedManifest,
-) -> std::result::Result<MountedProducts, (&'static str, &'static str, String)> {
-    sys::wait_for_device(Path::new(STORE_DEV), Duration::from_secs(10))
-        .and_then(|()| sys::mount_ext4(STORE_DEV, STORE_MNT, true))
-        .map_err(|e| ("mount_store_ro", "mount_error", format!("{e:#}")))?;
+    explicit_only_probe: bool,
+) -> std::result::Result<MountedProducts, InitFailure> {
+    let (repo, detected_insecure) = open_and_enforce_repo_policy(explicit_only_probe)?;
 
-    let mut repo = Repository::<Sha256HashValue>::open_path(CWD, "/mnt/store/repo")
-        .map_err(|e| ("open_repo", "open_repo_error", format!("{e:#}")))?;
-    repo.require_verity()
-        .map_err(|e| ("require_verity", "verity_required", format!("{e:#}")))?;
-    repo.set_integrity_policy(IntegrityPolicy::Explicit(VerityState::Enabled))
-        .map_err(|e| ("set_policy", "policy_error", format!("{e:#}")))?;
-
-    init_sysroot_skeleton().map_err(|e| ("init_sysroot", "sysroot_error", format!("{e:#}")))?;
+    init_sysroot_skeleton().map_err(|e| {
+        InitFailure::simple(
+            "init_sysroot",
+            "sysroot_error",
+            Some(detected_insecure),
+            format!("{e:#}"),
+        )
+    })?;
 
     let base_hex = strip_digest_prefix(
         &manifest.products.base.erofs_verity_digest,
         "fsverity-sha256:",
     )
-    .map_err(|e| ("parse_base_digest", "bad_digest", format!("{e:#}")))?;
+    .map_err(|e| {
+        InitFailure::simple(
+            "parse_base_digest",
+            "bad_digest",
+            Some(detected_insecure),
+            format!("{e:#}"),
+        )
+    })?;
     let apps_hex = strip_digest_prefix(
         &manifest.products.apps.erofs_verity_digest,
         "fsverity-sha256:",
     )
-    .map_err(|e| ("parse_apps_digest", "bad_digest", format!("{e:#}")))?
+    .map_err(|e| {
+        InitFailure::simple(
+            "parse_apps_digest",
+            "bad_digest",
+            Some(detected_insecure),
+            format!("{e:#}"),
+        )
+    })?
     .to_string();
     let config_hex = strip_digest_prefix(
         &manifest.products.config.erofs_verity_digest,
         "fsverity-sha256:",
     )
-    .map_err(|e| ("parse_config_digest", "bad_digest", format!("{e:#}")))?
+    .map_err(|e| {
+        InitFailure::simple(
+            "parse_config_digest",
+            "bad_digest",
+            Some(detected_insecure),
+            format!("{e:#}"),
+        )
+    })?
     .to_string();
 
     let usr_dst = PathBuf::from(SYSROOT).join("usr");
@@ -290,11 +466,18 @@ fn mount_three_products(
         .join("opt/loam/configs")
         .join(&config_hex);
 
-    mount_verified_product(&repo, base_hex, &usr_dst, "mount_base")?;
-    mount_verified_product(&repo, &apps_hex, &apps_dst, "mount_apps")?;
-    mount_verified_product(&repo, &config_hex, &cfg_dst, "mount_config")?;
+    mount_verified_product(&repo, base_hex, &usr_dst, "mount_base", detected_insecure)?;
+    mount_verified_product(&repo, &apps_hex, &apps_dst, "mount_apps", detected_insecure)?;
+    mount_verified_product(
+        &repo,
+        &config_hex,
+        &cfg_dst,
+        "mount_config",
+        detected_insecure,
+    )?;
 
     Ok(MountedProducts {
+        detected_insecure,
         apps_hex,
         config_hex,
         apps_sysroot_path: apps_dst,
@@ -307,449 +490,47 @@ fn mount_verified_product(
     hex_digest: &str,
     target: &Path,
     phase: &'static str,
-) -> std::result::Result<(), (&'static str, &'static str, String)> {
-    fs::create_dir_all(target).map_err(|e| (phase, "mkdir_error", format!("{e}")))?;
-    let digest = Sha256HashValue::from_hex(hex_digest)
-        .map_err(|e| (phase, "bad_digest", format!("{e:#}")))?;
+    detected_insecure: bool,
+) -> std::result::Result<(), InitFailure> {
+    fs::create_dir_all(target).map_err(|e| {
+        InitFailure::simple(
+            phase,
+            "mkdir_error",
+            Some(detected_insecure),
+            format!("{e}"),
+        )
+    })?;
+    let digest = Sha256HashValue::from_hex(hex_digest).map_err(|e| {
+        InitFailure::simple(
+            phase,
+            "bad_digest",
+            Some(detected_insecure),
+            format!("{e:#}"),
+        )
+    })?;
     let fd = repo
         .mount_digest(&digest, &MountOptions::default())
         .map_err(|e| {
-            (
-                phase,
-                classify_error(&e).unwrap_or("mount_digest_error"),
-                format!("{e:#}"),
-            )
+            InitFailure::from_anyhow(phase, "mount_digest_error", Some(detected_insecure), e)
         })?;
-    mount_at(fd, CWD, target).map_err(|e| (phase, "mount_at_error", format!("{e:#}")))?;
+    mount_at(fd, CWD, target).map_err(|e| {
+        InitFailure::simple(
+            phase,
+            "mount_at_error",
+            Some(detected_insecure),
+            format!("{e:#}"),
+        )
+    })?;
     let target_str = target.to_string_lossy();
-    verify_mount_line(&target_str).map_err(|e| (phase, "mount_opts_error", format!("{e:#}")))?;
+    verify_mount_line(&target_str).map_err(|e| {
+        InitFailure::simple(
+            phase,
+            "mount_opts_error",
+            Some(detected_insecure),
+            format!("{e:#}"),
+        )
+    })?;
     Ok(())
-}
-
-fn init_sysroot_skeleton() -> Result<()> {
-    mount(
-        "tmpfs",
-        SYSROOT,
-        "tmpfs",
-        MountFlags::empty(),
-        Some(c"size=2G,mode=0755"),
-    )
-    .context("mounting writable tmpfs at /sysroot")?;
-
-    for rel in [
-        "usr",
-        "etc",
-        "etc/loam",
-        "etc/systemd/system",
-        "etc/systemd/system/multi-user.target.wants",
-        "var",
-        "var/lib",
-        "var/log",
-        "var/tmp",
-        "tmp",
-        "run",
-        "proc",
-        "sys",
-        "dev",
-        "root",
-        "home",
-        "opt",
-        "opt/loam",
-        "opt/loam/apps",
-        "opt/loam/configs",
-        "mnt",
-    ] {
-        fs::create_dir_all(Path::new(SYSROOT).join(rel))?;
-    }
-    fs::set_permissions(
-        Path::new(SYSROOT).join("tmp"),
-        fs::Permissions::from_mode(0o1777),
-    )?;
-    fs::set_permissions(
-        Path::new(SYSROOT).join("var/tmp"),
-        fs::Permissions::from_mode(0o1777),
-    )?;
-    fs::set_permissions(
-        Path::new(SYSROOT).join("root"),
-        fs::Permissions::from_mode(0o700),
-    )?;
-
-    for (link, target) in [
-        ("bin", "usr/bin"),
-        ("sbin", "usr/bin"),
-        ("lib", "usr/lib"),
-        ("lib64", "usr/lib"),
-        ("var/run", "../run"),
-    ] {
-        symlink(target, Path::new(SYSROOT).join(link))
-            .with_context(|| format!("symlinking /sysroot/{link} -> {target}"))?;
-    }
-    Ok(())
-}
-
-fn prepare_sysroot(
-    manifest: &SeedManifest,
-    mounted: &MountedProducts,
-    enable_e1: bool,
-) -> Result<()> {
-    let sysroot = Path::new(SYSROOT);
-    let vendor_etc = sysroot.join("usr/share/loam/vendor-etc");
-    let etc = sysroot.join("etc");
-
-    project_base_etc(&vendor_etc, sysroot, &mounted.config_sysroot_path)?;
-    stage_run_loam_current(mounted)?;
-    let (app_svc, runtime_exec) = materialize_app_service(manifest, mounted, sysroot)?;
-
-    let unit_dir = etc.join("systemd/system");
-    for masked in [
-        "systemd-sysusers.service",
-        "systemd-firstboot.service",
-        "serial-getty@ttyS0.service",
-        "getty@tty1.service",
-    ] {
-        symlink("/dev/null", unit_dir.join(masked))?;
-    }
-
-    if enable_e1 {
-        stage_tier3_e1_probe(mounted, &app_svc, &runtime_exec, &unit_dir)?;
-    }
-
-    Ok(())
-}
-
-fn project_base_etc(vendor_etc: &Path, sysroot: &Path, config_dir: &Path) -> Result<()> {
-    let etc = sysroot.join("etc");
-    copy_tree(
-        &vendor_etc.join("ca-certificates/extracted"),
-        &etc.join("ca-certificates/extracted"),
-    )
-    .context("projecting retained ca-certificates")?;
-    copy_tree(&vendor_etc.join("ssl"), &etc.join("ssl")).context("projecting retained etc/ssl")?;
-    fs::copy(vendor_etc.join("ld.so.cache"), etc.join("ld.so.cache"))
-        .context("projecting retained ld.so.cache")?;
-
-    let accounts: ConfigAccounts =
-        serde_json::from_slice(&fs::read(config_dir.join("accounts.json"))?)
-            .context("parsing config accounts.json")?;
-    materialize_accounts(vendor_etc, sysroot, &accounts)?;
-
-    let host_cfg: ConfigHost = serde_json::from_slice(&fs::read(config_dir.join("host.json"))?)
-        .context("parsing config host.json")?;
-    fs::write(etc.join("hostname"), format!("{}\n", host_cfg.name))?;
-    let mid_path = etc.join("machine-id");
-    fs::write(&mid_path, format!("{}\n", host_cfg.machine_id))?;
-    fs::set_permissions(&mid_path, fs::Permissions::from_mode(0o444))?;
-    symlink("../usr/lib/os-release", etc.join("os-release"))?;
-    fs::write(
-        etc.join("nsswitch.conf"),
-        "passwd: files\ngroup: files\nshadow: files\ngshadow: files\nhosts: files\n",
-    )?;
-    fs::copy(config_dir.join("boot.json"), etc.join("loam/boot.json"))
-        .context("projecting boot.json")?;
-    let health_src = config_dir.join("health.d");
-    if health_src.is_dir() {
-        copy_tree(&health_src, &etc.join("loam/health.d")).context("projecting health.d probes")?;
-    }
-    let state_src = config_dir.join("state-contracts.json");
-    if state_src.is_file() {
-        fs::copy(&state_src, etc.join("loam/state-contracts.json"))
-            .context("projecting state-contracts.json")?;
-    }
-    let runners_src = config_dir.join("runners.json");
-    if runners_src.is_file() {
-        fs::copy(&runners_src, etc.join("loam/runners.json")).context("projecting runners.json")?;
-    }
-    let deploy_src = config_dir.join("deploy.json");
-    if deploy_src.is_file() {
-        fs::copy(&deploy_src, etc.join("loam/deploy.json")).context("projecting deploy.json")?;
-    }
-    Ok(())
-}
-
-fn stage_run_loam_current(mounted: &MountedProducts) -> Result<()> {
-    let run_loam = Path::new("/run/loam");
-    let run_cur = run_loam.join("current");
-    fs::create_dir_all(&run_cur)?;
-    fs::copy(
-        Path::new(MANIFEST_MNT).join("seed.json"),
-        run_loam.join("booted-seed.json"),
-    )?;
-    symlink(
-        format!("/opt/loam/apps/{}", mounted.apps_hex),
-        run_cur.join("apps"),
-    )?;
-    symlink(
-        format!("/opt/loam/configs/{}", mounted.config_hex),
-        run_cur.join("config"),
-    )?;
-    symlink("/run/loam/booted-seed.json", run_cur.join("seed.json"))?;
-    Ok(())
-}
-
-fn materialize_app_service(
-    manifest: &SeedManifest,
-    mounted: &MountedProducts,
-    sysroot: &Path,
-) -> Result<(ConfigAppService, String)> {
-    let app_svc: ConfigAppService = serde_json::from_slice(&fs::read(
-        mounted.config_sysroot_path.join("app-service.json"),
-    )?)
-    .context("parsing config app-service.json")?;
-    validate_unit_name(&app_svc.unit_name)?;
-    validate_runtime_socket(&app_svc.socket)?;
-    let stop_secs = validate_finite_stop_timeout(&app_svc.stop_timeout)?;
-    let abort_secs = validate_finite_stop_timeout(&app_svc.abort_timeout)?;
-    validate_service_message(&app_svc.message)?;
-
-    let entry = manifest
-        .products
-        .apps
-        .entries
-        .get(&app_svc.app_ref.app)
-        .with_context(|| {
-            format!(
-                "app '{}' missing from seed apps.entries",
-                app_svc.app_ref.app
-            )
-        })?;
-    let resolved_in_sysroot = app_svc
-        .app_ref
-        .resolve_on_mounted_root(&mounted.apps_sysroot_path, entry)?;
-    let rel_exec = resolved_in_sysroot
-        .strip_prefix(sysroot)
-        .context("resolved AppRef path not inside /sysroot")?;
-    let runtime_exec = format!("/{}", rel_exec.display());
-
-    let unit_dir = sysroot.join("etc/systemd/system");
-    let wants_dir = unit_dir.join("multi-user.target.wants");
-    let q_exec = systemd_quote_exec_arg(&runtime_exec)?;
-    let q_sock = systemd_quote_exec_arg(&app_svc.socket)?;
-    let q_msg = systemd_quote_exec_arg(&app_svc.message)?;
-    let svc_unit = format!(
-        "[Unit]\n\
-         Description=Loam M1 Probe Service\n\
-         After=local-fs.target\n\
-         \n\
-         [Service]\n\
-         Type=simple\n\
-         RuntimeDirectory=m1-probe\n\
-         ExecStart={q_exec} --socket {q_sock} --message {q_msg}\n\
-         TimeoutStopSec={stop_secs}s\n\
-         TimeoutAbortSec={abort_secs}s\n\
-         \n\
-         [Install]\n\
-         WantedBy=multi-user.target\n"
-    );
-    fs::write(unit_dir.join(&app_svc.unit_name), svc_unit)?;
-    symlink(
-        format!("../{}", app_svc.unit_name),
-        wants_dir.join(&app_svc.unit_name),
-    )?;
-    Ok((app_svc, runtime_exec))
-}
-
-fn stage_tier3_e1_probe(
-    mounted: &MountedProducts,
-    app_svc: &ConfigAppService,
-    runtime_exec: &str,
-    unit_dir: &Path,
-) -> Result<()> {
-    sys::mount_9p_ro("loam_rustup", "/sysroot/mnt/rustup-mirror")?;
-    let probe_dst = Path::new("/run/loam/tier3-probe.sh");
-    fs::copy("/etc/loam/e1/tier3-probe.sh", probe_dst)
-        .context("staging authenticated tier3-probe.sh from verifier initrd")?;
-    fs::set_permissions(probe_dst, fs::Permissions::from_mode(0o755))?;
-    // Deliver expected message, resolved executable path, and E1 toolchain via
-    // files so arbitrary spaces/quotes/%/$ never touch systemd Environment=.
-    fs::write("/run/loam/expected-message.txt", &app_svc.message)
-        .context("writing /run/loam/expected-message.txt")?;
-    fs::write("/run/loam/probe-exec.txt", runtime_exec)
-        .context("writing /run/loam/probe-exec.txt")?;
-    fs::copy(
-        "/etc/loam/e1/e1-toolchain.txt",
-        "/run/loam/e1-toolchain.txt",
-    )
-    .context("staging authenticated /run/loam/e1-toolchain.txt from verifier initrd")?;
-
-    let probe_unit = format!(
-        "[Unit]\n\
-         Description=Loam M1 Tier 3 Cold-Boot & E1 Verification Probe\n\
-         After=multi-user.target {}\n\
-         Wants={}\n\
-         SuccessAction=poweroff-immediate\n\
-         FailureAction=poweroff-immediate\n\
-         \n\
-         [Service]\n\
-         Type=oneshot\n\
-         Environment=LOAM_PROBE_UNIT={}\n\
-         Environment=LOAM_PROBE_SOCKET={}\n\
-         Environment=LOAM_APPS_DIGEST={}\n\
-         Environment=LOAM_CONFIG_DIGEST={}\n\
-         ExecStart=/run/loam/tier3-probe.sh\n\
-         StandardOutput=tty\n\
-         StandardError=tty\n\
-         TTYPath=/dev/ttyS0\n\
-         \n\
-         [Install]\n\
-         WantedBy=multi-user.target\n",
-        app_svc.unit_name,
-        app_svc.unit_name,
-        app_svc.unit_name,
-        app_svc.socket,
-        mounted.apps_hex,
-        mounted.config_hex
-    );
-    fs::write(unit_dir.join("loam-tier3-probe.service"), probe_unit)?;
-    symlink(
-        "../loam-tier3-probe.service",
-        unit_dir.join("multi-user.target.wants/loam-tier3-probe.service"),
-    )?;
-    Ok(())
-}
-
-fn materialize_accounts(vendor_etc: &Path, sysroot: &Path, cfg: &ConfigAccounts) -> Result<()> {
-    let mut passwd = fs::read_to_string(vendor_etc.join("passwd"))?;
-    let mut group = fs::read_to_string(vendor_etc.join("group"))?;
-    let mut shadow = fs::read_to_string(vendor_etc.join("shadow"))?;
-    let mut gshadow = fs::read_to_string(vendor_etc.join("gshadow"))?;
-
-    let mut seen_uids = collect_ids(&passwd)?;
-    let mut seen_gids = collect_ids(&group)?;
-
-    for (name, &gid) in &cfg.groups {
-        ensure!(
-            seen_gids.insert(gid),
-            "duplicate GID {gid} for group '{name}'"
-        );
-        if !group.ends_with('\n') {
-            group.push('\n');
-        }
-        group.push_str(&format!("{name}:x:{gid}:\n"));
-        if !gshadow.ends_with('\n') {
-            gshadow.push('\n');
-        }
-        gshadow.push_str(&format!("{name}:*::\n"));
-    }
-
-    for (name, user) in &cfg.users {
-        ensure!(
-            seen_uids.insert(user.uid),
-            "duplicate UID {} for user '{name}'",
-            user.uid
-        );
-        let shell = user
-            .shell
-            .as_deref()
-            .unwrap_or(if user.system || !user.login {
-                "/usr/bin/nologin"
-            } else {
-                "/usr/bin/bash"
-            });
-        if !passwd.ends_with('\n') {
-            passwd.push('\n');
-        }
-        passwd.push_str(&format!(
-            "{name}:x:{}:{}:{name}:{}:{shell}\n",
-            user.uid, user.gid, user.home
-        ));
-        if !shadow.ends_with('\n') {
-            shadow.push('\n');
-        }
-        shadow.push_str(&format!("{name}:!:::::::\n"));
-
-        materialize_safe_home_dir(sysroot, name, &user.home, user.uid, user.gid)?;
-    }
-
-    let etc = sysroot.join("etc");
-    fs::write(etc.join("passwd"), passwd)?;
-    fs::write(etc.join("group"), group)?;
-    fs::write(etc.join("shadow"), shadow)?;
-    fs::write(etc.join("gshadow"), gshadow)?;
-    fs::set_permissions(etc.join("shadow"), fs::Permissions::from_mode(0o600))?;
-    fs::set_permissions(etc.join("gshadow"), fs::Permissions::from_mode(0o600))?;
-    Ok(())
-}
-
-/// Validates and creates an account-owned home directory strictly as a single
-/// child component directly beneath `/home/<name>` or `/var/lib/<name>`
-/// (excluding protected system dirs), refusing symlinks along the path,
-/// refusing to `chown` any pre-existing directory, and explicitly applying the
-/// declared `0750` mode (R2-4, R3-3).
-fn materialize_safe_home_dir(
-    sysroot: &Path,
-    user_name: &str,
-    home: &str,
-    uid: u32,
-    gid: u32,
-) -> Result<()> {
-    let approved = if let Some(rest) = home.strip_prefix("/home/") {
-        !rest.is_empty() && !rest.contains('/')
-    } else if let Some(rest) = home.strip_prefix("/var/lib/") {
-        !rest.is_empty() && !rest.contains('/') && !matches!(rest, "loam" | "systemd" | "pacman")
-    } else {
-        false
-    };
-    ensure!(
-        approved
-            && !home.ends_with('/')
-            && !home
-                .bytes()
-                .any(|b| b == b':' || b.is_ascii_whitespace() || b.is_ascii_control()),
-        "user '{user_name}' has unapproved or unsafe home directory '{home}'"
-    );
-    let segments: Vec<&str> = home[1..].split('/').collect();
-    ensure!(
-        ((segments.len() == 2 && segments[0] == "home")
-            || (segments.len() == 3 && segments[0] == "var" && segments[1] == "lib"))
-            && segments
-                .iter()
-                .all(|s| !s.is_empty() && *s != "." && *s != ".."),
-        "user '{user_name}' home '{home}' must be a single child beneath /home or /var/lib"
-    );
-
-    let mut cur = sysroot.to_path_buf();
-    for seg in &segments[..segments.len() - 1] {
-        cur.push(seg);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => ensure!(
-                !meta.file_type().is_symlink() && meta.file_type().is_dir(),
-                "home parent '{}' is a symlink or non-directory",
-                cur.display()
-            ),
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                fs::create_dir(&cur)
-                    .with_context(|| format!("creating home parent {}", cur.display()))?;
-            }
-            Err(e) => return Err(e).with_context(|| format!("lstat {}", cur.display())),
-        }
-    }
-    cur.push(segments[segments.len() - 1]);
-    ensure!(
-        matches!(fs::symlink_metadata(&cur), Err(e) if e.kind() == ErrorKind::NotFound),
-        "refusing to chown pre-existing path or symlink at '{}'",
-        cur.display()
-    );
-    fs::create_dir(&cur).with_context(|| format!("creating home {}", cur.display()))?;
-    fs::set_permissions(&cur, fs::Permissions::from_mode(0o750))
-        .with_context(|| format!("chmod 0750 on {}", cur.display()))?;
-    chown(&cur, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))
-        .with_context(|| format!("chowning {}", cur.display()))?;
-    Ok(())
-}
-
-fn collect_ids(content: &str) -> Result<BTreeSet<u32>> {
-    let mut ids = BTreeSet::new();
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let cols: Vec<&str> = trimmed.split(':').collect();
-        ensure!(cols.len() >= 3, "malformed account line: '{trimmed}'");
-        let id: u32 = cols[2].parse()?;
-        ids.insert(id);
-    }
-    Ok(ids)
 }
 
 fn switch_root_to_systemd() -> Result<()> {
@@ -809,42 +590,15 @@ fn clean_initramfs_dir(dir: &Path, root_dev: u64) {
     }
 }
 
-fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
-    let meta =
-        fs::symlink_metadata(src).with_context(|| format!("lstat source {}", src.display()))?;
-    if meta.file_type().is_symlink() {
-        let target = fs::read_link(src)?;
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        symlink(&target, dst)?;
-        return Ok(());
-    }
-    if meta.file_type().is_dir() {
-        fs::create_dir_all(dst)?;
-        for entry in fs::read_dir(src)? {
-            let entry = entry?;
-            copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
-        }
-        return Ok(());
-    }
-    if meta.file_type().is_file() {
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(src, dst)?;
-        fs::set_permissions(dst, meta.permissions())?;
-    }
-    Ok(())
-}
-
-fn emit_failure(phase: &str, kind: &str, msg: &str) {
+fn emit_failure(mode: &'static str, fail: InitFailure) {
     emit_report(&Tier3InitReport {
         ok: false,
-        mode: "tier3-boot",
+        mode,
         kernel_release: sys::kernel_release(),
-        failed_phase: Some(phase.to_string()),
-        error_kind: Some(kind.to_string()),
-        error: Some(msg.to_string()),
+        detected_insecure: fail.detected_insecure,
+        failed_phase: Some(fail.phase.to_string()),
+        error_kind: Some(fail.kind.to_string()),
+        errno: fail.errno,
+        error: Some(fail.msg),
     });
 }

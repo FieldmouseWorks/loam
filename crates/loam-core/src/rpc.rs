@@ -35,6 +35,19 @@ pub struct AgentFinalizeSummary {
     pub vendor_group_entries: usize,
 }
 
+/// Identifies a verified external (non-inlined, `> INLINE_CONTENT_MAX_V0`)
+/// backing object inside one of the three products (`base`, `apps`, `config`)
+/// along with its physical ext4 block offset for offline corruption tests (`E7`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProductExternalObjectAnchor {
+    pub rel_path: String,
+    pub obj_verity_digest: String,
+    pub file_size: u64,
+    pub prefix_hex: String,
+    pub first_block: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentCounters {

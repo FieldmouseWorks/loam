@@ -338,7 +338,7 @@ pub fn pack_builder_assets(
 /// Packs `vmlinuz` and the fixed Tier 3 verifier `initrd-tier3.cpio` embedding
 /// ONLY the Ed25519 public key, independent `TrustExpectation`, and the exact
 /// kernel module dependency closure derived from finalized `modules.dep`
-/// (zero private keys, zero `e2fsprogs`, zero `loam-agent`).
+/// (zero private keys, zero `e2fsprogs`, zero `loam-agent`, zero config bytes).
 pub fn pack_tier3_assets(
     cache: &VerifiedCache,
     loam_init_bin: &Path,

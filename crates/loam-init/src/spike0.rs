@@ -502,19 +502,21 @@ pub(crate) fn verify_mount_line(mountpoint: &str) -> Result<String> {
 }
 
 fn query_first_block_via_debugfs(device: &str, ext4_path: &str) -> Result<u64> {
+    // Use `bmap <path> 0` (logical data block 0) so multi-extent files never
+    // return an ext4 extent-tree metadata block.
     let out = Command::new("/usr/bin/debugfs")
-        .args(["-R", &format!("blocks {ext4_path}"), device])
+        .args(["-R", &format!("bmap {ext4_path} 0"), device])
         .output()
-        .context("running /usr/bin/debugfs")?;
+        .context("running /usr/bin/debugfs bmap")?;
     ensure!(
         out.status.success(),
-        "debugfs failed ({}): {}",
+        "debugfs bmap failed ({}): {}",
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     parse_debugfs_first_block(&stdout)
-        .with_context(|| format!("parsing debugfs blocks output for {ext4_path}: '{stdout}'"))
+        .with_context(|| format!("parsing debugfs bmap output for {ext4_path}: '{stdout}'"))
 }
 
 pub fn parse_debugfs_first_block(stdout: &str) -> Result<u64> {

@@ -21,7 +21,7 @@ const DISK_SIZE_BYTES: u64 = 64 * 1024 * 1024;
 const BLOCK_SIZE: u64 = 4096;
 const VM_TIMEOUT: Duration = Duration::from_secs(60);
 const PAYLOAD_A_PREFIX: &[u8] = b"LOAM-SPIKE0-EXTERNAL-PAYLOAD-A-V1\n";
-const EIO_ERRNO: i32 = 5;
+pub(crate) const EIO_ERRNO: i32 = 5;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SetupReport {

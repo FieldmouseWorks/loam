@@ -10,6 +10,7 @@ use loam::classify::{
 use loam::diag::{Diagnostic, redact_secrets_in_text};
 use loam::linker::compile_manifest_file;
 use loam::lock::SpikeLock;
+use loam::m1_suite::run_m1_all_tiers_suite;
 use loam::render::render_config;
 use loam::scratch::MANDATED_SCRATCH_ROOT;
 use loam::seed_lock::SeedLock;
@@ -601,9 +602,16 @@ fn run_test(args: &[String]) -> ExitCode {
             };
             run_test_boot(&manifest_path, &lock_path, &scratch_dir, json_mode)
         }
+        Some("all") => {
+            let Some(lock_path) = lock_path else {
+                eprintln!("--lock <lock.toml> is required for `--tier all`");
+                return ExitCode::from(2);
+            };
+            run_test_all(&manifest_path, &lock_path, &scratch_dir, json_mode)
+        }
         _ => {
             eprintln!(
-                "unsupported or missing --tier (supported: compiler, userspace, spike0, boot)"
+                "unsupported or missing --tier (supported: compiler, userspace, spike0, boot, all)"
             );
             ExitCode::from(2)
         }
@@ -708,6 +716,40 @@ fn run_test_spike0(lock_path: &Path, scratch_dir: &Path, json_mode: bool) -> Exi
         }
         Err(err) => {
             emit_error(json_mode, "E_SPIKE0", &format!("{err:#}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_test_all(
+    manifest_path: &Path,
+    lock_path: &Path,
+    scratch_dir: &Path,
+    json_mode: bool,
+) -> ExitCode {
+    match run_m1_all_tiers_suite(manifest_path, lock_path, scratch_dir) {
+        Ok(report) => {
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&report).expect("json"));
+            } else {
+                println!("m1-signoff: ok={}", report.ok);
+                for (id, crit) in &report.criteria {
+                    println!(
+                        "  [{}] {}: {}",
+                        if crit.passed { "PASS" } else { "FAIL" },
+                        id,
+                        crit.summary
+                    );
+                }
+            }
+            if report.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => {
+            emit_error(json_mode, "E_M1_SUITE", &format!("{err:#}"));
             ExitCode::FAILURE
         }
     }

@@ -1,6 +1,7 @@
 mod spike0;
 mod sys;
 mod tier3;
+mod tier3_sysroot;
 
 use anyhow::{Context, Result, bail};
 
@@ -65,6 +66,14 @@ fn run() -> Result<()> {
         }
         "tier3-boot" => {
             tier3::run_tier3_boot(&cmdline)?;
+        }
+        "tier3-tamper" => {
+            // ext4 + fs-verity + virtio-blk are built into linux-lts (=y).
+            let report = spike0::run_tamper(&cmdline)?;
+            spike0::emit_report(&report);
+        }
+        "tier3-verify-explicit-only" => {
+            tier3::run_tier3_verify_explicit_only(&cmdline)?;
         }
         other => bail!("unsupported loam.mode '{other}'"),
     }
