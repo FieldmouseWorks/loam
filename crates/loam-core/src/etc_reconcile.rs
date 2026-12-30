@@ -885,15 +885,22 @@ fn restore_previous_owned_entry(
         );
         return Ok(());
     }
-    if matches_symlink_identity(parent_fd, leaf, old_target, old_inode)? {
-        return Ok(());
-    }
     // S2: Only accept a recreated link whose inode matches our journaled
     // `reverse_stage_inode`; NEVER adopt an unknown inode by target match alone.
     if let Some(rev_inode) = journal.ops[idx].reverse_stage_inode
         && matches_symlink_identity(parent_fd, leaf, old_target, rev_inode)?
     {
         let _ = unlinkat(trash_fd, rev_stage_name, AtFlags::empty());
+        return Ok(());
+    }
+    // Only accept `old_inode` in place when the forward op never reached
+    // `Applied` (and no reverse recreation has occurred): once `Applied`,
+    // `old_inode` was already unlinked so any matching inode number on ext4
+    // is a recycled unmanaged entry.
+    if journal.ops[idx].status == EtcOpStatus::Pending
+        && journal.ops[idx].reverse_stage_inode.is_none()
+        && matches_symlink_identity(parent_fd, leaf, old_target, old_inode)?
+    {
         return Ok(());
     }
     if lstat_inode_in_dir(parent_fd, leaf)?.is_some() {
