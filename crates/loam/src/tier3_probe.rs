@@ -28,6 +28,8 @@ pub struct Tier3HappyReport {
     #[serde(default)]
     pub boot_json_runners: usize,
     #[serde(default)]
+    pub health_probe_ok: bool,
+    #[serde(default)]
     pub ca_bundle_ok: bool,
     #[serde(default)]
     pub ld_so_cache_ok: bool,
@@ -72,6 +74,7 @@ pub fn evaluate_happy_tier3(report: &Tier3HappyReport, expected_message: &str) -
         && report.probe_main_pid.is_some_and(|pid| pid > 1)
         && report.probe_message.as_deref() == Some(expected_message)
         && report.boot_json_runners == 6
+        && report.health_probe_ok
         && report.ca_bundle_ok
         && report.ld_so_cache_ok
         && report.accounts_ok
@@ -171,8 +174,16 @@ done
 [ "$(id -g dev)" = "1001" ]
 [ "$(id -u actions-ci)" = "2001" ]
 [ "$(id -u career-ci)" = "2004" ]
+[ "$(stat -c %a /home/dev)" = "750" ]
+[ "$(stat -c %a /var/lib/actions-ci)" = "750" ]
+[ -s /etc/loam/deploy.json ]
 RUNNERS_COUNT="$(grep -o 'actions-runner[^"]*\.service' /etc/loam/boot.json | wc -l)"
 [ "$RUNNERS_COUNT" -eq 6 ]
+[ -s /etc/loam/health.d/m1-probe.json ]
+grep -Fq "\"unit\":\"${LOAM_PROBE_UNIT}\"" /etc/loam/health.d/m1-probe.json
+grep -Fq "\"socket\":\"${LOAM_PROBE_SOCKET}\"" /etc/loam/health.d/m1-probe.json
+[ -s /etc/loam/state-contracts.json ]
+grep -Fq 'TimeoutAbortSec=' "/etc/systemd/system/${LOAM_PROBE_UNIT}"
 
 STEP="e1_offline_rustup"
 E1_TOOLCHAIN="$(tr -d '\r\n' </run/loam/e1-toolchain.txt)"
@@ -228,7 +239,7 @@ if [ -e /nix/store ] || [ -e /run/current-system ]; then
 fi
 
 trap - EXIT
-printf '\nLOAM_REPORT_BEGIN\n{"ok":true,"mode":"tier3-boot","kernel_release":"%s","pid1_comm":"%s","base_mount_ok":true,"apps_mount_ok":true,"config_mount_ok":true,"current_links_ok":true,"probe_service_active":true,"probe_exec_confined":true,"probe_main_pid":%s,"probe_message":%s,"boot_json_runners":%s,"ca_bundle_ok":true,"ld_so_cache_ok":true,"accounts_ok":true,"machine_id_ok":true,"e1_uid":%s,"e1_run_output":"%s","e1_elf_interp":"%s","e1_no_nix_store":%s}\nLOAM_REPORT_END\n' \
+printf '\nLOAM_REPORT_BEGIN\n{"ok":true,"mode":"tier3-boot","kernel_release":"%s","pid1_comm":"%s","base_mount_ok":true,"apps_mount_ok":true,"config_mount_ok":true,"current_links_ok":true,"probe_service_active":true,"probe_exec_confined":true,"probe_main_pid":%s,"probe_message":%s,"boot_json_runners":%s,"health_probe_ok":true,"ca_bundle_ok":true,"ld_so_cache_ok":true,"accounts_ok":true,"machine_id_ok":true,"e1_uid":%s,"e1_run_output":"%s","e1_elf_interp":"%s","e1_no_nix_store":%s}\nLOAM_REPORT_END\n' \
   "$KREL" "$PID1_COMM" "$MAIN_PID" "$PROBE_MSG_JSON" "$RUNNERS_COUNT" "$E1_UID" "$E1_OUT" "$E1_INTERP" "$NO_NIX"
 "#;
 
@@ -252,6 +263,7 @@ mod tests {
             probe_main_pid: Some(123),
             probe_message: Some("hello-from-m1-v1".into()),
             boot_json_runners: 6,
+            health_probe_ok: true,
             ca_bundle_ok: true,
             ld_so_cache_ok: true,
             accounts_ok: true,

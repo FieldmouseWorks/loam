@@ -83,6 +83,7 @@ struct ConfigAppService {
     socket: String,
     message: String,
     stop_timeout: String,
+    abort_timeout: String,
 }
 
 /// Runs inside the disposable Arch builder KVM guest: mounts `/dev/vda3`
@@ -445,6 +446,23 @@ fn project_base_etc(vendor_etc: &Path, sysroot: &Path, config_dir: &Path) -> Res
     )?;
     fs::copy(config_dir.join("boot.json"), etc.join("loam/boot.json"))
         .context("projecting boot.json")?;
+    let health_src = config_dir.join("health.d");
+    if health_src.is_dir() {
+        copy_tree(&health_src, &etc.join("loam/health.d")).context("projecting health.d probes")?;
+    }
+    let state_src = config_dir.join("state-contracts.json");
+    if state_src.is_file() {
+        fs::copy(&state_src, etc.join("loam/state-contracts.json"))
+            .context("projecting state-contracts.json")?;
+    }
+    let runners_src = config_dir.join("runners.json");
+    if runners_src.is_file() {
+        fs::copy(&runners_src, etc.join("loam/runners.json")).context("projecting runners.json")?;
+    }
+    let deploy_src = config_dir.join("deploy.json");
+    if deploy_src.is_file() {
+        fs::copy(&deploy_src, etc.join("loam/deploy.json")).context("projecting deploy.json")?;
+    }
     Ok(())
 }
 
@@ -480,6 +498,7 @@ fn materialize_app_service(
     validate_unit_name(&app_svc.unit_name)?;
     validate_runtime_socket(&app_svc.socket)?;
     let stop_secs = validate_finite_stop_timeout(&app_svc.stop_timeout)?;
+    let abort_secs = validate_finite_stop_timeout(&app_svc.abort_timeout)?;
     validate_service_message(&app_svc.message)?;
 
     let entry = manifest
@@ -516,6 +535,7 @@ fn materialize_app_service(
          RuntimeDirectory=m1-probe\n\
          ExecStart={q_exec} --socket {q_sock} --message {q_msg}\n\
          TimeoutStopSec={stop_secs}s\n\
+         TimeoutAbortSec={abort_secs}s\n\
          \n\
          [Install]\n\
          WantedBy=multi-user.target\n"
@@ -536,11 +556,8 @@ fn stage_tier3_e1_probe(
 ) -> Result<()> {
     sys::mount_9p_ro("loam_rustup", "/sysroot/mnt/rustup-mirror")?;
     let probe_dst = Path::new("/run/loam/tier3-probe.sh");
-    fs::copy(
-        mounted.config_sysroot_path.join("tier3-probe.sh"),
-        probe_dst,
-    )
-    .context("staging tier3-probe.sh")?;
+    fs::copy("/etc/loam/e1/tier3-probe.sh", probe_dst)
+        .context("staging authenticated tier3-probe.sh from verifier initrd")?;
     fs::set_permissions(probe_dst, fs::Permissions::from_mode(0o755))?;
     // Deliver expected message, resolved executable path, and E1 toolchain via
     // files so arbitrary spaces/quotes/%/$ never touch systemd Environment=.
@@ -549,10 +566,10 @@ fn stage_tier3_e1_probe(
     fs::write("/run/loam/probe-exec.txt", runtime_exec)
         .context("writing /run/loam/probe-exec.txt")?;
     fs::copy(
-        mounted.config_sysroot_path.join("e1-toolchain.txt"),
+        "/etc/loam/e1/e1-toolchain.txt",
         "/run/loam/e1-toolchain.txt",
     )
-    .context("staging /run/loam/e1-toolchain.txt")?;
+    .context("staging authenticated /run/loam/e1-toolchain.txt from verifier initrd")?;
 
     let probe_unit = format!(
         "[Unit]\n\
@@ -640,17 +657,7 @@ fn materialize_accounts(vendor_etc: &Path, sysroot: &Path, cfg: &ConfigAccounts)
         }
         shadow.push_str(&format!("{name}:!:::::::\n"));
 
-        let home_rel = user.home.trim_start_matches('/');
-        if !home_rel.is_empty() {
-            let home_abs = sysroot.join(home_rel);
-            fs::create_dir_all(&home_abs)?;
-            chown(
-                &home_abs,
-                Some(Uid::from_raw(user.uid)),
-                Some(Gid::from_raw(user.gid)),
-            )
-            .with_context(|| format!("chowning {}", home_abs.display()))?;
-        }
+        materialize_safe_home_dir(sysroot, name, &user.home, user.uid, user.gid)?;
     }
 
     let etc = sysroot.join("etc");
@@ -660,6 +667,73 @@ fn materialize_accounts(vendor_etc: &Path, sysroot: &Path, cfg: &ConfigAccounts)
     fs::write(etc.join("gshadow"), gshadow)?;
     fs::set_permissions(etc.join("shadow"), fs::Permissions::from_mode(0o600))?;
     fs::set_permissions(etc.join("gshadow"), fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+/// Validates and creates an account-owned home directory strictly as a single
+/// child component directly beneath `/home/<name>` or `/var/lib/<name>`
+/// (excluding protected system dirs), refusing symlinks along the path,
+/// refusing to `chown` any pre-existing directory, and explicitly applying the
+/// declared `0750` mode (R2-4, R3-3).
+fn materialize_safe_home_dir(
+    sysroot: &Path,
+    user_name: &str,
+    home: &str,
+    uid: u32,
+    gid: u32,
+) -> Result<()> {
+    let approved = if let Some(rest) = home.strip_prefix("/home/") {
+        !rest.is_empty() && !rest.contains('/')
+    } else if let Some(rest) = home.strip_prefix("/var/lib/") {
+        !rest.is_empty() && !rest.contains('/') && !matches!(rest, "loam" | "systemd" | "pacman")
+    } else {
+        false
+    };
+    ensure!(
+        approved
+            && !home.ends_with('/')
+            && !home
+                .bytes()
+                .any(|b| b == b':' || b.is_ascii_whitespace() || b.is_ascii_control()),
+        "user '{user_name}' has unapproved or unsafe home directory '{home}'"
+    );
+    let segments: Vec<&str> = home[1..].split('/').collect();
+    ensure!(
+        ((segments.len() == 2 && segments[0] == "home")
+            || (segments.len() == 3 && segments[0] == "var" && segments[1] == "lib"))
+            && segments
+                .iter()
+                .all(|s| !s.is_empty() && *s != "." && *s != ".."),
+        "user '{user_name}' home '{home}' must be a single child beneath /home or /var/lib"
+    );
+
+    let mut cur = sysroot.to_path_buf();
+    for seg in &segments[..segments.len() - 1] {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => ensure!(
+                !meta.file_type().is_symlink() && meta.file_type().is_dir(),
+                "home parent '{}' is a symlink or non-directory",
+                cur.display()
+            ),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                fs::create_dir(&cur)
+                    .with_context(|| format!("creating home parent {}", cur.display()))?;
+            }
+            Err(e) => return Err(e).with_context(|| format!("lstat {}", cur.display())),
+        }
+    }
+    cur.push(segments[segments.len() - 1]);
+    ensure!(
+        matches!(fs::symlink_metadata(&cur), Err(e) if e.kind() == ErrorKind::NotFound),
+        "refusing to chown pre-existing path or symlink at '{}'",
+        cur.display()
+    );
+    fs::create_dir(&cur).with_context(|| format!("creating home {}", cur.display()))?;
+    fs::set_permissions(&cur, fs::Permissions::from_mode(0o750))
+        .with_context(|| format!("chmod 0750 on {}", cur.display()))?;
+    chown(&cur, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))
+        .with_context(|| format!("chowning {}", cur.display()))?;
     Ok(())
 }
 

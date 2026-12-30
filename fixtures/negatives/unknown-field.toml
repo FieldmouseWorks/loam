@@ -1,0 +1,23 @@
+schema = 1
+
+[host]
+name = "m1-lab"
+target = "x86_64-linux-gnu"
+timezone = "UTC"
+machine_id = "0123456789abcdef0123456789abcdef"
+extra_unknown_key = true
+
+[base]
+distribution = "arch"
+kernel_package = "linux-lts"
+vendor_units_baseline = "vendor-units.lock.toml"
+packages = ["base", "linux-lts", "systemd", "git"]
+
+[deploy]
+confirm_seconds = 600
+
+[accounts.groups]
+dev = 1001
+
+[accounts.users]
+dev = { uid = 1001, gid = 1001, home = "/home/dev", shell = "/bin/bash", login = true }

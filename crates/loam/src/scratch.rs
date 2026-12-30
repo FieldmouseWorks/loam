@@ -5,7 +5,9 @@ use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use rustix::fs::{AtFlags, Mode, OFlags, linkat, mkdirat, open, openat, renameat, unlinkat};
+use rustix::fs::{
+    AtFlags, Mode, OFlags, fchmod, linkat, mkdirat, open, openat, renameat, unlinkat,
+};
 use rustix::io::Errno;
 
 pub const MANDATED_SCRATCH_ROOT: &str = "/data/scratch/loam-m1";
@@ -360,9 +362,22 @@ pub fn open_rdwr_scratch_file(file_path: &Path) -> Result<File> {
 
 /// Writes bytes atomically to a brand-new exclusive scratch file (`openat` `O_EXCL | O_NOFOLLOW`).
 pub fn write_new_scratch_file(file_path: &Path, data: &[u8]) -> Result<PathBuf> {
+    write_new_scratch_file_with_mode(file_path, data, 0o600)
+}
+
+/// Writes bytes atomically to a brand-new exclusive scratch file and applies
+/// the exact POSIX permission mode directly on the open file descriptor via
+/// `fchmod` (immune to umask and path replacement races).
+pub fn write_new_scratch_file_with_mode(
+    file_path: &Path,
+    data: &[u8],
+    mode: u32,
+) -> Result<PathBuf> {
     let (norm, mut file) = create_exclusive_scratch_file(file_path)?;
     file.write_all(data)
         .with_context(|| format!("writing '{}'", norm.display()))?;
+    fchmod(&file, Mode::from_raw_mode(mode & 0o7777))
+        .with_context(|| format!("fchmod {:04o} on '{}'", mode & 0o7777, norm.display()))?;
     file.sync_all()
         .with_context(|| format!("fsyncing '{}'", norm.display()))?;
     Ok(norm)

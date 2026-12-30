@@ -6,15 +6,10 @@ use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
 use loam_core::systemd::resolve_modules_dep_order;
-use loam_core::vendor_units::VendorUnitsBaseline;
+use loam_core::vendor_units::{
+    FORBIDDEN_RESIDUALS, VendorUnitsBaseline, validate_no_forbidden_residuals,
+};
 use serde::Serialize;
-
-const FORBIDDEN_RESIDUALS: &[&str] = &[
-    "etc/pacman.d/gnupg",
-    "var/cache/pacman/pkg",
-    "etc/machine-id",
-    "var/lib/systemd/random-seed",
-];
 
 const TIER3_REQUIRED_MODULES: &[&str] = &["ext4", "erofs", "overlay", "9p", "9pnet_virtio"];
 
@@ -67,19 +62,7 @@ pub fn finalize_arch_base(
         remove_if_exists(&base_root.join(rel))?;
     }
     strip_ssh_host_keys(&base_root.join("etc/ssh"))?;
-    remove_if_exists(&base_root.join("etc/systemd/system"))?;
-
-    for rel in FORBIDDEN_RESIDUALS {
-        ensure!(
-            !base_root.join(rel).exists(),
-            "forbidden residual '{rel}' still present after finalization"
-        );
-    }
-    ensure!(
-        !base_root.join("etc/systemd/system").exists(),
-        "undeclared etc/systemd/system survived finalization"
-    );
-    assert_no_ssh_host_keys(&base_root.join("etc/ssh"))?;
+    validate_no_forbidden_residuals(base_root)?;
 
     // Validate vendor accounts do not overlap reserved host UID/GID ranges (1001, 2000..=2999).
     let vendor_passwd_entries = validate_account_file(&base_root.join("etc/passwd"), "passwd")?;
@@ -295,22 +278,6 @@ fn strip_ssh_host_keys(ssh_dir: &Path) -> Result<()> {
         if name.starts_with("ssh_host_") {
             remove_if_exists(&entry.path())?;
         }
-    }
-    Ok(())
-}
-
-fn assert_no_ssh_host_keys(ssh_dir: &Path) -> Result<()> {
-    if !ssh_dir.is_dir() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(ssh_dir)? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        ensure!(
-            !name.starts_with("ssh_host_"),
-            "residual SSH host key '{}' survived finalization",
-            name
-        );
     }
     Ok(())
 }

@@ -137,6 +137,7 @@ fn build_all_products(
 
     let config_root = work.join("config-root");
     copy_tree(&in_dir.join("config-tree"), &config_root)?;
+    normalize_dir_modes_0755(&config_root)?;
     normalize_epoch0_tree(&config_root)?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -195,6 +196,17 @@ async fn ingest_dir_to_repo(
         .write_image(None, &erofs)
         .with_context(|| format!("writing composefs EROFS image for {}", dir.display()))?;
     Ok(id)
+}
+
+fn normalize_dir_modes_0755(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        for entry in fs::read_dir(path)? {
+            normalize_dir_modes_0755(&entry?.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn normalize_epoch0_tree(path: &Path) -> Result<()> {
