@@ -1,11 +1,15 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::manifests::is_reserved_recovery_name;
 use crate::seed::sha256_hex;
+
+pub const VENDOR_UNITS_INDEX_SCHEMA: u32 = 1;
+pub const VENDOR_UNITS_INDEX_USR_REL: &str = "share/loam/vendor-units-names.json";
 
 pub const FORBIDDEN_RESIDUALS: &[&str] = &[
     "etc/pacman.d/gnupg",
@@ -76,13 +80,130 @@ pub fn validate_no_forbidden_residuals(base_root: &Path) -> Result<()> {
     check_forbidden_residual_paths(&found)
 }
 
+/// Reviewed entries emitted by vendor systemd generators across all three
+/// systemd generator output directories (`M2_SPEC.md` §5.2, `R3-12`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeneratorAllowlist {
+    #[serde(default)]
+    pub early: BTreeMap<String, String>,
+    #[serde(default)]
+    pub normal: BTreeMap<String, String>,
+    #[serde(default)]
+    pub late: BTreeMap<String, String>,
+}
+
+/// Runtime JSON index written into `/usr/share/loam/vendor-units-names.json`
+/// inside finalized `base` for `loam-generator` and `loam-switch` (`I3`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VendorUnitsIndex {
+    pub schema: u32,
+    pub vendor_unit_names: BTreeSet<String>,
+    pub allowed_vendor_edges: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vendor_aliases: BTreeMap<String, String>,
+    pub generator_allowlist: GeneratorAllowlist,
+}
+
+/// If `name` is a systemd template instance (`foo@bar.service`), returns its
+/// template unit name (`foo@.service`).
+pub fn systemd_template_name(name: &str) -> Option<String> {
+    let (prefix, rest) = name.split_once('@')?;
+    let (instance, suffix) = rest.rsplit_once('.')?;
+    if prefix.is_empty() || instance.is_empty() || suffix.is_empty() {
+        return None;
+    }
+    Some(format!("{prefix}@.{suffix}"))
+}
+
+impl VendorUnitsIndex {
+    /// Returns true if `name` matches a reviewed vendor unit/alias directly OR
+    /// instantiates a reviewed vendor template (e.g. `getty@tty1.service` ->
+    /// `getty@.service`).
+    pub fn matches_vendor_unit(&self, name: &str) -> bool {
+        self.vendor_unit_names.contains(name)
+            || systemd_template_name(name)
+                .is_some_and(|tmpl| self.vendor_unit_names.contains(&tmpl))
+    }
+
+    /// Returns true if `name` (or its template) is explicitly allowlisted in
+    /// `[allowed_vendor_edges]`.
+    pub fn allows_vendor_edge(&self, name: &str) -> bool {
+        self.allowed_vendor_edges.contains(name)
+            || systemd_template_name(name)
+                .is_some_and(|tmpl| self.allowed_vendor_edges.contains(&tmpl))
+    }
+
+    /// Resolves any reviewed vendor alias (e.g. `dbus.service` ->
+    /// `dbus-broker.service`) to its canonical vendor unit ID (`R2-4`).
+    pub fn canonicalize_vendor_unit<'a>(&'a self, name: &'a str) -> &'a str {
+        let mut cur = name;
+        for _ in 0..8 {
+            match self.vendor_aliases.get(cur) {
+                Some(next) if next.as_str() != cur => cur = next.as_str(),
+                _ => break,
+            }
+        }
+        cur
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.schema == VENDOR_UNITS_INDEX_SCHEMA,
+            "unsupported vendor-units index schema {}",
+            self.schema
+        );
+        ensure!(
+            !self.vendor_unit_names.is_empty(),
+            "vendor-units index vendor_unit_names must not be empty"
+        );
+        for name in &self.vendor_unit_names {
+            ensure!(
+                !is_reserved_recovery_name(name),
+                "vendor unit '{name}' collides with reserved loam recovery prefix"
+            );
+        }
+        for (alias, target) in &self.vendor_aliases {
+            ensure!(
+                !is_reserved_recovery_name(alias) && !is_reserved_recovery_name(target),
+                "vendor alias '{alias}' -> '{target}' collides with reserved loam recovery prefix"
+            );
+            ensure!(
+                self.vendor_unit_names.contains(alias) && self.vendor_unit_names.contains(target),
+                "vendor alias '{alias}' -> '{target}' references unit absent from vendor_unit_names"
+            );
+            ensure!(
+                alias != target && !self.vendor_aliases.contains_key(target),
+                "vendor alias '{alias}' -> '{target}' must map directly to a canonical vendor unit"
+            );
+        }
+        for edge in &self.allowed_vendor_edges {
+            ensure!(
+                !is_reserved_recovery_name(edge),
+                "allowed_vendor_edges entry '{edge}' collides with reserved loam recovery prefix"
+            );
+            ensure!(
+                self.matches_vendor_unit(edge),
+                "allowed_vendor_edges entry '{edge}' is not present in vendor_unit_names"
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Reviewed baseline of Arch `/usr/lib/systemd/system` regular unit/conf files
-/// (relpath -> SHA-256) and symlinks (`.wants/`, `.requires/`, aliases, masks).
+/// (relpath -> SHA-256), symlinks (`.wants/`, `.requires/`, aliases, masks),
+/// allowed candidate-to-vendor edges, and reviewed vendor generator outputs.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct VendorUnitsBaseline {
     pub format: u32,
     pub snapshot_date: String,
+    #[serde(default)]
+    pub allowed_vendor_edges: BTreeSet<String>,
+    #[serde(default)]
+    pub generator_allowlist: GeneratorAllowlist,
     pub files: BTreeMap<String, String>,
     pub symlinks: BTreeMap<String, String>,
 }
@@ -95,7 +216,7 @@ pub struct VendorUnitsSummary {
 }
 
 impl VendorUnitsBaseline {
-    pub fn validate(&self) -> Result<()> {
+    fn validate_fields(&self) -> Result<()> {
         ensure!(
             self.format == 1,
             "unsupported vendor-units baseline format {}",
@@ -115,6 +236,10 @@ impl VendorUnitsBaseline {
                 "unsafe path '{rel}' in vendor-units baseline"
             );
             ensure!(
+                !is_reserved_recovery_name(rel.split('/').next().unwrap_or(rel)),
+                "vendor unit file '{rel}' collides with reserved recovery prefix"
+            );
+            ensure!(
                 sha.len() == 64
                     && sha
                         .bytes()
@@ -122,7 +247,74 @@ impl VendorUnitsBaseline {
                 "invalid sha256 '{sha}' for vendor unit '{rel}'"
             );
         }
+        for rel in self.symlinks.keys() {
+            ensure!(
+                !rel.is_empty() && !rel.starts_with('/') && !rel.contains(".."),
+                "unsafe symlink path '{rel}' in vendor-units baseline"
+            );
+            ensure!(
+                !is_reserved_recovery_name(rel.split('/').next().unwrap_or(rel)),
+                "vendor symlink '{rel}' collides with reserved recovery prefix"
+            );
+        }
         Ok(())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let _ = self.to_index()?;
+        Ok(())
+    }
+
+    /// Validates this baseline (`S9`) and derives the runtime
+    /// [`VendorUnitsIndex`] (including reviewed top-level vendor unit aliases,
+    /// `R2-4`) written to `/usr/share/loam/vendor-units-names.json` inside `base`.
+    pub fn to_index(&self) -> Result<VendorUnitsIndex> {
+        self.validate_fields()?;
+        let mut vendor_unit_names = BTreeSet::new();
+        for rel in self.files.keys().chain(self.symlinks.keys()) {
+            if !rel.contains('/') {
+                vendor_unit_names.insert(rel.clone());
+            }
+        }
+        let mut raw_aliases: BTreeMap<String, String> = BTreeMap::new();
+        for (rel, target) in &self.symlinks {
+            if rel.contains('/') || target == "/dev/null" {
+                continue;
+            }
+            // R2-4: Normalize both relative (`./foo.service`, `foo.service`) and
+            // absolute in-directory vendor targets (`/usr/lib/systemd/system/foo.service`,
+            // `/lib/systemd/system/foo.service`).
+            let norm = target
+                .strip_prefix("/usr/lib/systemd/system/")
+                .or_else(|| target.strip_prefix("/lib/systemd/system/"))
+                .or_else(|| target.strip_prefix("./"))
+                .unwrap_or(target.as_str());
+            if !norm.contains('/') && norm != rel && vendor_unit_names.contains(norm) {
+                raw_aliases.insert(rel.clone(), norm.to_string());
+            }
+        }
+        let mut vendor_aliases = BTreeMap::new();
+        for alias in raw_aliases.keys() {
+            let mut cur = alias.as_str();
+            let mut seen = BTreeSet::new();
+            while let Some(next) = raw_aliases.get(cur) {
+                ensure!(
+                    seen.insert(cur),
+                    "vendor alias cycle detected involving '{alias}'"
+                );
+                cur = next.as_str();
+            }
+            vendor_aliases.insert(alias.clone(), cur.to_string());
+        }
+        let idx = VendorUnitsIndex {
+            schema: VENDOR_UNITS_INDEX_SCHEMA,
+            vendor_unit_names,
+            allowed_vendor_edges: self.allowed_vendor_edges.clone(),
+            vendor_aliases,
+            generator_allowlist: self.generator_allowlist.clone(),
+        };
+        idx.validate()?;
+        Ok(idx)
     }
 
     pub fn verify_dir(&self, system_dir: &Path) -> Result<VendorUnitsSummary> {
@@ -258,6 +450,8 @@ mod tests {
         VendorUnitsBaseline {
             format: 1,
             snapshot_date: "2026-12-28".into(),
+            allowed_vendor_edges: BTreeSet::from(["multi-user.target".into()]),
+            generator_allowlist: GeneratorAllowlist::default(),
             files,
             symlinks,
         }
@@ -296,6 +490,54 @@ mod tests {
             "/dev/null".into(),
         );
         assert!(diff_vendor_units(&base, &base.files, &bad_target).is_err());
+
+        // S9: `to_index()` MUST run full baseline validation (rejecting bad format,
+        // bad sha256, and traversal paths) AND extract top-level reviewed vendor aliases (R2-4).
+        let mut with_alias = base.clone();
+        with_alias
+            .files
+            .insert("dbus-broker.service".into(), "d".repeat(64));
+        with_alias
+            .symlinks
+            .insert("dbus.service".into(), "dbus-broker.service".into());
+        let idx = with_alias.to_index().expect("valid baseline with alias");
+        assert_eq!(
+            idx.canonicalize_vendor_unit("dbus.service"),
+            "dbus-broker.service"
+        );
+        assert_eq!(
+            idx.canonicalize_vendor_unit("multi-user.target"),
+            "multi-user.target"
+        );
+
+        let mut with_abs_alias = with_alias.clone();
+        with_abs_alias.symlinks.insert(
+            "dbus.service".into(),
+            "/usr/lib/systemd/system/dbus-broker.service".into(),
+        );
+        let idx_abs = with_abs_alias
+            .to_index()
+            .expect("valid baseline with absolute vendor alias");
+        assert_eq!(
+            idx_abs.canonicalize_vendor_unit("dbus.service"),
+            "dbus-broker.service"
+        );
+
+        let mut bad_fmt = with_alias.clone();
+        bad_fmt.format = 99;
+        assert!(bad_fmt.to_index().is_err());
+
+        let mut bad_sha = with_alias.clone();
+        bad_sha
+            .files
+            .insert("multi-user.target".into(), "not-hex".into());
+        assert!(bad_sha.to_index().is_err());
+
+        let mut bad_rel = with_alias;
+        bad_rel
+            .files
+            .insert("../escape.service".into(), "a".repeat(64));
+        assert!(bad_rel.to_index().is_err());
 
         // Forbidden post-finalization residuals rejected.
         assert!(check_forbidden_residual_paths(&["etc/os-release", "etc/ld.so.cache"]).is_ok());

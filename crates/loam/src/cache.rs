@@ -7,6 +7,10 @@ use anyhow::{Context, Result, ensure};
 use loam_core::jcs::to_jcs_bytes;
 use loam_core::rpc::AgentFinalizeSummary;
 use loam_core::seed::{sha256_hex, sign_domain_payload, verify_domain_payload};
+use loam_core::units_manifest::{
+    STATIC_BOOT_VERIFY_SERVICE_TEXT, STATIC_REVERT_ESCALATE_SERVICE_TEXT,
+    STATIC_REVERT_SERVICE_TEXT,
+};
 use loam_core::vendor_units::VendorUnitsBaseline;
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +20,11 @@ use crate::render::RenderedConfig;
 use crate::scratch::{confine_scratch_file, open_readonly_scratch_file, write_atomic_scratch_file};
 use crate::seed_lock::SeedLock;
 
-const CACHE_INDEX_SCHEMA: u32 = 1;
+const CACHE_INDEX_SCHEMA: u32 = 2;
+/// Versioned cache-index filename (`S17`): schema-2 warm stores never fail on
+/// legacy schema-1 `cache-index.json` files while preserving fail-closed
+/// Ed25519 signature rejection on tampered `cache-index-v2.json` files.
+pub const CACHE_INDEX_FILENAME: &str = "cache-index-v2.json";
 const CACHE_INDEX_SIGN_DOMAIN: &[u8] = b"loam/cache-index/v1\0";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -148,28 +156,37 @@ impl ProductCacheIndex {
     }
 }
 
-/// Computes the deterministic `base` product cache key hashing compiler/tooling
-/// identity, target, pinned Arch Archive snapshot + complete package closure,
-/// manifest `base.packages`, reviewed vendor systemd baseline, and `loam-agent`.
-pub fn compute_base_cache_key(
+/// Canonical base-input fingerprint shared between `ProductCacheIndex` cache
+/// keys and `RenderedConfig` / `BuildAttestation` (`M2_SPEC.md` §4.1, `S11`):
+/// hashes manifest base settings, reviewed vendor baseline contents, pinned
+/// Arch snapshot/repos/locked packages, staged `Cargo.toml`/`Cargo.lock`,
+/// canonical source trees of `loam-core`/`loam-switch`/`loam-generator`, pinned
+/// `rustup_offline_fixture` version & component SHA-256s, normalized Cargo
+/// build flags, and the exact bytes of all 3 static trusted base units.
+pub fn compute_base_inputs_fingerprint(
     linked: &LinkedHost,
-    lock: &SeedLock,
     vendor_baseline: &VendorUnitsBaseline,
-    loam_agent_sha256: &str,
+    workspace_dir: &Path,
+    lock: &SeedLock,
+    overrides: &BTreeMap<String, Vec<u8>>,
 ) -> Result<String> {
-    let mut repos: Vec<(&str, &str)> = lock
+    let mut manifest_pkgs: Vec<&str> = linked.base_packages.iter().map(String::as_str).collect();
+    manifest_pkgs.sort_unstable();
+
+    let mut repos: Vec<(&str, &str, &str)> = lock
         .repos
         .iter()
-        .map(|r| (r.name.as_str(), r.db_sha256.as_str()))
+        .map(|r| (r.name.as_str(), r.arch.as_str(), r.db_sha256.as_str()))
         .collect();
     repos.sort_unstable();
 
-    let mut packages: Vec<(&str, &str, &str, &str, &str, &str)> = lock
+    let mut packages: Vec<(&str, &str, &str, &str, &str, &str, &str)> = lock
         .packages
         .iter()
         .map(|p| {
             (
                 p.repo.as_str(),
+                p.arch.as_str(),
                 p.name.as_str(),
                 p.version.as_str(),
                 p.filename.as_str(),
@@ -180,28 +197,128 @@ pub fn compute_base_cache_key(
         .collect();
     packages.sort_unstable();
 
-    let mut manifest_pkgs: Vec<&str> = linked.base_packages.iter().map(String::as_str).collect();
-    manifest_pkgs.sort_unstable();
+    let rustup_fixture = &lock.rustup_offline_fixture;
+    let mut rust_components: Vec<(&str, &str, &str)> = rustup_fixture
+        .components
+        .iter()
+        .map(|c| (c.name.as_str(), c.filename.as_str(), c.sha256.as_str()))
+        .collect();
+    rust_components.sort_unstable();
+
+    let ws_cargo_toml = fs::read(workspace_dir.join("Cargo.toml"))
+        .context("reading Cargo.toml for base inputs fingerprint")?;
+    let cargo_lock = fs::read(workspace_dir.join("Cargo.lock"))
+        .context("reading Cargo.lock for base inputs fingerprint")?;
+
+    let filter_overrides = |prefix: &str| -> BTreeMap<String, Vec<u8>> {
+        overrides
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    };
+    let loam_core_tree_sha256 = hash_app_source_tree(
+        workspace_dir,
+        "crates/loam-core",
+        &filter_overrides("crates/loam-core/"),
+    )?;
+    let loam_switch_tree_sha256 = hash_app_source_tree(
+        workspace_dir,
+        "crates/loam-switch",
+        &filter_overrides("crates/loam-switch/"),
+    )?;
+    let loam_generator_tree_sha256 = hash_app_source_tree(
+        workspace_dir,
+        "crates/loam-generator",
+        &filter_overrides("crates/loam-generator/"),
+    )?;
 
     let baseline_jcs = to_jcs_bytes(vendor_baseline)?;
     let baseline_sha256 = sha256_hex(&baseline_jcs);
 
+    let static_units_sha256 = sha256_hex(&to_jcs_bytes(&serde_json::json!({
+        "loam-revert@.service": sha256_hex(STATIC_REVERT_SERVICE_TEXT.as_bytes()),
+        "loam-revert-escalate@.service": sha256_hex(STATIC_REVERT_ESCALATE_SERVICE_TEXT.as_bytes()),
+        "loam-boot-verify.service": sha256_hex(STATIC_BOOT_VERIFY_SERVICE_TEXT.as_bytes()),
+    }))?);
+
     let payload = serde_json::json!({
-        "schema": 1,
+        "schema": 2,
+        "target": linked.target,
+        "distribution": linked.base_distribution,
+        "kernel_package": linked.base_kernel_package,
+        "expected_kernel_release": EXPECTED_KERNEL_RELEASE,
+        "manifest_base_packages": manifest_pkgs,
+        "vendor_units_baseline_sha256": baseline_sha256,
+        "arch_snapshot_date": lock.arch_archive.snapshot_date,
+        "repos": repos,
+        "packages": packages,
+        "rust_toolchain": rustup_fixture.toolchain,
+        "rust_components": rust_components,
+        "workspace_cargo_toml_sha256": sha256_hex(&ws_cargo_toml),
+        "cargo_lock_sha256": sha256_hex(&cargo_lock),
+        "loam_core_tree_sha256": loam_core_tree_sha256,
+        "loam_switch_tree_sha256": loam_switch_tree_sha256,
+        "loam_generator_tree_sha256": loam_generator_tree_sha256,
+        "static_trusted_units_sha256": static_units_sha256,
+        "normalized_base_cargo_flags": [
+            "CARGO_PROFILE=release",
+            "CARGO_INCREMENTAL=0",
+            "LOCKED=1",
+            "FROZEN=1",
+            "OFFLINE=1",
+            "REMAP=/mnt/loam-build/src=/loam-src",
+            "REMAP=/mnt/loam-build/cargo-home=/loam-cargo",
+            "TARGET=x86_64-linux-gnu",
+        ],
+    });
+    Ok(format!("sha256:{}", sha256_hex(&to_jcs_bytes(&payload)?)))
+}
+
+/// Computes the deterministic `base` product cache key (`M2_SPEC.md` §4.1),
+/// embedding the shared canonical [`compute_base_inputs_fingerprint`] (`S11`)
+/// alongside builder appliance and compiler identity.
+pub fn compute_base_cache_key(
+    linked: &LinkedHost,
+    lock: &SeedLock,
+    vendor_baseline: &VendorUnitsBaseline,
+    staged_workspace_dir: &Path,
+    loam_agent_sha256: &str,
+) -> Result<String> {
+    compute_base_cache_key_with_overrides(
+        linked,
+        lock,
+        vendor_baseline,
+        staged_workspace_dir,
+        loam_agent_sha256,
+        &BTreeMap::new(),
+    )
+}
+
+fn compute_base_cache_key_with_overrides(
+    linked: &LinkedHost,
+    lock: &SeedLock,
+    vendor_baseline: &VendorUnitsBaseline,
+    staged_workspace_dir: &Path,
+    loam_agent_sha256: &str,
+    overrides: &BTreeMap<String, Vec<u8>>,
+) -> Result<String> {
+    let base_inputs_fingerprint = compute_base_inputs_fingerprint(
+        linked,
+        vendor_baseline,
+        staged_workspace_dir,
+        lock,
+        overrides,
+    )?;
+
+    let payload = serde_json::json!({
+        "schema": 2,
         "compiler_version": lock.builder.compiler_version,
         "loam_pkg_version": env!("CARGO_PKG_VERSION"),
         "composefs_rs_version": lock.builder.composefs_rs_version,
         "builder_image_sha256": lock.builder.appliance_image_sha256,
         "loam_agent_sha256": loam_agent_sha256,
-        "target": linked.target,
-        "distribution": "arch",
-        "kernel_package": linked.base_kernel_package,
-        "expected_kernel_release": EXPECTED_KERNEL_RELEASE,
-        "arch_snapshot_date": lock.arch_archive.snapshot_date,
-        "repos": repos,
-        "packages": packages,
-        "manifest_base_packages": manifest_pkgs,
-        "vendor_units_baseline_sha256": baseline_sha256,
+        "base_inputs_fingerprint": base_inputs_fingerprint,
     });
     Ok(format!("sha256:{}", sha256_hex(&to_jcs_bytes(&payload)?)))
 }
@@ -416,13 +533,37 @@ mod tests {
         let abi_a = format!("sha256:{}", "1".repeat(64));
         let abi_b = format!("sha256:{}", "2".repeat(64));
 
-        let base_a = compute_base_cache_key(&linked, &lock, &baseline, &agent_hash_a).unwrap();
+        let base_a =
+            compute_base_cache_key(&linked, &lock, &baseline, ws_root, &agent_hash_a).unwrap();
         let base_a_again =
-            compute_base_cache_key(&linked, &lock, &baseline, &agent_hash_a).unwrap();
+            compute_base_cache_key(&linked, &lock, &baseline, ws_root, &agent_hash_a).unwrap();
         let base_agent_b =
-            compute_base_cache_key(&linked, &lock, &baseline, &agent_hash_b).unwrap();
+            compute_base_cache_key(&linked, &lock, &baseline, ws_root, &agent_hash_b).unwrap();
         assert_eq!(base_a, base_a_again);
         assert_ne!(base_a, base_agent_b);
+
+        // Editing loam-switch, loam-generator, or loam-core MUST invalidate base cache key (M2_SPEC §4.1).
+        for base_src in [
+            "crates/loam-switch/src/main.rs",
+            "crates/loam-generator/src/main.rs",
+            "crates/loam-core/src/lib.rs",
+        ] {
+            let mut ov = BTreeMap::new();
+            ov.insert(base_src.to_string(), b"// modified base source\n".to_vec());
+            let base_mod = compute_base_cache_key_with_overrides(
+                &linked,
+                &lock,
+                &baseline,
+                ws_root,
+                &agent_hash_a,
+                &ov,
+            )
+            .unwrap();
+            assert_ne!(
+                base_a, base_mod,
+                "editing {base_src} must invalidate base cache key"
+            );
+        }
 
         let cfg_a = compute_config_cache_key(&rendered).unwrap();
         let empty = BTreeMap::new();
@@ -446,7 +587,16 @@ mod tests {
         );
         assert_eq!(
             base_a,
-            compute_base_cache_key(&linked, &lock, &baseline, &agent_hash_a).unwrap()
+            compute_base_cache_key_with_overrides(
+                &linked,
+                &lock,
+                &baseline,
+                ws_root,
+                &agent_hash_a,
+                &edited
+            )
+            .unwrap(),
+            "m1-probe-svc-only edit must NOT invalidate base cache key (E3)"
         );
         assert_eq!(cfg_a, compute_config_cache_key(&rendered).unwrap());
 
@@ -456,6 +606,97 @@ mod tests {
         assert!(
             compute_apps_cache_key(&linked, &bad_lock, &abi_a, ws_root, &agent_hash_a, &empty)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn base_inputs_fingerprint_tracks_arch_snapshot_repos_and_locked_packages() {
+        let ws_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let manifest_src = include_str!("../../../fixtures/m1-host.toml");
+        let linked = compile_manifest_str("fixtures/m1-host.toml", manifest_src).expect("compile");
+        let (lock, _, _) = SeedLock::from_file(&ws_root.join("fixtures/seed.lock")).expect("lock");
+        let baseline = &linked.vendor_units_baseline;
+
+        let fp_orig =
+            compute_base_inputs_fingerprint(&linked, baseline, ws_root, &lock, &BTreeMap::new())
+                .unwrap();
+
+        let mut lock_snap = lock.clone();
+        lock_snap.arch_archive.snapshot_date = "2026-12-29".into();
+        let fp_snap = compute_base_inputs_fingerprint(
+            &linked,
+            baseline,
+            ws_root,
+            &lock_snap,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_ne!(
+            fp_orig, fp_snap,
+            "arch snapshot date must change base_inputs_fingerprint"
+        );
+
+        let mut lock_repo = lock.clone();
+        lock_repo.repos[0].db_sha256 = "0".repeat(64);
+        let fp_repo = compute_base_inputs_fingerprint(
+            &linked,
+            baseline,
+            ws_root,
+            &lock_repo,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_ne!(
+            fp_orig, fp_repo,
+            "repo db_sha256 must change base_inputs_fingerprint"
+        );
+
+        let mut lock_repo_arch = lock.clone();
+        lock_repo_arch.repos[0].arch = "aarch64".into();
+        let fp_repo_arch = compute_base_inputs_fingerprint(
+            &linked,
+            baseline,
+            ws_root,
+            &lock_repo_arch,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_ne!(
+            fp_orig, fp_repo_arch,
+            "repo arch must change base_inputs_fingerprint"
+        );
+
+        let mut lock_pkg_arch = lock.clone();
+        lock_pkg_arch.packages[0].arch = "aarch64".into();
+        let fp_pkg_arch = compute_base_inputs_fingerprint(
+            &linked,
+            baseline,
+            ws_root,
+            &lock_pkg_arch,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_ne!(
+            fp_orig, fp_pkg_arch,
+            "package arch must change base_inputs_fingerprint"
+        );
+
+        let mut lock_pkg = lock;
+        lock_pkg.packages[0].sha256 = "0".repeat(64);
+        let fp_pkg = compute_base_inputs_fingerprint(
+            &linked,
+            baseline,
+            ws_root,
+            &lock_pkg,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_ne!(
+            fp_orig, fp_pkg,
+            "locked package sha256 must change base_inputs_fingerprint"
         );
     }
 }

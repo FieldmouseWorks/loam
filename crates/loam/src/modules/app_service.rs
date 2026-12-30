@@ -3,7 +3,7 @@ use loam_core::app_ref::AppRef;
 use crate::diag::Diagnostic;
 use crate::ir::{
     Capability, Contribution, HostFacts, OwnedCapability, OwnedResource, ResourceBody, ResourceId,
-    RestartPolicy, UnitExec, UnitKind, UnitSpec,
+    RestartPolicy, UnitExec, UnitKind, UnitRelations, UnitSpec,
 };
 
 pub const OWNER: &str = "app_service";
@@ -92,6 +92,11 @@ pub fn declare(facts: &HostFacts<'_>) -> Result<Contribution, Vec<Diagnostic>> {
             is_runner: false,
             socket: Some(opts.socket.clone()),
             message: Some(opts.message.clone()),
+            relations: Box::new(UnitRelations {
+                wanted_by: vec!["multi-user.target".into()],
+                after: vec!["local-fs.target".into()],
+                ..UnitRelations::default()
+            }),
         }),
     });
 

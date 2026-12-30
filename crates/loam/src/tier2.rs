@@ -11,16 +11,17 @@ use loam_core::vendor_units::VendorUnitsBaseline;
 use serde::Serialize;
 
 use crate::appliance::{DEFAULT_RPC_TIMEOUT, HostCounters};
-use crate::build::{
-    assemble_unsigned_seed, extract_probe_app_contract, extract_tier2_summary, load_vendor_baseline,
-};
+use crate::build::{assemble_unsigned_seed, extract_probe_app_contract, extract_tier2_summary};
 use crate::builder::create_unique_subdir;
+use crate::cache::CACHE_INDEX_FILENAME;
 use crate::cache::{CachedAppsEntry, CachedBaseEntry, CachedConfigEntry};
 use crate::classify::{BuiltProductDigests, TransitionClass, plan_against_seed};
 use crate::initrd::pack_tier3_assets;
 use crate::ir::LinkedHost;
-use crate::linker::{compile_manifest_file, compile_manifest_str, decode_manifest_str};
-use crate::render::{RenderedConfig, render_config};
+use crate::linker::{
+    compile_manifest_file, compile_manifest_str_in_dir, decode_manifest_str, manifest_fixture_dir,
+};
+use crate::render::{RenderedConfig, render_config_with_base_inputs};
 use crate::resolver::{ProductCacheKeys, WarmProductSession};
 use crate::scratch::{confine_scratch_path, ensure_confined_dir};
 use crate::seed_lock::{SeedLock, VerifiedSeedCache};
@@ -79,6 +80,7 @@ pub struct Tier2SuiteReport {
 
 pub(crate) struct BaselineContext {
     pub manifest_file: String,
+    pub manifest_dir: PathBuf,
     pub manifest_src: String,
     pub linked: LinkedHost,
     pub rendered: RenderedConfig,
@@ -100,6 +102,7 @@ pub(crate) struct BaselineContext {
 struct PreparedSuite {
     run_dir: PathBuf,
     manifest_file: String,
+    manifest_dir: PathBuf,
     manifest_src: String,
     linked: LinkedHost,
     rendered: RenderedConfig,
@@ -174,22 +177,19 @@ fn prepare_and_boot_tier2_suite(
     let manifest_src = fs::read_to_string(manifest_path)
         .with_context(|| format!("reading {}", manifest_path.display()))?;
     let manifest_file = manifest_path.display().to_string();
+    let manifest_dir = manifest_fixture_dir(manifest_path);
     let linked = compile_manifest_file(manifest_path)
         .map_err(|diags| anyhow::anyhow!("manifest compilation failed: {diags:?}"))?;
-    host_counters.config_render_count += 1;
-    let rendered = render_config(&linked)?;
-
-    let (app_name, app_entry, expected_msg) = extract_probe_app_contract(&linked, &rendered)?;
     let (lock, lock_sha256, lock_dir) = SeedLock::from_file(lock_path)?;
     validate_lock_satisfies_base_packages(&linked, &lock)?;
     let cache_dir = confine_scratch_path(&scratch_dir.join("cache"))?;
     let verified = lock.verify_cache(&cache_dir, &lock_dir)?;
-    let vendor_baseline = load_vendor_baseline(manifest_path, &linked)?;
+    let vendor_baseline = linked.vendor_units_baseline.clone();
     let (sk, pk) = ensure_host_signing_key(&scratch_dir)?;
 
     let run_dir = create_unique_subdir(&scratch_dir, "tier2")?;
     let store_disk = run_dir.join("seed-store.ext4");
-    let cache_index_path = run_dir.join("cache-index.json");
+    let cache_index_path = run_dir.join(CACHE_INDEX_FILENAME);
     let sess = WarmProductSession::start(
         &scratch_dir,
         &tmpdir,
@@ -203,9 +203,14 @@ fn prepare_and_boot_tier2_suite(
         host_counters,
     )?;
 
+    host_counters.config_render_count += 1;
+    let rendered = render_config_with_base_inputs(&linked, &sess.staged_workspace, &lock)?;
+    let (app_name, app_entry, expected_msg) = extract_probe_app_contract(&linked, &rendered)?;
+
     Ok(PreparedSuite {
         run_dir,
         manifest_file,
+        manifest_dir,
         manifest_src,
         linked,
         rendered,
@@ -292,6 +297,7 @@ fn build_cold_baseline(
 
     let ctx = BaselineContext {
         manifest_file: prep.manifest_file.clone(),
+        manifest_dir: prep.manifest_dir.clone(),
         manifest_src: prep.manifest_src.clone(),
         linked: prep.linked.clone(),
         rendered: prep.rendered.clone(),
@@ -354,10 +360,10 @@ fn run_single_e2_iteration(
         .message = msg.to_string();
     let edited_toml = toml::to_string(&edited_doc).context("serializing E2 edited manifest")?;
 
-    let linked = compile_manifest_str(&ctx.manifest_file, &edited_toml)
+    let linked = compile_manifest_str_in_dir(&ctx.manifest_file, &edited_toml, &ctx.manifest_dir)
         .map_err(|d| anyhow::anyhow!("E2 iter {idx} compile failed: {d:?}"))?;
     host_counters.config_render_count += 1;
-    let rendered = render_config(&linked)?;
+    let rendered = render_config_with_base_inputs(&linked, &sess.staged_workspace, lock)?;
 
     // S3: execute the EXACT production product resolver on every E2 iteration!
     let resolved = sess.resolve_products(

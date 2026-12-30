@@ -1,14 +1,17 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::process::Command;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use loam_core::jcs::to_jcs_bytes;
 use loam_core::rpc::AgentFinalizeSummary;
+use loam_core::seed::sha256_hex;
 use loam_core::systemd::resolve_modules_dep_order;
 use loam_core::vendor_units::{
-    FORBIDDEN_RESIDUALS, VendorUnitsBaseline, validate_no_forbidden_residuals,
+    FORBIDDEN_RESIDUALS, VENDOR_UNITS_INDEX_USR_REL, VendorUnitsBaseline,
+    validate_no_forbidden_residuals,
 };
 
 const TIER3_REQUIRED_MODULES: &[&str] = &["ext4", "erofs", "overlay", "9p", "9pnet_virtio"];
@@ -36,12 +39,41 @@ pub fn finalize_arch_base(
     let modules_dep_lines = dep_text.lines().count();
 
     // Enforce the reviewed Arch vendor systemd baseline over /usr/lib/systemd/system (I3)
-    // and ensure higher-priority /usr/local/lib/systemd/system contains no unreviewed units/edges.
+    // and ensure higher-priority /usr/local/lib/systemd/{system,system-generators}
+    // contain no unreviewed units/edges/generators.
     let vendor_units = vendor_baseline.verify_dir(&base_root.join("usr/lib/systemd/system"))?;
     ensure_confined_subdir_absent_or_empty(
         base_root,
         &["usr", "local", "lib", "systemd", "system"],
     )?;
+    ensure_confined_subdir_absent_or_empty(
+        base_root,
+        &["usr", "local", "lib", "systemd", "system-generators"],
+    )?;
+
+    // Assert zero Arch package ships our trusted base binaries (M2_SPEC.md §4.1).
+    for reserved_bin in [
+        "usr/bin/loam-switch",
+        "usr/lib/systemd/system-generators/loam-generator",
+    ] {
+        ensure!(
+            matches!(
+                fs::symlink_metadata(base_root.join(reserved_bin)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            ),
+            "Arch base unexpectedly shipped reserved binary '{reserved_bin}'"
+        );
+    }
+
+    // Write /usr/share/loam/vendor-units-names.json for loam-generator and loam-switch (I3).
+    let vendor_index = vendor_baseline.to_index()?;
+    let vendor_index_dst = base_root.join("usr").join(VENDOR_UNITS_INDEX_USR_REL);
+    if let Some(parent) = vendor_index_dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&vendor_index_dst, to_jcs_bytes(&vendor_index)?)
+        .context("writing usr/share/loam/vendor-units-names.json")?;
+    fs::set_permissions(&vendor_index_dst, fs::Permissions::from_mode(0o644))?;
 
     // Strip forbidden residuals and undeclared /etc/systemd/system links.
     for rel in FORBIDDEN_RESIDUALS {
@@ -70,6 +102,10 @@ pub fn finalize_arch_base(
     copy_tree(&base_root.join("etc/ssl"), &vendor_etc_dst.join("ssl"))
         .context("retaining etc/ssl")?;
 
+    // Retain & validate vendor PAM closure (/etc/pam.d and /etc/security) so
+    // unprivileged user@UID.service works natively (M2_SPEC.md §4.1).
+    let (pam_files, pam_tree_sha256) = retain_and_hash_vendor_pam(base_root, &vendor_etc_dst)?;
+
     let ld_cache_src = base_root.join("etc/ld.so.cache");
     let ld_cache_meta = fs::metadata(&ld_cache_src).context("missing etc/ld.so.cache")?;
     ensure!(ld_cache_meta.len() > 0, "etc/ld.so.cache is empty");
@@ -97,7 +133,85 @@ pub fn finalize_arch_base(
         ca_bundle_bytes: ca_meta.len(),
         vendor_passwd_entries,
         vendor_group_entries,
+        pam_files,
+        pam_tree_sha256,
     })
+}
+
+/// Validates and retains Arch vendor `/etc/pam.d/` and `/etc/security/`
+/// (regular files only, zero symlinks, normalized modes `0644`/`0755`),
+/// returning `(file_count, canonical_tree_sha256)` (`M2_SPEC.md` §4.1).
+fn retain_and_hash_vendor_pam(base_root: &Path, vendor_etc_dst: &Path) -> Result<(usize, String)> {
+    let systemd_user_pam = base_root.join("usr/lib/pam.d/systemd-user");
+    let su_meta = fs::symlink_metadata(&systemd_user_pam)
+        .context("missing vendor usr/lib/pam.d/systemd-user")?;
+    ensure!(
+        su_meta.file_type().is_file() && !su_meta.file_type().is_symlink(),
+        "usr/lib/pam.d/systemd-user must be a regular file"
+    );
+
+    let mut manifest = BTreeMap::<String, serde_json::Value>::new();
+    for subdir in ["pam.d", "security"] {
+        let src_dir = base_root.join("etc").join(subdir);
+        let dir_meta = fs::symlink_metadata(&src_dir)
+            .with_context(|| format!("missing vendor etc/{subdir}"))?;
+        ensure!(
+            dir_meta.file_type().is_dir() && !dir_meta.file_type().is_symlink(),
+            "vendor etc/{subdir} must be a real directory"
+        );
+        let dst_dir = vendor_etc_dst.join(subdir);
+        fs::create_dir_all(&dst_dir)?;
+        fs::set_permissions(&dst_dir, fs::Permissions::from_mode(0o755))?;
+
+        let mut entries: Vec<_> = fs::read_dir(&src_dir)?
+            .collect::<std::io::Result<Vec<_>>>()
+            .with_context(|| format!("reading vendor etc/{subdir}"))?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let src_path = entry.path();
+            let meta = fs::symlink_metadata(&src_path)
+                .with_context(|| format!("lstat etc/{subdir}/{name}"))?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                bail!("vendor etc/{subdir}/{name} must be a regular file (no symlinks or subdirs)");
+            }
+            let bytes =
+                fs::read(&src_path).with_context(|| format!("reading etc/{subdir}/{name}"))?;
+            let norm_mode = if (meta.permissions().mode() & 0o111) != 0 {
+                0o755
+            } else {
+                0o644
+            };
+            let dst_path = dst_dir.join(&name);
+            fs::write(&dst_path, &bytes)?;
+            fs::set_permissions(&dst_path, fs::Permissions::from_mode(norm_mode))?;
+            manifest.insert(
+                format!("{subdir}/{name}"),
+                serde_json::json!({
+                    "mode": norm_mode,
+                    "sha256": sha256_hex(&bytes),
+                }),
+            );
+        }
+    }
+
+    for required in [
+        "pam.d/system-login",
+        "pam.d/system-auth",
+        "security/limits.conf",
+    ] {
+        ensure!(
+            manifest.contains_key(required),
+            "retained vendor PAM closure missing required '{required}'"
+        );
+    }
+    ensure!(
+        manifest.len() >= 20,
+        "unexpectedly small vendor PAM closure ({} files)",
+        manifest.len()
+    );
+    let tree_sha = format!("sha256:{}", sha256_hex(&to_jcs_bytes(&manifest)?));
+    Ok((manifest.len(), tree_sha))
 }
 
 /// Parses `/etc/ld.so.cache` using the target base's own `ldconfig -p` and

@@ -239,8 +239,13 @@ impl WarmProductSession {
         let mut cache_reasons = Vec::new();
 
         let base_start = Instant::now();
-        let base_key =
-            compute_base_cache_key(linked, lock, vendor_baseline, &self.loam_agent_sha256)?;
+        let base_key = compute_base_cache_key(
+            linked,
+            lock,
+            vendor_baseline,
+            &self.staged_workspace,
+            &self.loam_agent_sha256,
+        )?;
         let appliance = self
             .appliance
             .as_mut()
@@ -252,6 +257,7 @@ impl WarmProductSession {
             &base_key,
             &linked.target,
             &self.keyring_filename,
+            &lock.rustup_offline_fixture.toolchain,
             &self.locked_pkgs,
             &mut cache_reused,
             &mut cache_rebuilt,
@@ -360,6 +366,7 @@ fn resolve_or_build_base(
     cache_key: &str,
     target: &str,
     keyring_filename: &str,
+    rust_toolchain: &str,
     locked_pkgs: &[LockedPkgSpec],
     reused: &mut Vec<String>,
     rebuilt: &mut Vec<String>,
@@ -384,6 +391,7 @@ fn resolve_or_build_base(
             target: target.to_string(),
             expected_kernel_release: EXPECTED_KERNEL_RELEASE.to_string(),
             keyring_filename: keyring_filename.to_string(),
+            rust_toolchain: rust_toolchain.to_string(),
             packages: locked_pkgs.to_vec(),
         },
         HEAVY_BUILD_RPC_TIMEOUT,

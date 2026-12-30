@@ -40,6 +40,7 @@ pub fn declare(facts: &HostFacts<'_>) -> Result<Contribution, Vec<Diagnostic>> {
                 is_runner: true,
                 socket: None,
                 message: None,
+                relations: Box::default(),
             }),
         });
 

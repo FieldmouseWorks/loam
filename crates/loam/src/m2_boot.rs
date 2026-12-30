@@ -20,7 +20,10 @@ use loam_core::boot_auth::{
     compute_boot_id,
 };
 use loam_core::jcs::to_jcs_bytes;
-use loam_core::manifests::{BootContext, BootMode, BootSelection, VerifiedMountRegistry};
+use loam_core::manifests::{
+    BOOT_VERIFY_SCHEMA, BootContext, BootMode, BootSelection, BootVerifyResult,
+    VerifiedMountRegistry,
+};
 use loam_core::rpc::{AgentPayload, AgentRequest, decode_base64, encode_base64};
 use loam_core::seed::{SeedManifest, TrustExpectation, sign_seed};
 use loam_core::state_contract::{
@@ -32,12 +35,12 @@ use serde::{Deserialize, Serialize};
 use crate::appliance::{
     DEFAULT_RPC_TIMEOUT, HostCounters, WarmAppliance, rendered_config_to_rpc_files,
 };
-use crate::build::{assemble_unsigned_seed, extract_probe_app_contract, load_vendor_baseline};
+use crate::build::{assemble_unsigned_seed, extract_probe_app_contract};
 use crate::builder::{EXPECTED_KERNEL_RELEASE, create_unique_subdir, run_qemu_and_parse_json};
-use crate::cache::CachedConfigEntry;
+use crate::cache::{CACHE_INDEX_FILENAME, CachedConfigEntry};
 use crate::initrd::{PackedSingleInitrd, pack_tier3_assets};
 use crate::ir::LinkedHost;
-use crate::linker::{compile_manifest_file, compile_manifest_str};
+use crate::linker::{compile_manifest_file, compile_manifest_str_in_dir, manifest_fixture_dir};
 use crate::lock::verify_reader_sha256;
 use crate::pinned_fd::{
     PinnedTempScratchFile, dup_inheritable, open_readonly_inode_fd, open_readwrite_inode_fd,
@@ -67,9 +70,13 @@ pub struct M2BootProbeReport {
     #[serde(default)]
     pub sysusers_masked: bool,
     #[serde(default)]
+    pub pam_user_manager_ok: bool,
+    #[serde(default)]
     pub probe_message: Option<String>,
     #[serde(default)]
     pub boot_context: Option<BootContext>,
+    #[serde(default)]
+    pub boot_verify: Option<BootVerifyResult>,
     #[serde(default)]
     pub authorized: Option<AuthorizedDeployments>,
     #[serde(default)]
@@ -147,8 +154,12 @@ fn compile_candidate_b(
         manifest_b_src != raw_manifest,
         "failed to substitute machine_id for candidate B"
     );
-    let linked_b = compile_manifest_str(&manifest_path.display().to_string(), &manifest_b_src)
-        .map_err(|d| anyhow::anyhow!("compiling candidate B: {d:?}"))?;
+    let linked_b = compile_manifest_str_in_dir(
+        &manifest_path.display().to_string(),
+        &manifest_b_src,
+        &manifest_fixture_dir(manifest_path),
+    )
+    .map_err(|d| anyhow::anyhow!("compiling candidate B: {d:?}"))?;
     let rendered_b = render_config(&linked_b)?;
     Ok((linked_b, rendered_b))
 }
@@ -169,42 +180,31 @@ fn sign_m2_boot_candidates(
     app_entry: loam_core::app_ref::AppEntry,
     sk: &[u8; 32],
 ) -> Result<(SignedCandidate, SignedCandidate, SignedCandidate)> {
-    let seed_a = sign_candidate(
-        linked_a,
-        rendered_a,
-        &prod_a.base,
-        &prod_a.apps,
-        &prod_a.config,
-        tier3_assets,
-        lock_sha256,
-        probe_app,
-        app_entry.clone(),
-        sk,
-    )?;
-    let seed_b = sign_candidate(
-        linked_b,
-        rendered_b,
-        &prod_a.base,
-        &prod_a.apps,
-        cfg_b,
-        tier3_assets,
-        lock_sha256,
-        probe_app,
-        app_entry.clone(),
-        sk,
-    )?;
-    let seed_c = sign_candidate(
-        linked_a,
-        rendered_c,
-        &prod_a.base,
-        &prod_a.apps,
-        cfg_c,
-        tier3_assets,
-        lock_sha256,
-        probe_app,
-        app_entry,
-        sk,
-    )?;
+    let sign_one = |linked: &LinkedHost, rendered: &RenderedConfig, cfg: &CachedConfigEntry| {
+        let unsigned = assemble_unsigned_seed(
+            linked,
+            rendered,
+            &prod_a.base,
+            &prod_a.apps,
+            cfg,
+            &tier3_assets.vmlinuz_sha256,
+            &tier3_assets.initrd_sha256,
+            lock_sha256,
+            probe_app,
+            app_entry.clone(),
+        );
+        let (manifest, bytes, sha256) = sign_seed(unsigned, sk, KEY_ID)?;
+        let boot_id = compute_boot_id(&manifest)?;
+        Ok::<SignedCandidate, anyhow::Error>(SignedCandidate {
+            manifest,
+            bytes,
+            sha256,
+            boot_id,
+        })
+    };
+    let seed_a = sign_one(linked_a, rendered_a, &prod_a.config)?;
+    let seed_b = sign_one(linked_b, rendered_b, cfg_b)?;
+    let seed_c = sign_one(linked_a, rendered_c, cfg_c)?;
     ensure!(
         seed_a.boot_id != seed_b.boot_id,
         "expected distinct boot_id_b"
@@ -231,7 +231,7 @@ fn prepare_m2_boot_suite(
     validate_lock_satisfies_base_packages(&linked_a, &lock)?;
     let cache_dir = confine_scratch_path(&scratch_dir.join("cache"))?;
     let verified = lock.verify_cache(&cache_dir, &lock_dir)?;
-    let vendor_baseline = load_vendor_baseline(manifest_path, &linked_a)?;
+    let vendor_baseline = linked_a.vendor_units_baseline.clone();
     let (sk, pk) = ensure_host_signing_key(scratch_dir)?;
 
     let (linked_b, rendered_b) = compile_candidate_b(manifest_path, &linked_a)?;
@@ -239,7 +239,7 @@ fn prepare_m2_boot_suite(
 
     let warm_dir = ensure_confined_dir(&scratch_dir.join("warm-store"))?;
     let store_disk = warm_dir.join("seed-store.ext4");
-    let cache_index_path = warm_dir.join("cache-index.json");
+    let cache_index_path = warm_dir.join(CACHE_INDEX_FILENAME);
     let run_dir = create_unique_subdir(scratch_dir, "m2-boot")?;
 
     let mut host_counters = HostCounters::default();
@@ -453,13 +453,15 @@ fn run_happy_and_wrong_boot_id_cases(
             name: "m2-boot-confirmed-happy".into(),
             passed: case1_ok,
             detail: format!(
-                "ok={} selection={:?} trust_ro={} persist_rw={} sysusers_masked={} mounts={}",
+                "ok={} selection={:?} trust_ro={} persist_rw={} sysusers_masked={} mounts={} step={:?} err={:?}",
                 rep1.ok,
                 rep1.boot_context.as_ref().map(|c| c.boot_selection),
                 rep1.trust_ro,
                 rep1.persist_rw,
                 rep1.sysusers_masked,
-                rep1.mounts.as_ref().map_or(0, |m| m.mounts.len())
+                rep1.mounts.as_ref().map_or(0, |m| m.mounts.len()),
+                rep1.failed_step,
+                rep1.error
             ),
         },
         M2BootCaseOutcome {
@@ -539,7 +541,7 @@ fn run_pending_trial_cases(
             name: "m2-boot-pending-trial-consumed".into(),
             passed: case3a_ok,
             detail: format!(
-                "ok={} selection={:?} consumed={:?} pending_after={:?}",
+                "ok={} selection={:?} consumed={:?} pending_after={:?} step={:?} err={:?}",
                 rep3a.ok,
                 rep3a.boot_context.as_ref().map(|c| c.boot_selection),
                 rep3a
@@ -549,7 +551,9 @@ fn run_pending_trial_cases(
                 rep3a
                     .authorized
                     .as_ref()
-                    .and_then(|a| a.pending_trial.as_ref())
+                    .and_then(|a| a.pending_trial.as_ref()),
+                rep3a.failed_step,
+                rep3a.error
             ),
         },
         M2BootCaseOutcome {
@@ -561,9 +565,11 @@ fn run_pending_trial_cases(
             name: "m2-boot-confirmed-fallback-after-consumed-trial".into(),
             passed: case3c_ok,
             detail: format!(
-                "ok={} distinct_kernel_boot_id={}",
+                "ok={} distinct_kernel_boot_id={} step={:?} err={:?}",
                 rep3c.ok,
-                boot1_kboot != boot3_kboot
+                boot1_kboot != boot3_kboot,
+                rep3c.failed_step,
+                rep3c.error
             ),
         },
     ])
@@ -648,12 +654,22 @@ fn validate_happy_boot_probe(
     let Some(ctx) = rep.boot_context.as_ref() else {
         return false;
     };
+    let Some(bv) = rep.boot_verify.as_ref() else {
+        return false;
+    };
     let Some(auth) = rep.authorized.as_ref() else {
         return false;
     };
     let Some(mounts) = rep.mounts.as_ref() else {
         return false;
     };
+
+    let boot_verify_ok = bv.schema == BOOT_VERIFY_SCHEMA
+        && bv.ok
+        && bv.error.is_none()
+        && bv.kernel_boot_id == ctx.kernel_boot_id
+        && bv.boot_id == expected_seed.boot_id
+        && bv.booted_seed_sha256 == expected_seed.sha256;
 
     let unique_ids: BTreeSet<u64> = mounts.mounts.values().map(|m| m.mnt_id_unique).collect();
     let mounts_ok = mounts.mounts.len() == 3
@@ -673,6 +689,8 @@ fn validate_happy_boot_probe(
         && rep.trust_ro
         && rep.persist_rw
         && rep.sysusers_masked
+        && rep.pam_user_manager_ok
+        && boot_verify_ok
         && rep.probe_message.as_deref() == Some(expected_message)
         && ctx.boot_mode == BootMode::Boot
         && ctx.boot_selection == expected_selection
@@ -739,41 +757,6 @@ fn ingest_rendered_config(
     );
     Ok(CachedConfigEntry {
         config_erofs_verity_digest,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn sign_candidate(
-    linked: &crate::ir::LinkedHost,
-    rendered: &RenderedConfig,
-    base: &crate::cache::CachedBaseEntry,
-    apps: &crate::cache::CachedAppsEntry,
-    config: &CachedConfigEntry,
-    assets: &PackedSingleInitrd,
-    lock_sha256: &str,
-    probe_app: &str,
-    app_entry: loam_core::app_ref::AppEntry,
-    sk: &[u8; 32],
-) -> Result<SignedCandidate> {
-    let unsigned = assemble_unsigned_seed(
-        linked,
-        rendered,
-        base,
-        apps,
-        config,
-        &assets.vmlinuz_sha256,
-        &assets.initrd_sha256,
-        lock_sha256,
-        probe_app,
-        app_entry,
-    );
-    let (manifest, bytes, sha256) = sign_seed(unsigned, sk, KEY_ID)?;
-    let boot_id = compute_boot_id(&manifest)?;
-    Ok(SignedCandidate {
-        manifest,
-        bytes,
-        sha256,
-        boot_id,
     })
 }
 

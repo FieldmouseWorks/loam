@@ -12,7 +12,10 @@ use composefs::repository::{IntegrityPolicy, Repository, VerityState};
 use loam_core::app_ref::{AppEntry, AppRef};
 use loam_core::rpc::decode_base64;
 use loam_core::seed::{SeedManifest, TrustExpectation, strip_digest_prefix, verify_seed};
-use loam_core::systemd::{validate_runtime_socket, validate_service_message, validate_unit_name};
+use loam_core::systemd::{validate_service_message, validate_unit_name};
+use loam_core::units_manifest::{
+    ManagedUnitExec, UnitsManifest, validate_strict_runtime_socket_or_path,
+};
 use rustix::fs::CWD;
 use rustix::mount::{MountFlags, mount};
 use serde::{Deserialize, Serialize};
@@ -99,17 +102,38 @@ pub struct AppRefEscapeHelperResp {
     pub detail: String,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConfigAppService {
+struct ProbeUnitParams {
     unit_name: String,
     app_ref: AppRef,
     socket: String,
     message: String,
-    #[allow(dead_code)]
-    stop_timeout: String,
-    #[allow(dead_code)]
-    abort_timeout: String,
+}
+
+fn extract_probe_unit_params(units_manifest: &UnitsManifest) -> Result<ProbeUnitParams> {
+    let unit = units_manifest
+        .units
+        .iter()
+        .find(|u| u.name == "m1-probe.service" && !u.inert)
+        .context("units-manifest.json missing active m1-probe.service")?;
+    let Some(ManagedUnitExec::AppRef { app_ref, args }) = &unit.exec else {
+        bail!("m1-probe.service in units-manifest.json must use AppRef exec");
+    };
+    let mut socket = None;
+    let mut message = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--socket" => socket = iter.next().cloned(),
+            "--message" => message = iter.next().cloned(),
+            _ => {}
+        }
+    }
+    Ok(ProbeUnitParams {
+        unit_name: unit.name.clone(),
+        app_ref: app_ref.clone(),
+        socket: socket.context("m1-probe.service args missing --socket")?,
+        message: message.context("m1-probe.service args missing --message")?,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -228,58 +252,19 @@ fn execute_tier2_verify(
     })
 }
 
-fn run_narrow_probe(
-    manifest: &SeedManifest,
+fn query_probe_daemon_in_chroot(
     root: &Path,
-    apps_dst: &Path,
-    cfg_dst: &Path,
-) -> Result<(String, String, String, usize, bool)> {
-    let svc_raw = fs::read(cfg_dst.join("app-service.json"))
-        .context("reading app-service.json from verified config mount")?;
-    let svc: ConfigAppService =
-        serde_json::from_slice(&svc_raw).context("parsing verified app-service.json")?;
-    validate_unit_name(&svc.unit_name)?;
-    validate_runtime_socket(&svc.socket)?;
-    validate_service_message(&svc.message)?;
-
-    let boot_raw = fs::read(cfg_dst.join("boot.json"))
-        .context("reading boot.json from verified config mount")?;
-    let boot: BootJson = serde_json::from_slice(&boot_raw).context("parsing verified boot.json")?;
-
-    let health_raw = fs::read(cfg_dst.join("health.d/m1-probe.json"))
-        .context("reading health.d/m1-probe.json from verified config mount")?;
-    let health_val: serde_json::Value =
-        serde_json::from_slice(&health_raw).context("parsing verified health.d/m1-probe.json")?;
-    let health_ok = health_val.get("unit").and_then(serde_json::Value::as_str)
-        == Some(svc.unit_name.as_str())
-        && health_val.get("socket").and_then(serde_json::Value::as_str)
-            == Some(svc.socket.as_str());
-    ensure!(
-        health_ok,
-        "verified health.d/m1-probe.json did not match app-service.json"
-    );
-
-    let app_entry = manifest
-        .products
-        .apps
-        .entries
-        .get(&svc.app_ref.app)
-        .with_context(|| format!("signed seed missing app entry '{}'", svc.app_ref.app))?;
-    let resolved_host = svc.app_ref.resolve_on_mounted_root(apps_dst, app_entry)?;
-    let chroot_rel = resolved_host
-        .strip_prefix(root)
-        .context("resolved AppRef path escaped chroot root")?;
-    let chroot_exec = format!("/{}", chroot_rel.display());
-
-    let sock_rel = svc.socket.trim_start_matches('/');
-    let host_sock = root.join(sock_rel);
+    chroot_exec: &str,
+    svc: &ProbeUnitParams,
+) -> Result<String> {
+    let host_sock = root.join(svc.socket.trim_start_matches('/'));
     if let Some(parent) = host_sock.parent() {
         fs::create_dir_all(parent)?;
     }
 
     let mut server = Command::new("/usr/bin/chroot")
         .arg(root)
-        .arg(&chroot_exec)
+        .arg(chroot_exec)
         .arg("--socket")
         .arg(&svc.socket)
         .arg("--message")
@@ -306,7 +291,7 @@ fn run_narrow_probe(
 
         let query_out = Command::new("/usr/bin/chroot")
             .arg(root)
-            .arg(&chroot_exec)
+            .arg(chroot_exec)
             .arg("--query")
             .arg(&svc.socket)
             .output()
@@ -324,8 +309,54 @@ fn run_narrow_probe(
 
     let _ = server.kill();
     let _ = server.wait();
+    probe_result
+}
 
-    let raw_response = probe_result?;
+fn run_narrow_probe(
+    manifest: &SeedManifest,
+    root: &Path,
+    apps_dst: &Path,
+    cfg_dst: &Path,
+) -> Result<(String, String, String, usize, bool)> {
+    let units_raw = fs::read(cfg_dst.join("units-manifest.json"))
+        .context("reading units-manifest.json from verified config mount")?;
+    let units_manifest: UnitsManifest =
+        serde_json::from_slice(&units_raw).context("parsing verified units-manifest.json")?;
+    let svc = extract_probe_unit_params(&units_manifest)?;
+    validate_unit_name(&svc.unit_name)?;
+    validate_strict_runtime_socket_or_path(&svc.socket)?;
+    validate_service_message(&svc.message)?;
+
+    let boot_raw = fs::read(cfg_dst.join("boot.json"))
+        .context("reading boot.json from verified config mount")?;
+    let boot: BootJson = serde_json::from_slice(&boot_raw).context("parsing verified boot.json")?;
+
+    let health_raw = fs::read(cfg_dst.join("health.d/m1-probe.json"))
+        .context("reading health.d/m1-probe.json from verified config mount")?;
+    let health_val: serde_json::Value =
+        serde_json::from_slice(&health_raw).context("parsing verified health.d/m1-probe.json")?;
+    let health_ok = health_val.get("unit").and_then(serde_json::Value::as_str)
+        == Some(svc.unit_name.as_str())
+        && health_val.get("socket").and_then(serde_json::Value::as_str)
+            == Some(svc.socket.as_str());
+    ensure!(
+        health_ok,
+        "verified health.d/m1-probe.json did not match units-manifest.json"
+    );
+
+    let app_entry = manifest
+        .products
+        .apps
+        .entries
+        .get(&svc.app_ref.app)
+        .with_context(|| format!("signed seed missing app entry '{}'", svc.app_ref.app))?;
+    let resolved_host = svc.app_ref.resolve_on_mounted_root(apps_dst, app_entry)?;
+    let chroot_rel = resolved_host
+        .strip_prefix(root)
+        .context("resolved AppRef path escaped chroot root")?;
+    let chroot_exec = format!("/{}", chroot_rel.display());
+
+    let raw_response = query_probe_daemon_in_chroot(root, &chroot_exec, &svc)?;
     let parsed: serde_json::Value = serde_json::from_str(&raw_response)
         .with_context(|| format!("parsing Tier 2 probe response JSON: {raw_response}"))?;
     ensure!(
