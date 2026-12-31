@@ -82,6 +82,74 @@ jobs:
       - name: Validate M1 host fixture
         run: cargo run --locked -p loam -- check fixtures/m1-host.toml --json
 
+  negative:
+    needs: changes
+    if: >-
+      github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && needs.changes.outputs.ci != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.judge.outputs.result }}
+    steps:
+      - name: Install verified cn judge binary in isolated temp directory
+        id: tool
+        shell: bash
+        env:
+          CN_VERSION: "v0.4.3"
+          CN_SHA256: "3a698c574de80fcdc5010d96c523c40206bd8b4e7e770fecb5256fd99e335d8b"
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          if [ "$arch" != "x86_64" ]; then
+            echo "unsupported architecture: $arch (only x86_64 Linux releases are published)" >&2
+            exit 1
+          fi
+          work="$RUNNER_TEMP/conary-judge-tool"
+          rm -rf "$work"
+          mkdir -p "$work"
+          stem="conary-${CN_VERSION}-x86_64-unknown-linux-gnu"
+          archive="${stem}.tar.gz"
+          url="https://github.com/FieldmouseWorks/Conary/releases/download/${CN_VERSION}/${archive}"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            -o "$work/$archive" "$url"
+          printf '%s  %s\n' "$CN_SHA256" "$work/$archive" | sha256sum -c -
+          tar -xzf "$work/$archive" -C "$work" "$stem/bin/cn"
+          install -m 0755 "$work/$stem/bin/cn" "$work/cn"
+          rm -f "$work/$archive"
+          echo "cn=$work/cn" >> "$GITHUB_OUTPUT"
+      - name: Checkout candidate git history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain
+      - name: Plan and judge negative run
+        id: judge
+        shell: bash
+        env:
+          CN_BIN: ${{ steps.tool.outputs.cn }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/conary-negative"
+          rm -rf "$work"
+          mkdir -p "$work"
+          repo="$(pwd)"
+          "$CN_BIN" attest prepare-negative --repo "$repo" --base "$BASE" --head "$HEAD" > "$work/plan.json"
+          "$CN_BIN" attest judge-negative \
+            --plan "$work/plan.json" \
+            --repo "$repo" \
+            --cargo > "$work/result.txt"
+          result="$(tr -d '[:space:]' < "$work/result.txt")"
+          echo "result=$result" >> "$GITHUB_OUTPUT"
+          test "$result" = "fail" || test "$result" = "none"
+
   attest:
     needs: [changes, cargo]
     if: always() && needs.cargo.result == 'success' && (github.event_name != 'pull_request' || (needs.changes.outputs.ci != 'true' && github.event.pull_request.head.repo.full_name == github.repository))
@@ -89,6 +157,19 @@ jobs:
       contents: read
       id-token: write
       attestations: write
-    uses: FieldmouseWorks/Conary/.github/workflows/attest.yml@d757a98cd7eb14acb8cfbe59dcbc925824407fa3
+    uses: FieldmouseWorks/Conary/.github/workflows/attest.yml@e8ce8d0956328990b1bff914dd4435389c4982eb # v0.4.3
     with:
       jobs: ${{ toJSON(needs) }}
+
+  attest-negative:
+    needs: [changes, negative]
+    if: always() && github.event_name == 'pull_request' && needs.negative.result == 'success' && needs.changes.outputs.ci != 'true' && github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: FieldmouseWorks/Conary/.github/workflows/attest.yml@e8ce8d0956328990b1bff914dd4435389c4982eb # v0.4.3
+    with:
+      jobs: ${{ toJSON(needs) }}
+      negative-result: ${{ needs.negative.outputs.result }}
+      negative-check: "cargo test --workspace --locked --no-fail-fast"
