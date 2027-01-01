@@ -35,34 +35,88 @@ pub(crate) const GPT_GUID_EF00_ESP: [u8; 16] = [
     0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
 ];
 
-fn wait_for_members_with_settle<F>(
-    expected_members: usize,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemberDiscoveryState {
+    /// Target pool / RAID identity not yet observed on any scanned partition
+    /// (foreign disks alone stay `NotFound` and never start degraded grace).
+    NotFound,
+    /// Target pool / RAID identity observed with fewer than expected members
+    /// (or ZFS `DEGRADED`); wait out `MIRROR_SETTLE_GRACE` before accepting.
+    Partial,
+    /// Target pool / RAID identity is complete (`ONLINE` / all expected members).
+    Complete,
+}
+
+fn wait_for_identified_members<F>(
     timeout: Duration,
     settle_grace: Duration,
     poll_interval: Duration,
-    mut scan: F,
+    mut probe: F,
 ) -> Result<Vec<PathBuf>>
 where
-    F: FnMut() -> Result<Vec<PathBuf>>,
+    F: FnMut() -> Result<(MemberDiscoveryState, Vec<PathBuf>)>,
 {
-    let expected = expected_members.max(1);
     let deadline = Instant::now() + timeout;
-    let mut first_seen: Option<Instant> = None;
+    let mut first_partial: Option<Instant> = None;
     loop {
-        let found = scan()?;
-        if found.len() >= expected {
-            return Ok(found);
-        }
-        if !found.is_empty() {
-            let since = *first_seen.get_or_insert_with(Instant::now);
-            if since.elapsed() >= settle_grace || Instant::now() >= deadline {
-                return Ok(found);
+        let (state, found) = probe()?;
+        match state {
+            MemberDiscoveryState::Complete => return Ok(found),
+            MemberDiscoveryState::Partial => {
+                let since = *first_partial.get_or_insert_with(Instant::now);
+                if since.elapsed() >= settle_grace || Instant::now() >= deadline {
+                    return Ok(found);
+                }
             }
-        } else if Instant::now() >= deadline {
-            return Ok(found);
+            MemberDiscoveryState::NotFound => {
+                if Instant::now() >= deadline {
+                    return Ok(found);
+                }
+            }
         }
         thread::sleep(poll_interval);
     }
+}
+
+/// Parses read-only `zpool import -d <import_dir>` discovery output for an
+/// exact `pool_guid` match, distinguishing `NotFound` (only foreign pools),
+/// `Partial` (`DEGRADED` / incomplete mirror), and `Complete` (`ONLINE`).
+fn parse_zpool_import_probe_state(stdout: &str, expected_pool_guid: &str) -> MemberDiscoveryState {
+    let mut cur_id: Option<&str> = None;
+    let mut cur_state: Option<&str> = None;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("pool:") {
+            cur_id = None;
+            cur_state = None;
+        } else if let Some(rest) = trimmed.strip_prefix("id:") {
+            cur_id = Some(rest.trim());
+        } else if let Some(rest) = trimmed.strip_prefix("state:") {
+            cur_state = Some(rest.trim());
+        }
+        if cur_id == Some(expected_pool_guid)
+            && let Some(st) = cur_state
+        {
+            return if st == "ONLINE" {
+                MemberDiscoveryState::Complete
+            } else {
+                MemberDiscoveryState::Partial
+            };
+        }
+    }
+    MemberDiscoveryState::NotFound
+}
+
+fn probe_zpool_guid_state(import_dir: &Path, pool_guid: &str) -> MemberDiscoveryState {
+    let import_dir_s = import_dir.to_string_lossy();
+    let Ok(out) = Command::new("/usr/bin/zpool")
+        .args(["import", "-d", &import_dir_s])
+        .output()
+    else {
+        return MemberDiscoveryState::NotFound;
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_zpool_import_probe_state(&stdout, pool_guid)
 }
 
 /// Refreshes private `import_dir` with symlinks matching the currently visible
@@ -95,12 +149,12 @@ pub(crate) fn sync_staged_import_devs(
 }
 
 /// Scans `/sys/block/{vd*,nvme*,sd*}` for validated GPT `BF00` partition nodes
-/// at `zfs_part_num`, allowing staggered mirror members up to `MIRROR_SETTLE_GRACE`
-/// to enumerate before falling back to degraded operation, and stages them into
-/// private `import_dir`.
+/// at `zfs_part_num`, staging them into private `import_dir` and probing ZFS
+/// pool identity (`pool_guid`) so foreign BF00 disks never bypass the mirror
+/// settle grace window before the target pool's members enumerate.
 pub(crate) fn discover_and_stage_bf00_members(
     zfs_part_num: u32,
-    expected_members: usize,
+    pool_guid: &str,
     import_dir: &Path,
     timeout: Duration,
 ) -> Result<Vec<PathBuf>> {
@@ -108,12 +162,18 @@ pub(crate) fn discover_and_stage_bf00_members(
     fs::create_dir_all(import_dir)?;
     fs::set_permissions(import_dir, fs::Permissions::from_mode(0o700))?;
 
-    wait_for_members_with_settle(
-        expected_members,
+    wait_for_identified_members(
         timeout,
         MIRROR_SETTLE_GRACE,
         Duration::from_millis(50),
-        || sync_staged_import_devs(zfs_part_num, import_dir),
+        || {
+            let found = sync_staged_import_devs(zfs_part_num, import_dir)?;
+            if found.is_empty() {
+                return Ok((MemberDiscoveryState::NotFound, found));
+            }
+            let state = probe_zpool_guid_state(import_dir, pool_guid);
+            Ok((state, found))
+        },
     )
 }
 
@@ -193,6 +253,45 @@ pub(crate) fn discover_zvol_device(expected_zvol: &str, timeout: Duration) -> Re
     bail!("timed out waiting for ZVOL matching '{expected_zvol}'");
 }
 
+fn mdadm_examine_matches_uuid(stdout: &str, expected_uuid: &str) -> bool {
+    let norm = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .collect::<String>()
+            .to_ascii_lowercase()
+    };
+    let want = norm(expected_uuid);
+    if want.is_empty() {
+        return false;
+    }
+    for token in stdout.split_whitespace() {
+        if let Some(val) = token
+            .strip_prefix("UUID=")
+            .or_else(|| token.strip_prefix("uuid="))
+            && norm(val) == want
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn filter_mdraid_members_by_uuid(candidates: &[PathBuf], md_uuid: &str) -> Vec<PathBuf> {
+    let mut matched = Vec::new();
+    for dev in candidates {
+        if let Ok(out) = Command::new("/usr/bin/mdadm")
+            .args(["--examine", "--brief"])
+            .arg(dev)
+            .output()
+            && out.status.success()
+            && mdadm_examine_matches_uuid(&String::from_utf8_lossy(&out.stdout), md_uuid)
+        {
+            matched.push(dev.clone());
+        }
+    }
+    matched
+}
+
 pub(crate) fn assemble_mdraid_store(
     boot_identity: &BootIdentity,
     timeout: Duration,
@@ -206,19 +305,27 @@ pub(crate) fn assemble_mdraid_store(
         .context("boot_identity missing mdraid_uuid for mdraid1")?;
     let expected_members = boot_identity.initial_member_serials.len().max(1);
     let deadline = Instant::now() + timeout;
-    let mut devs = wait_for_members_with_settle(
-        expected_members,
+    let mut devs = wait_for_identified_members(
         timeout,
         MIRROR_SETTLE_GRACE,
         Duration::from_millis(50),
         || {
-            Ok(scan_gpt_partitions_by_guid(
-                raid_part_num,
-                &GPT_GUID_FD00_RAID,
-            ))
+            let candidates = scan_gpt_partitions_by_guid(raid_part_num, &GPT_GUID_FD00_RAID);
+            let matched = filter_mdraid_members_by_uuid(&candidates, md_uuid);
+            let state = if matched.len() >= expected_members {
+                MemberDiscoveryState::Complete
+            } else if !matched.is_empty() {
+                MemberDiscoveryState::Partial
+            } else {
+                MemberDiscoveryState::NotFound
+            };
+            Ok((state, matched))
         },
     )?;
-    ensure!(!devs.is_empty(), "no validated FD00 RAID1 partitions found");
+    ensure!(
+        !devs.is_empty(),
+        "no validated FD00 RAID1 partitions matching uuid '{md_uuid}' found"
+    );
     fs::create_dir_all("/dev/md")?;
 
     loop {
@@ -245,7 +352,8 @@ pub(crate) fn assemble_mdraid_store(
             );
         }
         thread::sleep(Duration::from_millis(100));
-        let refreshed = scan_gpt_partitions_by_guid(raid_part_num, &GPT_GUID_FD00_RAID);
+        let candidates = scan_gpt_partitions_by_guid(raid_part_num, &GPT_GUID_FD00_RAID);
+        let refreshed = filter_mdraid_members_by_uuid(&candidates, md_uuid);
         if !refreshed.is_empty() {
             devs = refreshed;
         }
@@ -494,10 +602,13 @@ echo "ephemeral" > /should-vanish
 echo "durable" > /persist/m3-smoke-probe.txt
 sync
 
+STEP="check_loam_boot_status_pre_repair"
+PRE_STATUS_JSON="$(/usr/bin/loam-boot status --json)"
+
 STEP="check_loam_boot_repair_esp"
 REPAIR_ESP_JSON="$(/usr/bin/loam-boot repair-esp --json)"
 
-STEP="check_loam_boot_status"
+STEP="check_loam_boot_status_post_repair"
 BOOT_STATUS_JSON="$(/usr/bin/loam-boot status --json)"
 
 STEP="check_probe_service"
@@ -512,8 +623,8 @@ systemctl is-active --quiet "$LOAM_PROBE_UNIT"
 PROBE_MSG_JSON="$("$LOAM_PROBE_EXEC" --query "$LOAM_PROBE_SOCKET" --expect-message-file /run/loam/expected-message.txt)"
 
 trap - EXIT
-printf '\nLOAM_REPORT_BEGIN\n{"ok":true,"mode":"m3-smoke-probe","kernel_release":"%s","pid1_comm":"%s","firmware":"%s","pool_health":"%s","zfs_arc_max":%s,"store_rw_stat":"%s","should_vanish_present":%s,"persist_probe_present":%s,"probe_message":%s,"repair_esp":%s,"boot_status":%s}\nLOAM_REPORT_END\n' \
-  "$KREL" "$PID1_COMM" "$FIRMWARE" "$POOL_HEALTH" "$ARC_MAX" "$STORE_RW_STAT" "$VANISH_PRESENT" "$PERSIST_PROBE_PRESENT" "$PROBE_MSG_JSON" "$REPAIR_ESP_JSON" "$BOOT_STATUS_JSON"
+printf '\nLOAM_REPORT_BEGIN\n{"ok":true,"mode":"m3-smoke-probe","kernel_release":"%s","pid1_comm":"%s","firmware":"%s","pool_health":"%s","zfs_arc_max":%s,"store_rw_stat":"%s","should_vanish_present":%s,"persist_probe_present":%s,"probe_message":%s,"pre_repair_status":%s,"repair_esp":%s,"boot_status":%s}\nLOAM_REPORT_END\n' \
+  "$KREL" "$PID1_COMM" "$FIRMWARE" "$POOL_HEALTH" "$ARC_MAX" "$STORE_RW_STAT" "$VANISH_PRESENT" "$PERSIST_PROBE_PRESENT" "$PROBE_MSG_JSON" "$PRE_STATUS_JSON" "$REPAIR_ESP_JSON" "$BOOT_STATUS_JSON"
 sync
 "#;
 
@@ -522,36 +633,96 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mirror_discovery_waits_for_staggered_second_member_and_allows_degraded_after_grace() {
-        // Staggered second member arrives on 3rd poll within settle grace.
+    fn zpool_import_probe_and_mdadm_uuid_ignore_foreign_disks_during_settle() {
+        let foreign_only = "\
+   pool: foreign
+     id: 9999999999999999999
+  state: ONLINE
+";
+        assert_eq!(
+            parse_zpool_import_probe_state(foreign_only, "1234567890"),
+            MemberDiscoveryState::NotFound
+        );
+
+        let foreign_plus_degraded = "\
+   pool: foreign
+     id: 9999999999999999999
+  state: ONLINE
+
+   pool: rpool
+     id: 1234567890
+  state: DEGRADED
+";
+        assert_eq!(
+            parse_zpool_import_probe_state(foreign_plus_degraded, "1234567890"),
+            MemberDiscoveryState::Partial
+        );
+
+        let online_target = "\
+   pool: rpool
+     id: 1234567890
+  state: ONLINE
+";
+        assert_eq!(
+            parse_zpool_import_probe_state(online_target, "1234567890"),
+            MemberDiscoveryState::Complete
+        );
+
+        assert!(mdadm_examine_matches_uuid(
+            "ARRAY /dev/md/loam-seed-store metadata=1.2 UUID=11223344:55667788:99aabbcc:ddeeff00\n",
+            "11223344:55667788:99aabbcc:ddeeff00"
+        ));
+        assert!(!mdadm_examine_matches_uuid(
+            "ARRAY /dev/md/other metadata=1.2 UUID=aaaaaaaa:bbbbbbbb:cccccccc:dddddddd\n",
+            "11223344:55667788:99aabbcc:ddeeff00"
+        ));
+
+        // Foreign disk alone (NotFound), then foreign+member1 (Partial), then
+        // member2 arrives (Complete) within settle grace — must wait for Complete!
         let mut calls = 0usize;
-        let devs = wait_for_members_with_settle(
-            2,
+        let devs = wait_for_identified_members(
             Duration::from_millis(500),
             Duration::from_millis(120),
             Duration::from_millis(10),
             || {
                 calls += 1;
-                if calls < 3 {
-                    Ok(vec![PathBuf::from("/dev/vda3")])
-                } else {
-                    Ok(vec![PathBuf::from("/dev/vda3"), PathBuf::from("/dev/vdb3")])
+                match calls {
+                    1 => Ok((
+                        MemberDiscoveryState::NotFound,
+                        vec![PathBuf::from("/dev/vdc3")],
+                    )),
+                    2 | 3 => Ok((
+                        MemberDiscoveryState::Partial,
+                        vec![PathBuf::from("/dev/vdc3"), PathBuf::from("/dev/vda3")],
+                    )),
+                    _ => Ok((
+                        MemberDiscoveryState::Complete,
+                        vec![
+                            PathBuf::from("/dev/vdc3"),
+                            PathBuf::from("/dev/vda3"),
+                            PathBuf::from("/dev/vdb3"),
+                        ],
+                    )),
                 }
             },
         )
         .unwrap();
-        assert_eq!(devs.len(), 2);
+        assert_eq!(devs.len(), 3);
 
-        // Single degraded member succeeds once settle grace elapses.
-        let single = wait_for_members_with_settle(
-            2,
+        // True single-disk degraded mirror succeeds once settle grace elapses.
+        let degraded = wait_for_identified_members(
             Duration::from_millis(500),
             Duration::from_millis(40),
             Duration::from_millis(10),
-            || Ok(vec![PathBuf::from("/dev/vda3")]),
+            || {
+                Ok((
+                    MemberDiscoveryState::Partial,
+                    vec![PathBuf::from("/dev/vda3")],
+                ))
+            },
         )
         .unwrap();
-        assert_eq!(single, vec![PathBuf::from("/dev/vda3")]);
+        assert_eq!(degraded, vec![PathBuf::from("/dev/vda3")]);
     }
 
     #[test]

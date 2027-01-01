@@ -117,24 +117,30 @@ impl WarmProductSession {
         pk: &[u8; 32],
         host_counters: &mut HostCounters,
     ) -> Result<Self> {
-        let loam_init = build_fhs_binary_counted(
+        let built_loam_init = build_fhs_binary_counted(
             "loam-init",
             scratch_dir,
             tmpdir,
             Some(&mut host_counters.host_cargo_invocations),
         )?;
-        let loam_agent = build_fhs_binary_counted(
+        let built_loam_agent = build_fhs_binary_counted(
             "loam-agent",
             scratch_dir,
             tmpdir,
             Some(&mut host_counters.host_cargo_invocations),
         )?;
-        let loam_agent_sha256 = sha256_file(&loam_agent)?;
 
         let cache_index = match &cache_index_path {
             Some(path) => ProductCacheIndex::load_verified_from_scratch(path, pk)?,
             None => ProductCacheIndex::default(),
         };
+
+        let in_dir = run_dir.join("in");
+        let (keyring_filename, _staged_specs) =
+            stage_warm_appliance_inputs(lock, verified, vendor_baseline, &in_dir)?;
+        let (loam_init, loam_agent) =
+            stage_guest_overlay_binaries(&in_dir, &built_loam_init, &built_loam_agent)?;
+        let loam_agent_sha256 = sha256_file(&loam_agent)?;
 
         let builder_assets = pack_builder_assets(
             &verified.arch,
@@ -142,10 +148,6 @@ impl WarmProductSession {
             &loam_agent,
             &run_dir.join("boot-builder"),
         )?;
-        let in_dir = run_dir.join("in");
-        let (keyring_filename, _staged_specs) =
-            stage_warm_appliance_inputs(lock, verified, vendor_baseline, &in_dir)?;
-        stage_guest_overlay_binaries(&in_dir, &loam_init, &loam_agent)?;
         let staged_workspace = in_dir.join("workspace");
         let overlay = create_builder_overlay(
             &verified.builder_image,
@@ -741,16 +743,24 @@ fn verify_and_select_locked_pkgs(
     Ok((specs, zfs_specs))
 }
 
-fn stage_guest_overlay_binaries(in_dir: &Path, loam_init: &Path, loam_agent: &Path) -> Result<()> {
+fn stage_guest_overlay_binaries(
+    in_dir: &Path,
+    loam_init: &Path,
+    loam_agent: &Path,
+) -> Result<(PathBuf, PathBuf)> {
     let dst_dir = ensure_confined_dir(&in_dir.join("guest-bins"))?;
+    let mut staged = Vec::with_capacity(2);
     for (src, name) in [(loam_init, "loam-init"), (loam_agent, "loam-agent")] {
         let bytes = std::fs::read(src)
             .with_context(|| format!("reading {name} {} for closure packing", src.display()))?;
         verify_fhs_elf(&bytes).with_context(|| format!("verifying FHS ELF linkage for {name}"))?;
         let dst = write_new_scratch_file(&dst_dir.join(name), &bytes)?;
         std::fs::set_permissions(&dst, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+        staged.push(dst);
     }
-    Ok(())
+    let staged_agent = staged.pop().expect("two binaries staged");
+    let staged_init = staged.pop().expect("two binaries staged");
+    Ok((staged_init, staged_agent))
 }
 
 #[cfg(test)]

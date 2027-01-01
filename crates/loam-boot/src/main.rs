@@ -7,6 +7,7 @@
 mod esp;
 mod i9;
 mod settle;
+mod status;
 
 use std::env;
 use std::process::ExitCode;
@@ -15,7 +16,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let json_mode = args.iter().any(|a| a == "--json");
     let res = match args.first().map(String::as_str) {
-        Some("status") => match settle::run_status(json_mode) {
+        Some("status") => match status::run_status(json_mode) {
             Ok(true) => return ExitCode::SUCCESS,
             Ok(false) => return ExitCode::FAILURE,
             Err(err) => Err(err),

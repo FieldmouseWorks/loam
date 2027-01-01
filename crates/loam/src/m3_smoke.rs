@@ -261,6 +261,25 @@ fn verify_production_build_cleanliness(
     })
 }
 
+fn status_snapshot_is_clean(
+    rep: &serde_json::Value,
+    key: &str,
+) -> (bool, Option<bool>, Option<bool>) {
+    let ok = rep.pointer(&format!("/{key}/ok")).and_then(|v| v.as_bool()) == Some(true);
+    let errors_empty = rep
+        .pointer(&format!("/{key}/errors"))
+        .and_then(|v| v.as_array())
+        .is_some_and(Vec::is_empty);
+    let wdt = rep
+        .pointer(&format!("/{key}/watchdog_active"))
+        .and_then(|v| v.as_bool());
+    let esp_div = rep
+        .pointer(&format!("/{key}/esp_audit/esp_divergent"))
+        .and_then(|v| v.as_bool());
+    let clean = ok && errors_empty && wdt == Some(true) && esp_div == Some(false);
+    (clean, wdt, esp_div)
+}
+
 fn evaluate_cold_boot_case(
     name: &str,
     run: &crate::m3_qemu::M3VmRunResult,
@@ -307,28 +326,18 @@ fn evaluate_cold_boot_case(
         .unwrap_or("");
     let vanish = rep.get("should_vanish_present").and_then(|v| v.as_bool());
     let persist = rep.get("persist_probe_present").and_then(|v| v.as_bool());
+    let (pre_clean, _, pre_esp_div) = status_snapshot_is_clean(rep, "pre_repair_status");
+    let (post_clean, wdt_active, post_esp_div) = status_snapshot_is_clean(rep, "boot_status");
     let repair_ok = rep.pointer("/repair_esp/ok").and_then(|v| v.as_bool()) == Some(true);
     let repair_esp_count = rep
         .pointer("/repair_esp/synced_esps")
         .and_then(|v| v.as_array())
         .map(Vec::len)
         .unwrap_or(0);
-    let status_ok = rep.pointer("/boot_status/ok").and_then(|v| v.as_bool()) == Some(true);
-    let status_errors_empty = rep
-        .pointer("/boot_status/errors")
-        .and_then(|v| v.as_array())
-        .is_some_and(Vec::is_empty);
-    let wdt_active = rep
-        .pointer("/boot_status/watchdog_active")
-        .and_then(|v| v.as_bool());
-    let esp_divergent = rep
-        .pointer("/boot_status/esp_audit/esp_divergent")
-        .and_then(|v| v.as_bool());
     let probe_msg = rep
         .get("probe_message")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let probe_ok = !probe_msg.is_empty();
     let clean_vm_exit = !run.timed_out
         && run.exit_code == Some(0)
         && run.qmp_connected
@@ -343,19 +352,17 @@ fn evaluate_cold_boot_case(
         && store_rw_stat == "0:0:700"
         && vanish == Some(expected_should_vanish)
         && persist == Some(expected_persist_probe)
+        && pre_clean
         && repair_ok
         && repair_esp_count == 2
-        && status_ok
-        && status_errors_empty
-        && wdt_active == Some(true)
-        && esp_divergent == Some(false)
-        && probe_ok;
+        && post_clean
+        && !probe_msg.is_empty();
 
     M3SmokeCase {
         name: name.into(),
         passed,
         detail: format!(
-            "ok={ok} clean_exit={clean_vm_exit}(to={} rc={:?} qmp={} pwr={} rst={}) fw={fw} pool={health} arc_max={arc_max} store_rw={store_rw_stat} repair={repair_ok}({repair_esp_count}) status={status_ok} vanish={vanish:?} persist={persist:?} wdt={wdt_active:?} esp_div={esp_divergent:?} probe_msg={probe_msg:?} err={:?}",
+            "ok={ok} clean_exit={clean_vm_exit}(to={} rc={:?} qmp={} pwr={} rst={}) fw={fw} pool={health} arc_max={arc_max} store_rw={store_rw_stat} pre_status={pre_clean}(div={pre_esp_div:?}) repair={repair_ok}({repair_esp_count}) post_status={post_clean}(div={post_esp_div:?}) vanish={vanish:?} persist={persist:?} wdt={wdt_active:?} probe_msg={probe_msg:?} err={:?}",
             run.timed_out,
             run.exit_code,
             run.qmp_connected,

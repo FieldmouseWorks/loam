@@ -289,10 +289,9 @@ fn import_rpool_and_mount_root(
         .map_err(|e| InitFailure::simple("write_hostid", "io_error", None, format!("{e}")))?;
 
     let import_dir = Path::new("/run/loam/import-devs");
-    let expected_members = boot_identity.initial_member_serials.len().max(1);
     let bf00_devs = discover_and_stage_bf00_members(
         boot_identity.zfs_part_num,
-        expected_members,
+        &boot_identity.pool_guid,
         import_dir,
         DISCOVERY_TIMEOUT,
     )

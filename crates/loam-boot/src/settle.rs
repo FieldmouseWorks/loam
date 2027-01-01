@@ -15,7 +15,6 @@ use loam_core::boot_auth::{
 use loam_core::boot_trial::{
     BOOT_FAILED_REL_PATH, BOOT_SETTLED_FILE, BOOT_SETTLED_SCHEMA, BootFailedEntry, BootFailedLog,
     BootSettledMarker, RUN_LOAM_ROOT, acquire_esp_lock, acquire_shared_switch_lock,
-    read_verified_boot_settled,
 };
 use loam_core::disk::{BootIdentity, host_id_to_le_bytes};
 use loam_core::durable::{
@@ -28,49 +27,32 @@ use loam_core::manifests::{
     ActiveWatchdogContext, BOOT_CONTEXT_SCHEMA, BOOT_VERIFY_SCHEMA, BootContext, BootMode,
     BootSelection, BootVerifyResult, resolve_watchdog_sysfs_dir,
 };
-use loam_core::seed::{AuthPolicy, TrustExpectation, strip_digest_prefix, verify_seed};
+use loam_core::seed::{AuthPolicy, TrustExpectation, verify_seed};
 use loam_core::systemd::parse_systemd_timespan_usec;
 use rustix::fs::{FileType, Mode, OFlags, fstat, major, minor, openat};
-use serde::Serialize;
 
 use crate::esp::{
-    EspAuditSummary, NextEntryExpectation, audit_mounted_esps, build_canonical_esp_expectation,
+    NextEntryExpectation, audit_mounted_esps, build_canonical_esp_expectation,
     clear_next_entry_on_mounted_esps, collect_pstore_summary, force_reboot_now, load_disk_layout,
     repair_mounted_esps, stop_trial_watchdog_timer,
 };
-use crate::i9::verify_complete_pool_i9;
+use crate::i9::{
+    VerifiedPoolAndRescue, verify_mounted_esps_rescue_for_i9, verify_pool_i9_base_and_persist,
+};
 
 const TRUST_DIR: &str = "/run/loam/trust";
 const BOOT_VERIFY_RESULT_FILE: &str = "boot-verify-result.json";
-const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
-struct TrustAnchor {
-    pubkey: [u8; 32],
-    expectation: TrustExpectation,
-    boot_ctx: BootContext,
-    boot_identity: Option<BootIdentity>,
-    live_kboot: String,
+pub(crate) struct TrustAnchor {
+    pub(crate) pubkey: [u8; 32],
+    pub(crate) expectation: TrustExpectation,
+    pub(crate) boot_ctx: BootContext,
+    pub(crate) boot_identity: Option<BootIdentity>,
+    pub(crate) live_kboot: String,
 }
 
-#[derive(Debug, Serialize)]
-struct StatusReport {
-    ok: bool,
-    boot_mode: BootMode,
-    boot_selection: BootSelection,
-    boot_id: String,
-    kernel_boot_id: String,
-    booted_seed_sha256: String,
-    boot_settled: bool,
-    booted_non_active_fallback: bool,
-    active_boot_id: Option<String>,
-    authorized_revision: Option<u64>,
-    pool_health: Option<String>,
-    watchdog_active: Option<bool>,
-    esp_audit: Option<EspAuditSummary>,
-    errors: Vec<String>,
-}
-
-fn load_trust_anchor() -> Result<TrustAnchor> {
+pub(crate) fn load_trust_anchor() -> Result<TrustAnchor> {
     let live_kboot = kernel_boot_id()?;
     let trust_dir = Path::new(TRUST_DIR);
     let pk_bytes = read_confined_root_owned_file_under(trust_dir, Path::new("pubkey.ed25519"))?;
@@ -243,180 +225,6 @@ fn verify_hostid_matches(boot_identity: &BootIdentity) -> Result<()> {
     Ok(())
 }
 
-fn expected_next_entry_for_status(auth: &AuthorizedDeployments) -> Result<NextEntryExpectation> {
-    if let Some(trial) = &auth.trial
-        && matches!(
-            trial.phase,
-            TrialPhase::Arming | TrialPhase::Armed | TrialPhase::Consumed
-        )
-    {
-        let hex = strip_digest_prefix(&trial.boot_id, "sha256:")?;
-        return Ok(NextEntryExpectation::EmptyOrMatching(format!(
-            "loam-boot-{hex}"
-        )));
-    }
-    Ok(NextEntryExpectation::Empty)
-}
-
-#[derive(Default)]
-struct PersistStatusAudit {
-    active_boot_id: Option<String>,
-    authorized_revision: Option<u64>,
-    booted_non_active_fallback: bool,
-    pool_health: Option<String>,
-    esp_audit: Option<EspAuditSummary>,
-}
-
-fn audit_persist_status(
-    anchor: &TrustAnchor,
-    persist_root: &Path,
-    errors: &mut Vec<String>,
-) -> PersistStatusAudit {
-    let mut out = PersistStatusAudit::default();
-    let auth =
-        match read_confined_root_owned_file_under(persist_root, Path::new(AUTHORIZED_REL_PATH))
-            .and_then(|raw| AuthorizedDeployments::from_verified_bytes(&raw))
-        {
-            Ok(auth) => auth,
-            Err(e) => {
-                errors.push(format!("authorized.json verification failed: {e:#}"));
-                return out;
-            }
-        };
-
-    out.booted_non_active_fallback = auth.active_boot_id != anchor.boot_ctx.boot_id
-        && matches!(
-            anchor.boot_ctx.boot_selection,
-            BootSelection::FallbackPrevious | BootSelection::FallbackPinned
-        );
-    out.active_boot_id = Some(auth.active_boot_id.clone());
-    out.authorized_revision = Some(auth.revision);
-
-    let Some(id) = anchor.boot_identity.as_ref() else {
-        return out;
-    };
-
-    match verify_complete_pool_i9(
-        persist_root,
-        id,
-        &auth,
-        &anchor.boot_ctx.base_erofs_verity_digest,
-        &anchor.boot_ctx.store_repo_path,
-        &anchor.pubkey,
-        &anchor.expectation,
-        LOCK_TIMEOUT,
-    ) {
-        Ok(health) => out.pool_health = Some(health),
-        Err(e) => errors.push(format!("pool I9 verification failed: {e:#}")),
-    }
-
-    let _esp_lock = match acquire_esp_lock(LOCK_TIMEOUT) {
-        Ok(g) => g,
-        Err(e) => {
-            errors.push(format!("acquiring esp.lock failed: {e:#}"));
-            return out;
-        }
-    };
-
-    match (
-        load_disk_layout(persist_root),
-        build_canonical_esp_expectation(
-            persist_root,
-            &auth,
-            id,
-            &anchor.pubkey,
-            &anchor.expectation,
-        ),
-        expected_next_entry_for_status(&auth),
-    ) {
-        (Ok(layout), Ok(exp), Ok(next_exp)) => match audit_mounted_esps(&layout, &exp, &next_exp) {
-            Ok(audit) => out.esp_audit = Some(audit),
-            Err(e) => errors.push(format!("ESP audit failed: {e:#}")),
-        },
-        (Err(e), _, _) => errors.push(format!("disk-layout verification failed: {e:#}")),
-        (_, Err(e), _) => errors.push(format!("canonical ESP expectation failed: {e:#}")),
-        (_, _, Err(e)) => errors.push(format!("trial entry expectation failed: {e:#}")),
-    }
-    out
-}
-
-pub fn run_status(json_mode: bool) -> Result<bool> {
-    let anchor = load_trust_anchor()?;
-    let boot_settled = anchor
-        .boot_ctx
-        .consumed_trial_id
-        .as_deref()
-        .is_some_and(|tid| {
-            read_verified_boot_settled(
-                Path::new(RUN_LOAM_ROOT),
-                &anchor.live_kboot,
-                &anchor.boot_ctx.boot_id,
-                &anchor.boot_ctx.booted_seed_sha256,
-                tid,
-            )
-            .is_ok()
-        });
-
-    let mut errors = Vec::new();
-    let persist = match anchor.boot_ctx.persist_root.as_deref() {
-        Some(persist_str) => audit_persist_status(&anchor, Path::new(persist_str), &mut errors),
-        None => PersistStatusAudit::default(),
-    };
-
-    let watchdog_active =
-        anchor
-            .boot_ctx
-            .watchdog
-            .as_ref()
-            .map(|w| match verify_active_hardware_watchdog(w) {
-                Ok(()) => true,
-                Err(e) => {
-                    errors.push(format!("watchdog verification failed: {e:#}"));
-                    false
-                }
-            });
-
-    let ok = errors.is_empty()
-        && watchdog_active != Some(false)
-        && !persist.esp_audit.as_ref().is_some_and(|a| a.esp_divergent);
-
-    let report = StatusReport {
-        ok,
-        boot_mode: anchor.boot_ctx.boot_mode,
-        boot_selection: anchor.boot_ctx.boot_selection,
-        boot_id: anchor.boot_ctx.boot_id,
-        kernel_boot_id: anchor.live_kboot,
-        booted_seed_sha256: anchor.boot_ctx.booted_seed_sha256,
-        boot_settled,
-        booted_non_active_fallback: persist.booted_non_active_fallback,
-        active_boot_id: persist.active_boot_id,
-        authorized_revision: persist.authorized_revision,
-        pool_health: persist.pool_health,
-        watchdog_active,
-        esp_audit: persist.esp_audit,
-        errors,
-    };
-
-    if json_mode {
-        println!("{}", serde_json::to_string(&report)?);
-    } else {
-        println!(
-            "ok={} boot_id={} selection={:?} active={:?} pool={:?} watchdog={:?} errors={}",
-            report.ok,
-            report.boot_id,
-            report.boot_selection,
-            report.active_boot_id,
-            report.pool_health,
-            report.watchdog_active,
-            report.errors.len()
-        );
-        for err in &report.errors {
-            eprintln!("  error: {err}");
-        }
-    }
-    Ok(report.ok)
-}
-
 pub fn run_settle(json_mode: bool) -> Result<()> {
     let anchor = load_trust_anchor()?;
     verify_boot_verify_passed(&anchor)?;
@@ -459,7 +267,7 @@ pub fn run_settle(json_mode: bool) -> Result<()> {
     let auth_raw =
         read_confined_root_owned_file_under(persist_root, Path::new(AUTHORIZED_REL_PATH))?;
     let auth_snapshot = AuthorizedDeployments::from_verified_bytes(&auth_raw)?;
-    let pool_health = verify_complete_pool_i9(
+    let verified_i9 = verify_pool_i9_base_and_persist(
         persist_root,
         boot_identity,
         &auth_snapshot,
@@ -476,7 +284,7 @@ pub fn run_settle(json_mode: bool) -> Result<()> {
             boot_identity,
             persist_root,
             auth_snapshot.revision,
-            &pool_health,
+            &verified_i9,
             json_mode,
         ),
         BootSelection::Confirmed
@@ -485,7 +293,7 @@ pub fn run_settle(json_mode: bool) -> Result<()> {
             &anchor,
             boot_identity,
             persist_root,
-            &pool_health,
+            &verified_i9,
             json_mode,
         ),
         BootSelection::DirectSeed => Ok(()),
@@ -497,7 +305,7 @@ fn settle_pending_trial(
     boot_identity: &BootIdentity,
     persist_root: &Path,
     checked_revision: u64,
-    pool_health: &str,
+    verified_i9: &VerifiedPoolAndRescue,
     json_mode: bool,
 ) -> Result<()> {
     let consumed_tid = anchor
@@ -513,6 +321,15 @@ fn settle_pending_trial(
     let now_ns = monotonic_now_ns()?;
     let remaining = Duration::from_nanos(deadline_ns.saturating_sub(now_ns)).min(LOCK_TIMEOUT);
     let _esp_lock = acquire_esp_lock(remaining)?;
+    // Verify installed rescue manifest & payloads on EVERY mounted ESP under
+    // esp.lock BEFORE committing trial promotion (`M3_SPEC.md` §3.3, §6.4).
+    let layout = load_disk_layout(persist_root)?;
+    verify_mounted_esps_rescue_for_i9(
+        &layout,
+        &verified_i9.rescue_manifest,
+        &verified_i9.rescue_manifest_bytes,
+    )?;
+
     let _sw_lock = acquire_shared_switch_lock(remaining)?;
     let _auth_lock =
         BoundedFlock::acquire_under(persist_root, Path::new(AUTHORIZED_LOCK_REL_PATH), remaining)
@@ -561,23 +378,8 @@ fn settle_pending_trial(
     drop(_auth_lock);
     drop(_sw_lock);
 
-    let marker = BootSettledMarker {
-        schema: BOOT_SETTLED_SCHEMA,
-        kernel_boot_id: anchor.live_kboot.clone(),
-        boot_id: anchor.boot_ctx.boot_id.clone(),
-        seed_sha256: anchor.boot_ctx.booted_seed_sha256.clone(),
-        trial_id: consumed_tid.to_string(),
-        settled_revision,
-    };
-    marker.validate()?;
-    write_atomic_durable_under(
-        Path::new(RUN_LOAM_ROOT),
-        Path::new(BOOT_SETTLED_FILE),
-        &to_jcs_bytes(&marker)?,
-        0o644,
-    )?;
+    publish_boot_settled_marker(anchor, consumed_tid, settled_revision)?;
 
-    let layout = load_disk_layout(persist_root)?;
     let exp = build_canonical_esp_expectation(
         persist_root,
         &authorized,
@@ -598,7 +400,7 @@ fn settle_pending_trial(
                 "boot_id": anchor.boot_ctx.boot_id,
                 "trial_id": consumed_tid,
                 "authorized_revision": settled_revision,
-                "pool_health": pool_health,
+                "pool_health": verified_i9.pool_health,
                 "synced_esps": synced_esps,
             })
         );
@@ -606,11 +408,33 @@ fn settle_pending_trial(
     Ok(())
 }
 
+fn publish_boot_settled_marker(
+    anchor: &TrustAnchor,
+    consumed_tid: &str,
+    settled_revision: u64,
+) -> Result<()> {
+    let marker = BootSettledMarker {
+        schema: BOOT_SETTLED_SCHEMA,
+        kernel_boot_id: anchor.live_kboot.clone(),
+        boot_id: anchor.boot_ctx.boot_id.clone(),
+        seed_sha256: anchor.boot_ctx.booted_seed_sha256.clone(),
+        trial_id: consumed_tid.to_string(),
+        settled_revision,
+    };
+    marker.validate()?;
+    write_atomic_durable_under(
+        Path::new(RUN_LOAM_ROOT),
+        Path::new(BOOT_SETTLED_FILE),
+        &to_jcs_bytes(&marker)?,
+        0o644,
+    )
+}
+
 fn reconcile_non_trial_boot(
     anchor: &TrustAnchor,
     boot_identity: &BootIdentity,
     persist_root: &Path,
-    pool_health: &str,
+    verified_i9: &VerifiedPoolAndRescue,
     json_mode: bool,
 ) -> Result<()> {
     let layout = load_disk_layout(persist_root)?;
@@ -717,7 +541,7 @@ fn reconcile_non_trial_boot(
                 "boot_id": anchor.boot_ctx.boot_id,
                 "boot_selection": anchor.boot_ctx.boot_selection,
                 "reconciled_trial_id": reconciled_trial_id,
-                "pool_health": pool_health,
+                "pool_health": verified_i9.pool_health,
                 "esp_audit": audit,
             })
         );
