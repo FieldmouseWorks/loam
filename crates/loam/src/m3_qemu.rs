@@ -159,10 +159,8 @@ fn build_m3_qemu_command(opts: &M3VmOptions, run_dir: &Path, qmp_sock: &Path) ->
         let netdev = match &opts.user_net_guestfwd {
             Some((guest_addr, cmd_path)) => {
                 let confined_cmd = confine_scratch_file(cmd_path)?;
-                format!(
-                    "user,id=net0,restrict=on,guestfwd=tcp:{guest_addr}-cmd:{}",
-                    confined_cmd.display()
-                )
+                let escaped_cmd = format_qemu_guestfwd_cmd(&confined_cmd)?;
+                format!("user,id=net0,restrict=on,guestfwd=tcp:{guest_addr}-cmd:{escaped_cmd}")
             }
             None => "user,id=net0,restrict=on".to_string(),
         };
@@ -364,4 +362,37 @@ pub fn extract_all_reports(stdout: &str) -> Vec<serde_json::Value> {
         cursor = &after[end + REPORT_END.len()..];
     }
     out
+}
+
+/// Formats a confined helper script path as a single POSIX/GLib-quoted argument
+/// for QEMU `-netdev user,...,guestfwd=tcp:<addr>-cmd:<cmd>` (escaping commas as
+/// `,,` for QEMU's `-netdev` option parser and apostrophes via POSIX single
+/// quotes so spaces/apostrophes never split or break execution, `R3-3`).
+fn format_qemu_guestfwd_cmd(path: &Path) -> Result<String> {
+    let s = path
+        .to_str()
+        .with_context(|| format!("non-UTF8 guestfwd helper path {}", path.display()))?;
+    ensure!(
+        !s.is_empty() && !s.bytes().any(|b| matches!(b, b'\0' | b'\n' | b'\r')),
+        "unsafe control characters in guestfwd helper path {:?}",
+        path
+    );
+    let posix_quoted = format!("'{}'", s.replace('\'', "'\\''"));
+    Ok(posix_quoted.replace(',', ",,"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guestfwd_cmd_formatter_quotes_spaces_apostrophes_and_commas() {
+        let p = Path::new("/data/scratch/loam-m1/dir's, space/guestfwd-peer.sh");
+        let formatted = format_qemu_guestfwd_cmd(p).unwrap();
+        assert_eq!(
+            formatted,
+            "'/data/scratch/loam-m1/dir'\\''s,, space/guestfwd-peer.sh'"
+        );
+        assert!(format_qemu_guestfwd_cmd(Path::new("/tmp/bad\npath")).is_err());
+    }
 }

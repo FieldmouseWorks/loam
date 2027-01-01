@@ -19,6 +19,7 @@
 
 use std::fs;
 use std::os::fd::AsFd;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -226,12 +227,14 @@ fn admit_and_reserve_replacement(
     let gpt_matches = !is_blank && disk_gpt_matches_layout(boot_identity, &new_dev);
     let old_serial_to_check = existing_intent
         .as_ref()
+        .filter(|i| i.role == target_member.role)
         .map(|i| i.old_serial.as_str())
         .unwrap_or(target_member.serial.as_str());
-    let old_disk_attached = serial_is_attached(old_serial_to_check);
-    let prior_intent_disk_attached = existing_intent
-        .as_ref()
-        .is_some_and(|i| serial_is_attached(&i.new_serial));
+    let old_disk_attached = serial_is_attached(old_serial_to_check)?;
+    let prior_intent_disk_attached = match existing_intent.as_ref() {
+        Some(i) => serial_is_attached(&i.new_serial)?,
+        None => false,
+    };
 
     let admission = evaluate_disk_replace_admission(
         boot_identity,
@@ -641,7 +644,7 @@ fn ensure_replacement_esp_mounted(esp_part: &Path, esp_mount: &Path) -> Result<(
         esp_mount,
         "vfat",
         MountFlags::NOEXEC | MountFlags::NOSUID | MountFlags::NODEV,
-        None,
+        Some(c"umask=0077"),
     )
     .with_context(|| {
         format!(
@@ -650,6 +653,17 @@ fn ensure_replacement_esp_mounted(esp_part: &Path, esp_mount: &Path) -> Result<(
             esp_mount.display()
         )
     })?;
+    let mode = fs::metadata(esp_mount)
+        .with_context(|| format!("stat mounted replacement ESP {}", esp_mount.display()))?
+        .permissions()
+        .mode()
+        & 0o777;
+    ensure!(
+        mode == 0o700,
+        "mounted replacement ESP {} mode 0{:o} != required 0700 (umask=0077)",
+        esp_mount.display(),
+        mode
+    );
     Ok(())
 }
 

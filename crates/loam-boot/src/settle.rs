@@ -785,8 +785,9 @@ pub fn run_internal_trial_timeout() -> Result<()> {
 
     // S7: Require exact `PendingForThisBoot` (Consumed match for this boot)
     // before mutating authorized.json, recording boot-failed.json, clearing
-    // ESP next_entry, or rebooting. Already-promoted sessions exit 0; any
-    // unexpected/already-failed/unrelated state fails without mutating state.
+    // ESP next_entry, or rebooting. Already-promoted and non-Consumed/unexpected
+    // states log the refusal and exit 0 so `FailureAction=reboot-force` never
+    // reboots an unrelated session.
     match classify_pending_trial_state(
         &auth,
         &anchor.boot_ctx.boot_id,
@@ -797,9 +798,10 @@ pub fn run_internal_trial_timeout() -> Result<()> {
         PendingTrialResolution::AlreadyPromotedNoNewTrial { .. }
         | PendingTrialResolution::AlreadyPromotedNewerTrialArmed { .. } => return Ok(()),
         PendingTrialResolution::Unexpected(reason) => {
-            anyhow::bail!(
-                "internal-trial-timeout refused non-Consumed/unexpected state for trial '{consumed_tid}': {reason}"
+            eprintln!(
+                "loam-boot internal-trial-timeout: refusing action on non-Consumed/unexpected state for trial '{consumed_tid}': {reason}"
             );
+            return Ok(());
         }
         PendingTrialResolution::PendingForThisBoot => {}
     }

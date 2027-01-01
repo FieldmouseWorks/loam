@@ -352,18 +352,18 @@ fn run_case_trial_promote_and_gc(
     write_new_scratch_file(&share_dir.join("run.sh"), script.as_bytes())?;
 
     // Use QEMU SLIRP per-connection `guestfwd=tcp:10.0.2.100:18080-cmd:<helper>`
-    // (NOT `tcp:` chardev, which pre-connects at QEMU startup). QEMU spawns
-    // `<helper>` strictly when the guest opens a real TCP connection to
-    // 10.0.2.100:18080, recording one line per guest connection (`S13`).
+    // (NOT `tcp:` chardev, which pre-connects at QEMU startup). The helper
+    // script is completely static (zero path interpolation, `R3-3`) and derives
+    // its log path from its own directory via `${0%/*}`, logging one `hit` line
+    // per real guest-originated TCP connection (`S13`).
     let peer_dir = ensure_confined_dir(&suite_dir.join("vm-promote-peer"))?;
     let hits_path = peer_dir.join("guestfwd-hits.log");
     let _ = fs::remove_file(&hits_path);
-    let helper_script = format!(
-        "#!/bin/sh\nprintf 'hit\\n' >> '{}'\nwhile IFS= read -r _; do :; done\n",
-        hits_path.display()
-    );
-    let helper_path =
-        write_new_scratch_file(&peer_dir.join("guestfwd-peer.sh"), helper_script.as_bytes())?;
+    const STATIC_GUESTFWD_HELPER: &str = "#!/bin/sh\nprintf 'hit\\n' >> \"${0%/*}/guestfwd-hits.log\"\nwhile IFS= read -r _; do :; done\n";
+    let helper_path = write_new_scratch_file(
+        &peer_dir.join("guestfwd-peer.sh"),
+        STATIC_GUESTFWD_HELPER.as_bytes(),
+    )?;
     fs::set_permissions(&helper_path, fs::Permissions::from_mode(0o755))?;
 
     let run = run_m3_installed_vm(&M3VmOptions {

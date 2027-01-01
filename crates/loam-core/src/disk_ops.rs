@@ -360,26 +360,44 @@ pub fn assemble_mdraid_store(boot_identity: &BootIdentity, timeout: Duration) ->
 
 /// Discovers a unique physical block device (`/dev/{vd*,nvme*,sd*}`) whose
 /// `/sys/block/<dev>/serial` (or `device/serial`) equals `serial`.
+/// Scans `sys_block_root` (normally `/sys/block`) for all block devices whose
+/// `serial` or `device/serial` matches `serial`, propagating directory-read
+/// failures so callers never mistake I/O failure for confirmed absence (`R2-2`).
+pub fn probe_block_devs_by_serial_under(
+    sys_block_root: &Path,
+    serial: &str,
+) -> Result<Vec<PathBuf>> {
+    let entries = fs::read_dir(sys_block_root)
+        .with_context(|| format!("reading {}", sys_block_root.display()))?;
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("iterating {}", sys_block_root.display()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !(name.starts_with("vd") || name.starts_with("nvme") || name.starts_with("sd")) {
+            continue;
+        }
+        let p = entry.path();
+        let observed = fs::read_to_string(p.join("serial"))
+            .or_else(|_| fs::read_to_string(p.join("device/serial")))
+            .ok()
+            .map(|s| s.trim().to_string());
+        if observed.as_deref() == Some(serial) {
+            found.push(PathBuf::from("/dev").join(name));
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Scans `/sys/block` once for block devices matching `serial` (`R2-2`).
+pub fn probe_block_devs_by_serial(serial: &str) -> Result<Vec<PathBuf>> {
+    probe_block_devs_by_serial_under(Path::new("/sys/block"), serial)
+}
+
 pub fn discover_block_dev_by_serial(serial: &str, timeout: Duration) -> Result<PathBuf> {
     let deadline = Instant::now() + timeout;
     loop {
-        let mut found = Vec::new();
-        if let Ok(entries) = fs::read_dir("/sys/block") {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if !(name.starts_with("vd") || name.starts_with("nvme") || name.starts_with("sd")) {
-                    continue;
-                }
-                let p = entry.path();
-                let observed = fs::read_to_string(p.join("serial"))
-                    .or_else(|_| fs::read_to_string(p.join("device/serial")))
-                    .ok()
-                    .map(|s| s.trim().to_string());
-                if observed.as_deref() == Some(serial) {
-                    found.push(PathBuf::from("/dev").join(name));
-                }
-            }
-        }
+        let mut found = probe_block_devs_by_serial(serial)?;
         if found.len() == 1 && found[0].exists() {
             return Ok(found.pop().expect("len 1"));
         }

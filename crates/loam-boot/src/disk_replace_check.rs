@@ -5,14 +5,13 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use loam_core::boot_trial::DiskReplaceIntent;
 use loam_core::disk::{BootIdentity, DiskLayoutMember};
 use loam_core::disk_ops::{
-    GPT_GUID_BF00_ZFS, GPT_GUID_EF00_ESP, GPT_GUID_FD00_RAID, discover_block_dev_by_serial,
-    partition_node_path, read_gpt_partition_type_guid, run_cmd_stdout,
+    GPT_GUID_BF00_ZFS, GPT_GUID_EF00_ESP, GPT_GUID_FD00_RAID, partition_node_path,
+    probe_block_devs_by_serial_under, read_gpt_partition_type_guid, run_cmd_stdout,
 };
 
 const BLANK_EDGE_BYTES: usize = 1024 * 1024;
@@ -453,8 +452,20 @@ pub(crate) fn disk_gpt_matches_layout(boot_identity: &BootIdentity, dev: &Path) 
     esp_ok && zfs_ok && raid_ok
 }
 
-pub(crate) fn serial_is_attached(serial: &str) -> bool {
-    discover_block_dev_by_serial(serial, Duration::from_millis(50)).is_ok()
+/// Distinguishes confirmed absence (`Ok(false)`) and unique attachment
+/// (`Ok(true)`) from ambiguous duplicate serials or `/sys/block` read failures
+/// (`Err`, failing closed so ambiguity can never masquerade as absence, `R2-2`).
+pub(crate) fn serial_is_attached(serial: &str) -> Result<bool> {
+    serial_is_attached_under(Path::new("/sys/block"), serial)
+}
+
+fn serial_is_attached_under(sys_block_root: &Path, serial: &str) -> Result<bool> {
+    let found = probe_block_devs_by_serial_under(sys_block_root, serial)?;
+    match found.len() {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => bail!("ambiguous block devices matching serial '{serial}': {found:?}"),
+    }
 }
 
 pub(crate) fn read_logical_block_size(disk_dev: &Path) -> u64 {
@@ -616,6 +627,42 @@ config:
             )
             .is_err()
         );
+
+        // R3-2: Healthy 2-way ONLINE mirror where second disk is NOT replacement -> REJECTED!
+        let healthy = "\
+  pool: rpool
+ state: ONLINE
+config:
+
+        NAME        STATE     READ WRITE CKSUM
+        rpool       ONLINE       0     0     0
+          mirror-0  ONLINE       0     0     0
+            /dev/vda4 ONLINE     0     0     0
+            /dev/vdb4 ONLINE     0     0     0
+";
+        assert!(
+            evaluate_mirror_replace_plan(
+                "rpool",
+                healthy,
+                healthy,
+                |t| t == "/dev/vda4",
+                |t| t == "/dev/vdc4",
+            )
+            .is_err()
+        );
+
+        // R3-2: Already-replaced ONLINE mirror where second leaf IS new_zfs_part -> AlreadyReplacedReplay.
+        assert_eq!(
+            evaluate_mirror_replace_plan(
+                "rpool",
+                healthy,
+                healthy,
+                |t| t == "/dev/vda4",
+                |t| t == "/dev/vdb4",
+            )
+            .unwrap(),
+            ZfsReplacePlan::AlreadyReplacedReplay
+        );
         let mid_resilver = "\
   pool: rpool
  state: DEGRADED
@@ -731,6 +778,48 @@ config:
             &member_new,
             "loam-disk-a2"
         ));
+        // R3-2: Explicit wrong-new-serial and wrong-role rejection assertions.
+        assert!(!intent_matches(
+            &good_intent,
+            &id,
+            &member_old,
+            "loam-disk-a3"
+        ));
+        let mut wrong_role = good_intent;
+        wrong_role.role = DiskRole::Fallback;
+        assert!(!intent_matches(
+            &wrong_role,
+            &id,
+            &member_old,
+            "loam-disk-a2"
+        ));
+    }
+
+    #[test]
+    fn serial_attachment_check_distinguishes_absent_unique_and_ambiguous_duplicates() {
+        let base = if Path::new("/data/scratch/loam-m1").is_dir() {
+            PathBuf::from("/data/scratch/loam-m1/tmp")
+        } else {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/loam-boot-test-tmp")
+        };
+        let sys_block = base.join(format!("r2-2-sys-block-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&sys_block);
+        fs::create_dir_all(sys_block.join("vda")).unwrap();
+        fs::write(sys_block.join("vda/serial"), "loam-disk-a2\n").unwrap();
+
+        assert!(!serial_is_attached_under(&sys_block, "loam-disk-missing").unwrap());
+        assert!(serial_is_attached_under(&sys_block, "loam-disk-a2").unwrap());
+
+        // Duplicate matching serials MUST return Err (never Ok(false) confirmed absence!).
+        fs::create_dir_all(sys_block.join("vdb")).unwrap();
+        fs::write(sys_block.join("vdb/serial"), "loam-disk-a2\n").unwrap();
+        let err = serial_is_attached_under(&sys_block, "loam-disk-a2")
+            .expect_err("duplicate serials must fail closed");
+        assert!(format!("{err:#}").contains("ambiguous block devices"));
+
+        // Missing /sys/block directory MUST fail closed (never Ok(false)).
+        assert!(serial_is_attached_under(&sys_block.join("nonexistent"), "loam-disk-a2").is_err());
+        let _ = fs::remove_dir_all(&sys_block);
     }
 
     #[test]
