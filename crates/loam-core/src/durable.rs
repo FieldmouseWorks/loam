@@ -16,6 +16,7 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 use rustix::time::{ClockId, clock_gettime};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Linux UAPI `STATX_MNT_ID_UNIQUE` (`0x0000_4000`, Linux >= 6.8): non-reusable
@@ -82,11 +83,52 @@ impl BoundedFlock {
             source: anyhow::Error::new(e).context("opening lock file"),
         })?;
         let file = File::from(fd);
+        Self::flock_bounded(
+            file,
+            FlockOperation::NonBlockingLockExclusive,
+            display_path,
+            timeout,
+        )
+    }
 
+    /// Acquires a bounded shared advisory flock directly on an existing real
+    /// directory (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`). Used before opening
+    /// a `composefs` `Repository` so an external exclusive repository flock
+    /// cannot block callers indefinitely (`M3_SPEC.md` §7.2).
+    pub fn acquire_shared_dir(
+        dir_path: &Path,
+        timeout: Duration,
+    ) -> std::result::Result<Self, LockError> {
+        let display = dir_path.display().to_string();
+        let fd = openat(
+            CWD,
+            dir_path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| LockError::Io {
+            path: display.clone(),
+            source: anyhow::Error::new(e).context("opening directory for shared flock"),
+        })?;
+        let file = File::from(fd);
+        Self::flock_bounded(
+            file,
+            FlockOperation::NonBlockingLockShared,
+            &display,
+            timeout,
+        )
+    }
+
+    fn flock_bounded(
+        file: File,
+        op: FlockOperation,
+        display_path: &str,
+        timeout: Duration,
+    ) -> std::result::Result<Self, LockError> {
         let start = Instant::now();
         let mut sleep_ms = 5u64;
         loop {
-            match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            match flock(&file, op) {
                 Ok(()) => return Ok(Self { _file: file }),
                 Err(Errno::WOULDBLOCK | Errno::INTR) => {
                     let elapsed = start.elapsed();
@@ -104,7 +146,7 @@ impl BoundedFlock {
                 Err(e) => {
                     return Err(LockError::Io {
                         path: display_path.to_string(),
-                        source: anyhow::Error::new(e).context("flock(LOCK_EX | LOCK_NB)"),
+                        source: anyhow::Error::new(e).context("flock(LOCK_NB)"),
                     });
                 }
             }
@@ -258,12 +300,74 @@ const MAX_CONFINED_READ_BYTES: u64 = 16 * 1024 * 1024;
 /// traversed parent directory, and the regular file itself are owned by root
 /// (`uid == 0`) and not group- or world-writable (`(mode & 0o022) == 0`).
 pub fn read_confined_root_owned_file_under(root_dir: &Path, rel_path: &Path) -> Result<Vec<u8>> {
-    read_confined_file_checked(root_dir, rel_path, true, false)?.with_context(|| {
-        format!(
-            "missing required file '{}'",
-            root_dir.join(rel_path).display()
-        )
-    })
+    read_confined_root_owned_file_under_bounded(root_dir, rel_path, MAX_CONFINED_READ_BYTES)
+}
+
+/// Bounded variant of [`read_confined_root_owned_file_under`] allowing callers
+/// handling verified binary boot payloads (kernels, initrds) to specify an
+/// explicit maximum byte bound while retaining full `O_NOFOLLOW` + root
+/// ownership + non-writable confinement.
+pub fn read_confined_root_owned_file_under_bounded(
+    root_dir: &Path,
+    rel_path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>> {
+    read_confined_file_checked_bounded(root_dir, rel_path, true, false, max_bytes)?.with_context(
+        || {
+            format!(
+                "missing required file '{}'",
+                root_dir.join(rel_path).display()
+            )
+        },
+    )
+}
+
+/// Streams and hashes a confined root-owned regular file strictly beneath
+/// `root_dir`, rejecting files larger than `max_bytes` without buffering the
+/// entire payload in memory.
+pub fn sha256_confined_root_owned_file_under_bounded(
+    root_dir: &Path,
+    rel_path: &Path,
+    max_bytes: u64,
+) -> Result<String> {
+    sha256_confined_file_checked_bounded(root_dir, rel_path, true, max_bytes)
+}
+
+/// Internal streaming confined SHA-256 helper with configurable root-ownership
+/// check (production callers always pass `require_root_owned = true`).
+pub fn sha256_confined_file_checked_bounded(
+    root_dir: &Path,
+    rel_path: &Path,
+    require_root_owned: bool,
+    max_bytes: u64,
+) -> Result<String> {
+    let mut file =
+        open_confined_regular_file_checked(root_dir, rel_path, require_root_owned, false)?
+            .with_context(|| {
+                format!(
+                    "missing required file '{}'",
+                    root_dir.join(rel_path).display()
+                )
+            })?;
+    let display = root_dir.join(rel_path).display().to_string();
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("reading confined file '{display}'"))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        ensure!(
+            total <= max_bytes,
+            "confined file '{display}' exceeds {max_bytes} byte limit"
+        );
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Optional variant of [`read_confined_root_owned_file_under`] that returns
@@ -286,6 +390,51 @@ pub fn read_confined_file_checked(
     require_root_owned: bool,
     allow_not_found: bool,
 ) -> Result<Option<Vec<u8>>> {
+    read_confined_file_checked_bounded(
+        root_dir,
+        rel_path,
+        require_root_owned,
+        allow_not_found,
+        MAX_CONFINED_READ_BYTES,
+    )
+}
+
+/// Bounded confined regular-file reader with configurable root-ownership check
+/// and explicit maximum byte cap.
+pub fn read_confined_file_checked_bounded(
+    root_dir: &Path,
+    rel_path: &Path,
+    require_root_owned: bool,
+    allow_not_found: bool,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>> {
+    let Some(file) = open_confined_regular_file_checked(
+        root_dir,
+        rel_path,
+        require_root_owned,
+        allow_not_found,
+    )?
+    else {
+        return Ok(None);
+    };
+    let display = root_dir.join(rel_path).display().to_string();
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .with_context(|| format!("reading confined file '{display}'"))?;
+    ensure!(
+        (buf.len() as u64) <= max_bytes,
+        "confined file '{display}' exceeds {max_bytes} byte limit"
+    );
+    Ok(Some(buf))
+}
+
+fn open_confined_regular_file_checked(
+    root_dir: &Path,
+    rel_path: &Path,
+    require_root_owned: bool,
+    allow_not_found: bool,
+) -> Result<Option<File>> {
     ensure!(
         !rel_path.is_absolute(),
         "relative path '{}' must not be absolute",
@@ -376,18 +525,7 @@ pub fn read_confined_file_checked(
         "reopened inode mismatch for confined file '{display}'"
     );
     drop(opath_fd);
-
-    let file = File::from(file_fd);
-    let mut buf = Vec::new();
-    file.take(MAX_CONFINED_READ_BYTES + 1)
-        .read_to_end(&mut buf)
-        .with_context(|| format!("reading confined file '{display}'"))?;
-    ensure!(
-        (buf.len() as u64) <= MAX_CONFINED_READ_BYTES,
-        "confined file '{display}' exceeds {} byte limit",
-        MAX_CONFINED_READ_BYTES
-    );
-    Ok(Some(buf))
+    Ok(Some(File::from(file_fd)))
 }
 
 fn verify_fd_ownership_and_mode(
@@ -831,6 +969,55 @@ mod tests {
             entries.is_empty(),
             "aborted temp file left behind: {entries:?}"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bounded_confined_reader_sha256_and_shared_dir_flock_enforce_bounds() {
+        let root = make_confined_test_dir("bounded-read");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        let rel = Path::new("payload/blob.bin");
+        let data = vec![0x5Au8; 1024 * 128];
+        write_atomic_durable_under(&root, rel, &data, 0o644).unwrap();
+        fs::set_permissions(root.join("payload"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Fails when file exceeds custom byte cap; succeeds when within cap.
+        let over_err = read_confined_file_checked_bounded(&root, rel, false, false, 64 * 1024)
+            .expect_err("payload larger than custom bound must fail");
+        assert!(format!("{over_err:#}").contains("exceeds"));
+
+        let read_back = read_confined_file_checked_bounded(&root, rel, false, false, 256 * 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(read_back, data);
+
+        // Streaming bounded SHA-256 enforces cap and matches exact digest.
+        assert!(sha256_confined_file_checked_bounded(&root, rel, false, 64 * 1024).is_err());
+        let got_sha = sha256_confined_file_checked_bounded(&root, rel, false, 256 * 1024).unwrap();
+        let expected_sha = hex::encode(Sha256::digest(&data));
+        assert_eq!(got_sha, expected_sha);
+
+        // acquire_shared_dir times out when an exclusive flock is held and succeeds after release.
+        let lock_dir = root.join("repo-dir");
+        fs::create_dir_all(&lock_dir).unwrap();
+        let fd = openat(
+            CWD,
+            &lock_dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let ex_file = File::from(fd);
+        flock(&ex_file, FlockOperation::NonBlockingLockExclusive).unwrap();
+        let err = BoundedFlock::acquire_shared_dir(&lock_dir, Duration::from_millis(80))
+            .err()
+            .expect("shared dir flock must time out while LOCK_EX is held");
+        assert!(matches!(err, LockError::Timeout { .. }));
+
+        drop(ex_file);
+        let _sh = BoundedFlock::acquire_shared_dir(&lock_dir, Duration::from_millis(200))
+            .expect("shared dir flock must succeed after LOCK_EX release");
 
         let _ = fs::remove_dir_all(&root);
     }

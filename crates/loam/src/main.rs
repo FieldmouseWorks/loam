@@ -39,7 +39,7 @@ fn main() -> ExitCode {
 
 pub(crate) fn print_usage() {
     eprintln!(
-        "usage:\n  loam check <manifest.toml> [--json]\n  loam plan <manifest.toml> [--against <seed.json> --pubkey <ed25519.pub> [--candidate-seed <new-seed.json> [--candidate-attestation <build-attestation.json>]]] [--against-manifest <old.toml>] [--lock <seed.lock>] [--workspace <dir>] [--json]\n  loam build <manifest.toml> --lock <seed.lock> --locked [--boot-identity <boot-identity.json>] [--out <dir>] [--against <seed.json> --pubkey <ed25519.pub>] [--against-manifest <old.toml>] [--scratch <dir>] [--json]\n  loam install <manifest.toml> --disk-config <disk.toml> --lock <seed.lock> --disk-a <raw-a> --disk-b <raw-b> --out-dir <dir> [--disk-size-mib <N>] [--wipe] [--scratch <dir>] [--json]\n  loam fetch-lock <lock.toml> [--cache <dir>] [--json]\n  loam test [manifest.toml] --tier compiler|userspace|spike0|boot|m2-boot|m2|m3-smoke|all [--disk-config <disk.toml>] [--lock <lock.toml>] [--manifest <host.toml>] [--scratch <dir>] [--json]"
+        "usage:\n  loam check <manifest.toml> [--json]\n  loam plan <manifest.toml> [--against <seed.json> --pubkey <ed25519.pub> [--candidate-seed <new-seed.json> [--candidate-attestation <build-attestation.json>]]] [--against-manifest <old.toml>] [--lock <seed.lock>] [--workspace <dir>] [--json]\n  loam build <manifest.toml> --lock <seed.lock> --locked [--out <dir>] [--against <seed.json> --pubkey <ed25519.pub>] [--against-manifest <old.toml>] [--scratch <dir>] [--json]\n  loam build <manifest.toml> --lock <seed.lock> --locked --boot-identity <boot-identity.json> --out <dir> [--scratch <dir>] [--json]\n  loam install <manifest.toml> --disk-config <disk.toml> --lock <seed.lock> --disk-a <raw-a> --disk-b <raw-b> --out-dir <dir> [--disk-size-mib <N>] [--wipe] [--scratch <dir>] [--json]\n  loam fetch-lock <lock.toml> [--cache <dir>] [--json]\n  loam test [manifest.toml] --tier compiler|userspace|spike0|boot|m2-boot|m2|m3-smoke|all [--disk-config <disk.toml>] [--lock <lock.toml>] [--manifest <host.toml>] [--scratch <dir>] [--json]"
     );
 }
 
@@ -170,6 +170,14 @@ fn parse_build_args(args: &[String]) -> Result<ParsedBuildArgs, ExitCode> {
     };
     if !locked {
         eprintln!("--locked is required for offline reproducible `loam build`");
+        return Err(ExitCode::from(2));
+    }
+    if boot_identity.is_some()
+        && (against_seed.is_some() || against_pubkey.is_some() || against_manifest.is_some())
+    {
+        eprintln!(
+            "--against, --pubkey, and --against-manifest cannot be combined with --boot-identity (run `loam plan` to classify transitions against a baseline)"
+        );
         return Err(ExitCode::from(2));
     }
 
@@ -738,5 +746,52 @@ pub(crate) fn emit_error(json_mode: bool, code: &str, message: &str) {
         println!("{out}");
     } else {
         eprintln!("error[{code}]: {safe_msg}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_build_args_rejects_against_flags_with_boot_identity() {
+        for extra in [
+            vec!["--against", "/tmp/old-seed.json"],
+            vec!["--pubkey", "/tmp/pub.ed25519"],
+            vec!["--against-manifest", "/tmp/old.toml"],
+        ] {
+            let mut argv: Vec<String> = vec![
+                "fixtures/m1-host.toml",
+                "--lock",
+                "fixtures/seed.lock",
+                "--locked",
+                "--boot-identity",
+                "/tmp/boot-identity.json",
+                "--out",
+                "/tmp/out",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect();
+            argv.extend(extra.into_iter().map(String::from));
+            assert_eq!(parse_build_args(&argv).err(), Some(ExitCode::from(2)));
+        }
+
+        // Valid `--boot-identity` without baseline flags parses cleanly.
+        let valid: Vec<String> = vec![
+            "fixtures/m1-host.toml",
+            "--lock",
+            "fixtures/seed.lock",
+            "--locked",
+            "--boot-identity",
+            "/tmp/boot-identity.json",
+            "--out",
+            "/tmp/out",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed = parse_build_args(&valid).expect("valid boot-identity args");
+        assert!(parsed.boot_identity.is_some());
     }
 }

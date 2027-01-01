@@ -141,6 +141,7 @@ const GRUB_AND_ZFS_DATA_DIRS: &[&str] = &[
 /// returns their exact SHA-256 digests and `zfs-features.json`.
 pub(crate) fn handle_pack_boot_closures(
     repo: &Repository<Sha256HashValue>,
+    in_dir: &Path,
     base_erofs_verity_digest: &str,
     expected_kernel_release: &str,
     include_rescue_9p: bool,
@@ -150,8 +151,29 @@ pub(crate) fn handle_pack_boot_closures(
         out_dir.is_dir(),
         "output 9p share {OUT_MNT} is not mounted; start warm appliance with out_dir"
     );
+    let staged_init_src = in_dir.join("guest-bins/loam-init");
+    let staged_agent_src = in_dir.join("guest-bins/loam-agent");
+    ensure!(
+        staged_init_src.is_file() && staged_agent_src.is_file(),
+        "missing staged guest overlay binaries in {}/guest-bins/{{loam-init,loam-agent}}",
+        in_dir.display()
+    );
 
     let result = with_mounted_base_chroot(repo, base_erofs_verity_digest, |chroot_root| {
+        let overlay_dir = chroot_root.join("run/loam-pack-overlay");
+        fs::create_dir_all(&overlay_dir)?;
+        for (src, name) in [
+            (&staged_init_src, "loam-init"),
+            (&staged_agent_src, "loam-agent"),
+        ] {
+            let dst = overlay_dir.join(name);
+            fs::copy(src, &dst)
+                .with_context(|| format!("staging overlay ELF {} into chroot", src.display()))?;
+            fs::set_permissions(&dst, fs::Permissions::from_mode(0o755))?;
+        }
+        let overlay_init = "/run/loam-pack-overlay/loam-init";
+        let overlay_agent = "/run/loam-pack-overlay/loam-agent";
+
         let vmlinuz_path = chroot_root
             .join("usr/lib/modules")
             .join(expected_kernel_release)
@@ -165,11 +187,12 @@ pub(crate) fn handle_pack_boot_closures(
         let zfs_features_bytes = fs::read(&zfs_features_path)
             .with_context(|| format!("reading {}", zfs_features_path.display()))?;
 
-        // 1. Production initrd base closure.
+        // 1. Production initrd base closure (includes exact loam-init ELF DT_NEEDED closure).
         let (prod_cpio, prod_mods, prod_bins) = pack_profile_closure(
             chroot_root,
             expected_kernel_release,
             PRODUCTION_EXECUTABLES,
+            &[overlay_init],
             PRODUCTION_ROOT_MODULES,
             &[],
             &[],
@@ -179,7 +202,7 @@ pub(crate) fn handle_pack_boot_closures(
         fs::write(out_dir.join("production-closure.cpio"), &prod_cpio)
             .context("writing production-closure.cpio")?;
 
-        // 2. Independent Rescue initrd base closure.
+        // 2. Independent Rescue initrd base closure (includes exact loam-init ELF DT_NEEDED closure).
         let mut rescue_mods_req: Vec<&str> = PRODUCTION_ROOT_MODULES.to_vec();
         if include_rescue_9p {
             rescue_mods_req.extend(["9p", "9pnet_virtio"]);
@@ -188,6 +211,7 @@ pub(crate) fn handle_pack_boot_closures(
             chroot_root,
             expected_kernel_release,
             RESCUE_EXECUTABLES,
+            &[overlay_init],
             &rescue_mods_req,
             GRUB_AND_ZFS_DATA_DIRS,
             &[&format!("usr/{ZFS_FEATURES_USR_REL}")],
@@ -197,13 +221,14 @@ pub(crate) fn handle_pack_boot_closures(
         fs::write(out_dir.join("rescue-closure.cpio"), &rescue_cpio)
             .context("writing rescue-closure.cpio")?;
 
-        // 3. Disposable Installer initrd base closure.
+        // 3. Disposable Installer initrd base closure (includes exact loam-init + loam-agent closures).
         let mut installer_exes: Vec<&str> = RESCUE_EXECUTABLES.to_vec();
         installer_exes.extend(INSTALLER_EXTRA_EXECUTABLES);
         let (inst_cpio, inst_mods, inst_bins) = pack_profile_closure(
             chroot_root,
             expected_kernel_release,
             &installer_exes,
+            &[overlay_init, overlay_agent],
             INSTALLER_ROOT_MODULES,
             GRUB_AND_ZFS_DATA_DIRS,
             &[&format!("usr/{ZFS_FEATURES_USR_REL}")],
@@ -230,11 +255,15 @@ pub(crate) fn handle_pack_boot_closures(
     Ok(result)
 }
 
-/// Proves all three build-time per-image closure negatives fail closed
-/// (`M3_SPEC.md` §5.3 & `M3-E1(a)`):
-/// 1. Missing ELF shared library (synthetic root with `/usr/bin/zpool` lacking `libzfs`),
-/// 2. Missing kernel module dependency in `modules.dep`,
-/// 3. Missing GRUB platform directory / OpenZFS compatibility profile.
+/// Proves all three build-time per-image closure negatives fail closed with
+/// exact dependency-isolated diagnostics (`M3_SPEC.md` §5.3 & `M3-E1(a)`):
+/// 1. Isolated missing ELF shared library (`libzfs.so*` omitted while every
+///    other `zpool` library is present),
+/// 2. Isolated missing kernel module dependency (root `extra/zfs.ko.zst`
+///    present on disk; both missing `modules.dep` entry AND missing dependency
+///    `.ko.zst` file checked),
+/// 3. Isolated missing GRUB platform directory (`usr/lib/grub/x86_64-efi`) AND
+///    isolated missing OpenZFS compatibility dir (`usr/share/zfs/compatibility.d`).
 pub(crate) fn handle_check_closure_negatives(
     repo: &Repository<Sha256HashValue>,
     base_erofs_verity_digest: &str,
@@ -243,54 +272,78 @@ pub(crate) fn handle_check_closure_negatives(
     with_mounted_base_chroot(repo, base_erofs_verity_digest, |chroot_root| {
         let mut details = Vec::new();
 
-        // Negative 1: Missing ELF shared library inside an isolated staging chroot
-        // that has ld-linux, libc, ldd, bash, and zpool — but intentionally omits libzfs.
+        // Negative 1: Isolated missing ELF shared library (all bash + zpool deps
+        // present EXCEPT libzfs.so*).
         let neg1_root = PathBuf::from("/tmp/loam-closure-neg1");
         let _ = fs::remove_dir_all(&neg1_root);
         prepare_minimal_elf_negative_chroot(chroot_root, &neg1_root)?;
         let mut cpio_neg1 = CpioBuilder::default();
-        let neg1_err = collect_elf_closure(&neg1_root, &["/usr/bin/zpool"], &mut cpio_neg1)
+        let neg1_err = collect_elf_closure(&neg1_root, &["/usr/bin/zpool"], &[], &mut cpio_neg1)
             .expect_err("missing libzfs shared library must fail ELF closure verification");
-        let missing_elf_lib_rejected = neg1_err.to_string().contains("not found")
-            || neg1_err.to_string().contains("ldd failed");
-        details.push(format!("neg1_elf: {neg1_err:#}"));
+        let neg1_text = format!("{neg1_err:#}");
+        let missing_elf_lib_rejected =
+            neg1_text.contains("libzfs.so") && neg1_text.contains("not found");
+        details.push(format!("neg1_elf: {neg1_text}"));
         let _ = fs::remove_dir_all(&neg1_root);
 
-        // Negative 2: Missing kernel module dependency in modules.dep.
+        // Negative 2a & 2b: Root module `extra/zfs.ko.zst` IS present on disk;
+        // ONLY its declared dependency `extra/missing_dep.ko.zst` is absent.
         let neg2_root = PathBuf::from("/tmp/loam-closure-neg2");
         let _ = fs::remove_dir_all(&neg2_root);
         let mod_dir = neg2_root
             .join("usr/lib/modules")
             .join(expected_kernel_release);
-        fs::create_dir_all(&mod_dir)?;
+        fs::create_dir_all(mod_dir.join("extra"))?;
+        fs::write(mod_dir.join("extra/zfs.ko.zst"), b"stub-root-module")?;
         fs::write(
             mod_dir.join("modules.dep"),
             "extra/zfs.ko.zst: extra/missing_dep.ko.zst\n",
         )?;
         fs::write(mod_dir.join("modules.builtin"), "")?;
-        let mut cpio_neg2 = CpioBuilder::default();
-        let neg2_err = collect_kernel_modules(
+        let mut cpio_neg2a = CpioBuilder::default();
+        let neg2a_err = collect_kernel_modules(
             &neg2_root,
             expected_kernel_release,
             &["zfs"],
-            &mut cpio_neg2,
+            &mut cpio_neg2a,
         )
-        .expect_err("missing kernel module dependency must fail module closure");
-        let missing_module_dep_rejected = !neg2_err.to_string().is_empty();
-        details.push(format!("neg2_mod: {neg2_err:#}"));
+        .expect_err("missing dependency entry in modules.dep must fail module closure");
+        let neg2a_text = format!("{neg2a_err:#}");
+        let neg2a_ok = neg2a_text.contains("extra/missing_dep.ko.zst")
+            && neg2a_text.contains("missing from modules.dep");
+
+        fs::write(
+            mod_dir.join("modules.dep"),
+            "extra/zfs.ko.zst: extra/missing_dep.ko.zst\nextra/missing_dep.ko.zst:\n",
+        )?;
+        let mut cpio_neg2b = CpioBuilder::default();
+        let neg2b_err = collect_kernel_modules(
+            &neg2_root,
+            expected_kernel_release,
+            &["zfs"],
+            &mut cpio_neg2b,
+        )
+        .expect_err("missing dependency .ko.zst file must fail module closure");
+        let neg2b_text = format!("{neg2b_err:#}");
+        let neg2b_ok = neg2b_text.contains("missing resolved kernel module")
+            && neg2b_text.contains("extra/missing_dep.ko.zst");
+        let missing_module_dep_rejected = neg2a_ok && neg2b_ok;
+        details.push(format!("neg2a_mod_dep: {neg2a_text}"));
+        details.push(format!("neg2b_mod_file: {neg2b_text}"));
         let _ = fs::remove_dir_all(&neg2_root);
 
-        // Negative 3: Missing GRUB platform directory / OpenZFS compatibility.d.
-        let neg3_root = PathBuf::from("/tmp/loam-closure-neg3");
-        let _ = fs::remove_dir_all(&neg3_root);
-        fs::create_dir_all(neg3_root.join("usr/lib/grub/i386-pc"))?;
-        fs::write(neg3_root.join("usr/lib/grub/i386-pc/boot.img"), b"stub")?;
-        let mut cpio_neg3 = CpioBuilder::default();
-        let neg3_err = collect_data_dirs(&neg3_root, GRUB_AND_ZFS_DATA_DIRS, &mut cpio_neg3)
-            .expect_err("missing x86_64-efi / compatibility.d must fail data closure");
-        let missing_data_asset_rejected = !neg3_err.to_string().is_empty();
-        details.push(format!("neg3_data: {neg3_err:#}"));
-        let _ = fs::remove_dir_all(&neg3_root);
+        // Negative 3a & 3b: Populate every required data dir EXCEPT one at a time.
+        let neg3a_ok = check_isolated_missing_data_dir(
+            Path::new("/tmp/loam-closure-neg3a"),
+            "usr/share/zfs/compatibility.d",
+            &mut details,
+        )?;
+        let neg3b_ok = check_isolated_missing_data_dir(
+            Path::new("/tmp/loam-closure-neg3b"),
+            "usr/lib/grub/x86_64-efi",
+            &mut details,
+        )?;
+        let missing_data_asset_rejected = neg3a_ok && neg3b_ok;
 
         ensure!(
             missing_elf_lib_rejected && missing_module_dep_rejected && missing_data_asset_rejected,
@@ -305,6 +358,30 @@ pub(crate) fn handle_check_closure_negatives(
     })
 }
 
+fn check_isolated_missing_data_dir(
+    root: &Path,
+    omitted_dir: &str,
+    details: &mut Vec<String>,
+) -> Result<bool> {
+    let _ = fs::remove_dir_all(root);
+    for dir in GRUB_AND_ZFS_DATA_DIRS {
+        if *dir == omitted_dir {
+            continue;
+        }
+        let full = root.join(dir);
+        fs::create_dir_all(&full)?;
+        fs::write(full.join("stub-asset"), b"stub")?;
+    }
+    let mut cpio = CpioBuilder::default();
+    let err = collect_data_dirs(root, GRUB_AND_ZFS_DATA_DIRS, &mut cpio)
+        .expect_err("omitted required data directory must fail data closure");
+    let text = format!("{err:#}");
+    let matched = text.contains(omitted_dir) && text.contains("missing from base");
+    details.push(format!("neg3_data({omitted_dir}): {text}"));
+    let _ = fs::remove_dir_all(root);
+    Ok(matched)
+}
+
 fn prepare_minimal_elf_negative_chroot(base_chroot: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst.join("usr/bin"))?;
     fs::create_dir_all(dst.join("usr/lib"))?;
@@ -312,7 +389,7 @@ fn prepare_minimal_elf_negative_chroot(base_chroot: &Path, dst: &Path) -> Result
     std::os::unix::fs::symlink("usr/lib", dst.join("lib"))?;
     std::os::unix::fs::symlink("usr/lib", dst.join("lib64"))?;
     std::os::unix::fs::symlink("lib", dst.join("usr/lib64"))?;
-    // Copy ldd, bash + bash's deps, and zpool — intentionally omitting libzfs*.
+    // Copy ldd, bash, zpool, and EVERY library of bash + zpool EXCEPT libzfs.so*.
     for rel in [
         "usr/bin/ldd",
         "usr/bin/bash",
@@ -322,15 +399,18 @@ fn prepare_minimal_elf_negative_chroot(base_chroot: &Path, dst: &Path) -> Result
     ] {
         copy_with_symlinks(base_chroot, dst, rel)?;
     }
-    let out = Command::new("/usr/bin/chroot")
-        .arg(base_chroot)
-        .args(["/usr/bin/ldd", "/usr/bin/bash"])
-        .output()
-        .context("running ldd on bash for negative chroot")?;
-    for lib in parse_ldd_resolved_paths(&String::from_utf8_lossy(&out.stdout))? {
-        let rel = normalize_usr_lib_rel(&lib)?;
-        if !rel.contains("zfs") {
-            copy_with_symlinks(base_chroot, dst, &rel)?;
+    for exe in ["/usr/bin/bash", "/usr/bin/zpool"] {
+        let out = Command::new("/usr/bin/chroot")
+            .arg(base_chroot)
+            .args(["/usr/bin/ldd", exe])
+            .output()
+            .with_context(|| format!("running ldd on {exe} for negative chroot"))?;
+        for lib in parse_ldd_resolved_paths(&String::from_utf8_lossy(&out.stdout))? {
+            let rel = normalize_usr_lib_rel(&lib)?;
+            let fname = rel.rsplit('/').next().unwrap_or(&rel);
+            if !fname.starts_with("libzfs.so") {
+                copy_with_symlinks(base_chroot, dst, &rel)?;
+            }
         }
     }
     Ok(())
@@ -408,6 +488,7 @@ fn pack_profile_closure(
     chroot_root: &Path,
     expected_kernel_release: &str,
     executables: &[&str],
+    overlay_elfs: &[&str],
     root_modules: &[&str],
     data_dirs: &[&str],
     extra_files: &[&str],
@@ -438,18 +519,7 @@ fn pack_profile_closure(
         b"passwd: files\ngroup: files\n".to_vec(),
     )?;
 
-    // Always pack the core FHS runtime libraries needed by host-built `loam-init`
-    // and `loam-agent` binaries overlaid on top of this base closure.
-    for core_lib in [
-        "usr/lib/ld-linux-x86-64.so.2",
-        "usr/lib/libc.so.6",
-        "usr/lib/libgcc_s.so.1",
-        "usr/lib/libm.so.6",
-    ] {
-        pack_path_with_symlinks(chroot_root, core_lib, &mut cpio)?;
-    }
-
-    let elf_count = collect_elf_closure(chroot_root, executables, &mut cpio)?;
+    let elf_count = collect_elf_closure(chroot_root, executables, overlay_elfs, &mut cpio)?;
     let mod_count = collect_kernel_modules(
         chroot_root,
         expected_kernel_release,
@@ -472,14 +542,11 @@ fn pack_profile_closure(
 fn collect_elf_closure(
     chroot_root: &Path,
     executables: &[&str],
+    overlay_elfs: &[&str],
     cpio: &mut CpioBuilder,
 ) -> Result<usize> {
     let mut elf_checked = 0usize;
     let mut packed_libs = BTreeSet::new();
-
-    // Always pack the dynamic loader itself.
-    pack_path_with_symlinks(chroot_root, "usr/lib/ld-linux-x86-64.so.2", cpio)?;
-    packed_libs.insert("/usr/lib/ld-linux-x86-64.so.2".to_string());
 
     for exe in executables {
         let rel = exe.trim_start_matches('/');
@@ -492,29 +559,52 @@ fn collect_elf_closure(
             continue;
         }
         let guest_exe = format!("/{real_rel}");
-        let out = Command::new("/usr/bin/chroot")
-            .arg(chroot_root)
-            .args(["/usr/bin/ldd", &guest_exe])
-            .output()
-            .with_context(|| format!("running chroot ldd on {guest_exe}"))?;
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
+        pack_elf_ldd_dependencies(chroot_root, &guest_exe, &mut packed_libs, cpio)?;
+        elf_checked += 1;
+    }
+
+    for overlay_exe in overlay_elfs {
+        let rel = overlay_exe.trim_start_matches('/');
+        let full_path = chroot_root.join(rel);
+        let head = fs::read(&full_path)
+            .with_context(|| format!("reading staged overlay ELF '{}'", full_path.display()))?;
         ensure!(
-            out.status.success() && !stdout.contains("not found") && !stderr.contains("not found"),
-            "ldd failed for {guest_exe} ({}):\nstdout: {stdout}\nstderr: {stderr}",
-            out.status
+            head.len() >= 4 && &head[0..4] == b"\x7fELF",
+            "staged overlay binary '{overlay_exe}' is not a valid ELF executable"
         );
-        for lib in parse_ldd_resolved_paths(&stdout)? {
-            let normalized_rel = normalize_usr_lib_rel(&lib).with_context(|| {
-                format!("ldd for {guest_exe} resolved library outside /usr/lib/: '{lib}'")
-            })?;
-            if packed_libs.insert(normalized_rel.clone()) {
-                pack_path_with_symlinks(chroot_root, &normalized_rel, cpio)?;
-            }
-        }
+        pack_elf_ldd_dependencies(chroot_root, overlay_exe, &mut packed_libs, cpio)?;
         elf_checked += 1;
     }
     Ok(elf_checked)
+}
+
+fn pack_elf_ldd_dependencies(
+    chroot_root: &Path,
+    guest_exe: &str,
+    packed_libs: &mut BTreeSet<String>,
+    cpio: &mut CpioBuilder,
+) -> Result<()> {
+    let out = Command::new("/usr/bin/chroot")
+        .arg(chroot_root)
+        .args(["/usr/bin/ldd", guest_exe])
+        .output()
+        .with_context(|| format!("running chroot ldd on {guest_exe}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure!(
+        out.status.success() && !stdout.contains("not found") && !stderr.contains("not found"),
+        "ldd failed for {guest_exe} ({}):\nstdout: {stdout}\nstderr: {stderr}",
+        out.status
+    );
+    for lib in parse_ldd_resolved_paths(&stdout)? {
+        let normalized_rel = normalize_usr_lib_rel(&lib).with_context(|| {
+            format!("ldd for {guest_exe} resolved library outside /usr/lib/: '{lib}'")
+        })?;
+        if packed_libs.insert(normalized_rel.clone()) {
+            pack_path_with_symlinks(chroot_root, &normalized_rel, cpio)?;
+        }
+    }
+    Ok(())
 }
 
 fn normalize_usr_lib_rel(lib_abs_path: &str) -> Result<String> {

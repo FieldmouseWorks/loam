@@ -7,6 +7,7 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+composefs.workspace = true
 loam-core.workspace = true
 rustix.workspace = true
 serde.workspace = true

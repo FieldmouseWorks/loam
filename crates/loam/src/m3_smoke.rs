@@ -301,8 +301,23 @@ fn evaluate_cold_boot_case(
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let arc_max = rep.get("zfs_arc_max").and_then(|v| v.as_u64()).unwrap_or(0);
+    let store_rw_stat = rep
+        .get("store_rw_stat")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     let vanish = rep.get("should_vanish_present").and_then(|v| v.as_bool());
     let persist = rep.get("persist_probe_present").and_then(|v| v.as_bool());
+    let repair_ok = rep.pointer("/repair_esp/ok").and_then(|v| v.as_bool()) == Some(true);
+    let repair_esp_count = rep
+        .pointer("/repair_esp/synced_esps")
+        .and_then(|v| v.as_array())
+        .map(Vec::len)
+        .unwrap_or(0);
+    let status_ok = rep.pointer("/boot_status/ok").and_then(|v| v.as_bool()) == Some(true);
+    let status_errors_empty = rep
+        .pointer("/boot_status/errors")
+        .and_then(|v| v.as_array())
+        .is_some_and(Vec::is_empty);
     let wdt_active = rep
         .pointer("/boot_status/watchdog_active")
         .and_then(|v| v.as_bool());
@@ -314,13 +329,24 @@ fn evaluate_cold_boot_case(
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let probe_ok = !probe_msg.is_empty();
+    let clean_vm_exit = !run.timed_out
+        && run.exit_code == Some(0)
+        && run.qmp_connected
+        && run.qmp_guest_poweroff
+        && !run.qmp_guest_reset;
 
-    let passed = ok
+    let passed = clean_vm_exit
+        && ok
         && fw == expected_firmware
         && health == "ONLINE"
         && arc_max == expected_arc_max
+        && store_rw_stat == "0:0:700"
         && vanish == Some(expected_should_vanish)
         && persist == Some(expected_persist_probe)
+        && repair_ok
+        && repair_esp_count == 2
+        && status_ok
+        && status_errors_empty
         && wdt_active == Some(true)
         && esp_divergent == Some(false)
         && probe_ok;
@@ -329,7 +355,12 @@ fn evaluate_cold_boot_case(
         name: name.into(),
         passed,
         detail: format!(
-            "ok={ok} fw={fw} pool={health} arc_max={arc_max} vanish={vanish:?} persist={persist:?} wdt={wdt_active:?} esp_div={esp_divergent:?} probe_msg={probe_msg:?} err={:?}",
+            "ok={ok} clean_exit={clean_vm_exit}(to={} rc={:?} qmp={} pwr={} rst={}) fw={fw} pool={health} arc_max={arc_max} store_rw={store_rw_stat} repair={repair_ok}({repair_esp_count}) status={status_ok} vanish={vanish:?} persist={persist:?} wdt={wdt_active:?} esp_div={esp_divergent:?} probe_msg={probe_msg:?} err={:?}",
+            run.timed_out,
+            run.exit_code,
+            run.qmp_connected,
+            run.qmp_guest_poweroff,
+            run.qmp_guest_reset,
             rep.get("error")
         ),
         elapsed_ms: run.elapsed_ms,
@@ -370,13 +401,23 @@ fn evaluate_rescue_case(
     let i9 = rep.get("i9_verified").and_then(|v| v.as_bool()) == Some(true);
     let store = rep.get("seed_store_mounted").and_then(|v| v.as_bool()) == Some(false);
     let erofs = rep.get("erofs_mounted").and_then(|v| v.as_bool()) == Some(false);
-    let passed = ok && guid == expected_pool_guid && i9 && store && erofs;
+    let clean_vm_exit = !run.timed_out
+        && run.exit_code == Some(0)
+        && run.qmp_connected
+        && run.qmp_guest_poweroff
+        && !run.qmp_guest_reset;
+    let passed = clean_vm_exit && ok && guid == expected_pool_guid && i9 && store && erofs;
 
     M3SmokeCase {
         name: "independent_rescue_boot".into(),
         passed,
         detail: format!(
-            "ok={ok} guid={guid} i9={i9} store_mounted={} erofs_mounted={} err={:?}",
+            "ok={ok} clean_exit={clean_vm_exit}(to={} rc={:?} qmp={} pwr={} rst={}) guid={guid} i9={i9} store_mounted={} erofs_mounted={} err={:?}",
+            run.timed_out,
+            run.exit_code,
+            run.qmp_connected,
+            run.qmp_guest_poweroff,
+            run.qmp_guest_reset,
             !store,
             !erofs,
             rep.get("error")

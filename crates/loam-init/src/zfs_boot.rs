@@ -18,7 +18,7 @@ use loam_core::disk::{BootIdentity, DiskLayout, StoreBackend, host_id_to_le_byte
 use loam_core::durable::{monotonic_now_ns, read_confined_root_owned_file_under};
 use loam_core::manifests::{BootSelection, render_trial_deadline_dropin};
 use loam_core::seed::sha256_hex;
-use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
+use rustix::fs::{CWD, FileType, Mode, OFlags, fchmod, fstat, openat};
 use rustix::mount::{MountFlags, UnmountFlags, mount, mount_remount, unmount};
 
 use crate::boot_mode::{
@@ -289,16 +289,21 @@ fn import_rpool_and_mount_root(
         .map_err(|e| InitFailure::simple("write_hostid", "io_error", None, format!("{e}")))?;
 
     let import_dir = Path::new("/run/loam/import-devs");
-    let bf00_devs =
-        discover_and_stage_bf00_members(boot_identity.zfs_part_num, import_dir, DISCOVERY_TIMEOUT)
-            .map_err(|e| {
-                InitFailure::simple(
-                    "discover_zfs",
-                    "zfs_discovery_error",
-                    None,
-                    format!("{e:#}"),
-                )
-            })?;
+    let expected_members = boot_identity.initial_member_serials.len().max(1);
+    let bf00_devs = discover_and_stage_bf00_members(
+        boot_identity.zfs_part_num,
+        expected_members,
+        import_dir,
+        DISCOVERY_TIMEOUT,
+    )
+    .map_err(|e| {
+        InitFailure::simple(
+            "discover_zfs",
+            "zfs_discovery_error",
+            None,
+            format!("{e:#}"),
+        )
+    })?;
     if bf00_devs.is_empty() {
         return Err(InitFailure::simple(
             "discover_zfs",
@@ -311,6 +316,7 @@ fn import_rpool_and_mount_root(
     import_and_verify_pool_by_guid(
         &boot_identity.pool_name,
         &boot_identity.pool_guid,
+        boot_identity.zfs_part_num,
         import_dir,
         DISCOVERY_TIMEOUT,
     )
@@ -343,6 +349,12 @@ fn import_rpool_and_mount_root(
     .map_err(|e| InitFailure::simple("mount_persist", "mount_error", None, format!("{e:#}")))
 }
 
+fn compute_trial_deadline(now_ns: u64, settle_secs: u32) -> (u64, u64) {
+    let deadline_ns = now_ns.saturating_add(u64::from(settle_secs).saturating_mul(1_000_000_000));
+    let deadline_secs = deadline_ns.div_ceil(1_000_000_000);
+    (deadline_ns, deadline_secs)
+}
+
 fn build_m3_boot_extras(
     selection: BootSelection,
     boot_identity: &BootIdentity,
@@ -354,9 +366,9 @@ fn build_m3_boot_extras(
             let now_ns = monotonic_now_ns().map_err(|e| {
                 InitFailure::simple("trial_clock", "clock_error", None, format!("{e:#}"))
             })?;
-            let settle_secs = u64::from(boot_identity.watchdog.trial_settle_secs);
-            let deadline_ns = now_ns.saturating_add(settle_secs.saturating_mul(1_000_000_000));
-            let text = render_trial_deadline_dropin(settle_secs);
+            let (deadline_ns, deadline_secs) =
+                compute_trial_deadline(now_ns, boot_identity.watchdog.trial_settle_secs);
+            let text = render_trial_deadline_dropin(deadline_secs);
             let sha = sha256_hex(text.as_bytes());
             (Some(now_ns), Some(deadline_ns), Some(text), Some(sha))
         } else {
@@ -515,7 +527,8 @@ fn mount_zfs_store_and_products(
 
     fs::create_dir_all(STORE_RW_MNT)
         .map_err(|e| InitFailure::simple("mount_store_rw", "io_error", None, format!("{e}")))?;
-    let _ = fs::set_permissions(STORE_RW_MNT, fs::Permissions::from_mode(0o700));
+    fs::set_permissions(STORE_RW_MNT, fs::Permissions::from_mode(0o700))
+        .map_err(|e| InitFailure::simple("mount_store_rw", "chmod_error", None, format!("{e}")))?;
     mount(
         store_dev.as_path(),
         STORE_RW_MNT,
@@ -524,6 +537,9 @@ fn mount_zfs_store_and_products(
         Some(c"errors=remount-ro"),
     )
     .map_err(|e| InitFailure::simple("mount_store_rw", "mount_error", None, format!("{e:#}")))?;
+    enforce_mounted_store_root_0700(Path::new(STORE_RW_MNT)).map_err(|e| {
+        InitFailure::simple("mount_store_rw", "store_perm_error", None, format!("{e:#}"))
+    })?;
 
     fs::create_dir_all(STORE_RO_MNT)
         .map_err(|e| InitFailure::simple("mount_store_ro", "io_error", None, format!("{e}")))?;
@@ -760,6 +776,41 @@ fn verify_root_owned_dir_mode(dir: &Path, expected_mode: u32) -> Result<()> {
     Ok(())
 }
 
+fn enforce_mounted_store_root_0700(dir: &Path) -> Result<()> {
+    let fd = openat(
+        CWD,
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("opening mounted store root '{}'", dir.display()))?;
+    let st_before = fstat(fd.as_fd())?;
+    ensure!(
+        FileType::from_raw_mode(st_before.st_mode) == FileType::Directory
+            && st_before.st_uid == 0
+            && st_before.st_gid == 0,
+        "mounted store root '{}' must be a root-owned directory (uid={}, gid={})",
+        dir.display(),
+        st_before.st_uid,
+        st_before.st_gid
+    );
+    fchmod(fd.as_fd(), Mode::from_raw_mode(0o700))
+        .with_context(|| format!("fchmod 0700 on mounted store root '{}'", dir.display()))?;
+    let st_after = fstat(fd.as_fd())?;
+    ensure!(
+        FileType::from_raw_mode(st_after.st_mode) == FileType::Directory
+            && st_after.st_uid == 0
+            && st_after.st_gid == 0
+            && (st_after.st_mode & 0o7777) == 0o700,
+        "mounted store root '{}' failed 0700 verification (uid={}, gid={}, mode=0{:o})",
+        dir.display(),
+        st_after.st_uid,
+        st_after.st_gid,
+        st_after.st_mode & 0o7777
+    );
+    Ok(())
+}
+
 fn read_confined_strict_mode(root: &Path, rel: &Path, expected_mode: u32) -> Result<Vec<u8>> {
     let bytes = read_confined_root_owned_file_under(root, rel)?;
     let meta = fs::symlink_metadata(root.join(rel))?;
@@ -771,4 +822,24 @@ fn read_confined_strict_mode(root: &Path, rel: &Path, expected_mode: u32) -> Res
         expected_mode
     );
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trial_deadline_dropin_uses_absolute_on_boot_sec_from_consumption_timestamp() {
+        let now_ns = 12_000_000_001u64; // 12s + 1ns since kernel boot
+        let (deadline_ns, deadline_secs) = compute_trial_deadline(now_ns, 30);
+        assert_eq!(deadline_ns, 42_000_000_001);
+        assert_eq!(deadline_secs, 43);
+        let dropin = render_trial_deadline_dropin(deadline_secs);
+        assert_eq!(dropin, "[Timer]\nOnBootSec=\nOnBootSec=43s\n");
+
+        // Exact integer second boundary must not over-round.
+        let (exact_ns, exact_secs) = compute_trial_deadline(12_000_000_000, 30);
+        assert_eq!(exact_ns, 42_000_000_000);
+        assert_eq!(exact_secs, 42);
+    }
 }

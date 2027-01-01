@@ -7,7 +7,9 @@ use std::fs;
 use std::os::fd::AsFd;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use composefs::fsverity::{FsVerityHashValue, Sha256HashValue};
@@ -36,8 +38,8 @@ use rustix::io::Errno;
 
 use crate::error::{SwitchError, SwitchResult};
 use crate::state::{
-    BOOT_VERIFY_RESULT_FILE, GENERATIONS_DIR, MOUNTS_REGISTRY_FILE, RUN_LOAM_DIR, STAGE_LOCK_FILE,
-    TRUST_DIR,
+    BOOT_VERIFY_RESULT_FILE, GENERATIONS_DIR, GcRootPinGuard, MOUNTS_REGISTRY_FILE, RUN_LOAM_DIR,
+    STAGE_LOCK_FILE, TRUST_DIR,
 };
 use crate::verify_recovery::run_stage_a_preflight;
 
@@ -187,6 +189,7 @@ pub fn verify_confirmed_boot_gate(anchor: &TrustedAnchor) -> SwitchResult<()> {
 /// 3. Authenticates `state.digest` for running, candidate, and all retained slots.
 /// 4. Publishes immutable `/run/loam/generations/<cand_seed_sha256>/`.
 /// 5. Runs Stage A private candidate preflight (`render_resolved_units` + temp write).
+#[allow(clippy::too_many_arguments)]
 pub fn stage_candidate_lock_free(
     anchor: &TrustedAnchor,
     tx_id: &str,
@@ -195,6 +198,7 @@ pub fn stage_candidate_lock_free(
     cand_seed: SeedManifest,
     authorized_snapshot: &AuthorizedDeployments,
     running_seed_sha256: &str,
+    pin_guard: &mut Option<GcRootPinGuard>,
 ) -> SwitchResult<StagedCandidate> {
     let vendor_index = load_verified_vendor_index()?;
     let persist_root = Path::new(
@@ -208,12 +212,14 @@ pub fn stage_candidate_lock_free(
     let (staged, cand_gen_dir) = mount_and_publish_under_stage_lock(
         anchor,
         persist_root,
+        tx_id,
         authorized_snapshot,
         running_seed_sha256,
         cand_seed_sha256,
         cand_seed_bytes,
         cand_seed,
         vendor_index,
+        pin_guard,
     )?;
 
     // Stage A private candidate preflight (§5.2): execute real loam-generator
@@ -277,17 +283,35 @@ fn load_verified_vendor_index() -> SwitchResult<VendorUnitsIndex> {
 fn mount_and_publish_under_stage_lock(
     anchor: &TrustedAnchor,
     persist_root: &Path,
+    tx_id: &str,
     authorized_snapshot: &AuthorizedDeployments,
     running_seed_sha256: &str,
     cand_seed_sha256: &str,
     cand_seed_bytes: &[u8],
     cand_seed: SeedManifest,
     vendor_index: VendorUnitsIndex,
+    pin_guard: &mut Option<GcRootPinGuard>,
 ) -> SwitchResult<(StagedCandidate, PathBuf)> {
-    // Acquire store.lock -> stage.lock strictly OUTSIDE switch.lock and
+    // Acquire store.lock -> open bounded verified repo -> verify & publish GC
+    // root pin -> acquire stage.lock strictly OUTSIDE switch.lock and
     // authorized.lock per M3_SPEC.md §7.2 5-level global lock order!
     let _store_lock = acquire_store_lock(STAGE_LOCK_TIMEOUT)
         .map_err(|e| SwitchError::operational(format!("acquiring store.lock: {e:#}")))?;
+    let repo =
+        open_verified_store_repo_bounded(&anchor.boot_ctx.store_repo_path, STAGE_LOCK_TIMEOUT)?;
+    if pin_guard.is_none() {
+        let guard = GcRootPinGuard::pin_verified_under_store_lock(
+            Path::new(RUN_LOAM_DIR),
+            tx_id,
+            cand_seed_sha256,
+            &cand_seed,
+            &repo,
+        )
+        .map_err(|e| {
+            SwitchError::rejected(format!("verifying/pinning candidate gc-root: {e:#}"))
+        })?;
+        *pin_guard = Some(guard);
+    }
     let _stage_lock = BoundedFlock::acquire_under(
         Path::new(RUN_LOAM_DIR),
         Path::new(STAGE_LOCK_FILE),
@@ -296,43 +320,8 @@ fn mount_and_publish_under_stage_lock(
     .map_err(|e| SwitchError::operational(format!("acquiring stage.lock: {e}")))?;
 
     let mut registry = load_mount_registry(&anchor.live_kboot)?;
-    let repo = open_verified_store_repo(&anchor.boot_ctx.store_repo_path)?;
-
-    let running_gen_dir = Path::new(GENERATIONS_DIR).join(running_seed_sha256);
-    let running_seed_bytes =
-        read_confined_root_owned_file_under(&running_gen_dir, Path::new("seed.json"))
-            .map_err(|e| SwitchError::rejected(format!("reading running seed.json: {e:#}")))?;
-    let running_seed = verify_seed(
-        &running_seed_bytes,
-        running_seed_sha256,
-        &anchor.pubkey,
-        &anchor.expectation,
-        None,
-    )
-    .map_err(|e| SwitchError::rejected(format!("verifying running seed.json: {e}")))?;
-    let running_apps_mount = ensure_verified_product_mount(
-        "apps",
-        &running_seed.products.apps.erofs_verity_digest,
-        &mut registry,
-        &repo,
-    )?;
-    let running_config_mount = ensure_verified_product_mount(
-        "config",
-        &running_seed.products.config.erofs_verity_digest,
-        &mut registry,
-        &repo,
-    )?;
-    verify_existing_generation_dir(
-        &running_gen_dir,
-        &running_seed_bytes,
-        &running_apps_mount,
-        &running_config_mount,
-        &running_seed,
-        &registry,
-    )?;
-    let running_contracts =
-        authenticate_mount_state_contracts(&running_config_mount, &running_seed)?;
-    let (running_units, running_etc) = load_generation_manifests(&running_config_mount)?;
+    let (running_seed, running_apps_mount, running_contracts, running_units, running_etc) =
+        load_and_verify_running_generation(anchor, running_seed_sha256, &mut registry, &repo)?;
 
     let cand_apps_mount = ensure_verified_product_mount(
         "apps",
@@ -385,6 +374,63 @@ fn mount_and_publish_under_stage_lock(
     Ok((staged, cand_gen_dir))
 }
 
+#[allow(clippy::type_complexity)]
+fn load_and_verify_running_generation(
+    anchor: &TrustedAnchor,
+    running_seed_sha256: &str,
+    registry: &mut VerifiedMountRegistry,
+    repo: &Repository<Sha256HashValue>,
+) -> SwitchResult<(
+    SeedManifest,
+    PathBuf,
+    BTreeMap<String, StateContractSpec>,
+    UnitsManifest,
+    EtcManifest,
+)> {
+    let running_gen_dir = Path::new(GENERATIONS_DIR).join(running_seed_sha256);
+    let running_seed_bytes =
+        read_confined_root_owned_file_under(&running_gen_dir, Path::new("seed.json"))
+            .map_err(|e| SwitchError::rejected(format!("reading running seed.json: {e:#}")))?;
+    let running_seed = verify_seed(
+        &running_seed_bytes,
+        running_seed_sha256,
+        &anchor.pubkey,
+        &anchor.expectation,
+        None,
+    )
+    .map_err(|e| SwitchError::rejected(format!("verifying running seed.json: {e}")))?;
+    let running_apps_mount = ensure_verified_product_mount(
+        "apps",
+        &running_seed.products.apps.erofs_verity_digest,
+        registry,
+        repo,
+    )?;
+    let running_config_mount = ensure_verified_product_mount(
+        "config",
+        &running_seed.products.config.erofs_verity_digest,
+        registry,
+        repo,
+    )?;
+    verify_existing_generation_dir(
+        &running_gen_dir,
+        &running_seed_bytes,
+        &running_apps_mount,
+        &running_config_mount,
+        &running_seed,
+        registry,
+    )?;
+    let running_contracts =
+        authenticate_mount_state_contracts(&running_config_mount, &running_seed)?;
+    let (running_units, running_etc) = load_generation_manifests(&running_config_mount)?;
+    Ok((
+        running_seed,
+        running_apps_mount,
+        running_contracts,
+        running_units,
+        running_etc,
+    ))
+}
+
 pub(crate) fn load_mount_registry(live_kboot: &str) -> SwitchResult<VerifiedMountRegistry> {
     let raw = read_confined_root_owned_file_under(
         Path::new(RUN_LOAM_DIR),
@@ -413,10 +459,48 @@ fn save_mount_registry(reg: &VerifiedMountRegistry) -> SwitchResult<()> {
     .map_err(|e| SwitchError::operational(format!("writing mounts.json: {e:#}")))
 }
 
-fn open_verified_store_repo(repo_path: &str) -> SwitchResult<Repository<Sha256HashValue>> {
-    let mut repo = Repository::<Sha256HashValue>::open_path(CWD, repo_path).map_err(|e| {
-        SwitchError::rejected(format!("opening composefs store '{repo_path}': {e:#}"))
-    })?;
+/// Opens a `composefs` store repository with a bounded timeout so an external
+/// exclusive flock on the repository directory cannot indefinitely stall
+/// staging while holding `store.lock` (`M3_SPEC.md` §7.2).
+pub(crate) fn open_verified_store_repo_bounded(
+    repo_path: &str,
+    timeout: Duration,
+) -> SwitchResult<Repository<Sha256HashValue>> {
+    let start = Instant::now();
+    // Hold a bounded non-blocking shared flock directly on the repo directory
+    // across `Repository::open_path` so an external exclusive flock fails
+    // cleanly within `timeout` instead of blocking indefinitely.
+    let _dir_shared =
+        BoundedFlock::acquire_shared_dir(Path::new(repo_path), timeout).map_err(|e| {
+            SwitchError::operational(format!(
+                "bounded shared lock on composefs store '{repo_path}': {e}"
+            ))
+        })?;
+
+    let remaining = timeout
+        .saturating_sub(start.elapsed())
+        .max(Duration::from_millis(50));
+    let owned_path = repo_path.to_string();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let res = Repository::<Sha256HashValue>::open_path(CWD, &owned_path);
+        let _ = tx.send(res);
+    });
+
+    let mut repo = match rx.recv_timeout(remaining) {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            return Err(SwitchError::rejected(format!(
+                "opening composefs store '{repo_path}': {e:#}"
+            )));
+        }
+        Err(_) => {
+            return Err(SwitchError::operational(format!(
+                "timed out waiting {}ms opening composefs store '{repo_path}'",
+                timeout.as_millis()
+            )));
+        }
+    };
     repo.require_verity().map_err(|e| {
         SwitchError::rejected(format!("composefs store require_verity failed: {e:#}"))
     })?;
@@ -1024,5 +1108,50 @@ mod tests {
         };
         let err = preflight_check_continuity_propagation(&manifest, &vendor).unwrap_err();
         assert_eq!(err.exit, SwitchExit::TrialBootRequired);
+    }
+
+    #[test]
+    fn open_verified_store_repo_bounded_times_out_on_external_exclusive_flock() {
+        use rustix::fs::{FlockOperation, Mode, OFlags, flock, openat};
+        use std::fs::File;
+
+        let base = if Path::new("/data/scratch/loam-m1").is_dir() {
+            PathBuf::from("/data/scratch/loam-m1/tmp")
+        } else {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/loam-switch-test-tmp")
+        };
+        fs::create_dir_all(&base).unwrap();
+        let repo_dir = base.join(format!("stage-repo-flock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&repo_dir);
+        fs::create_dir_all(&repo_dir).unwrap();
+
+        let fd = openat(
+            CWD,
+            &repo_dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let held = File::from(fd);
+        flock(&held, FlockOperation::NonBlockingLockExclusive).unwrap();
+
+        let start = Instant::now();
+        let Err(err) = open_verified_store_repo_bounded(
+            &repo_dir.to_string_lossy(),
+            Duration::from_millis(120),
+        ) else {
+            panic!("must time out when external exclusive repo flock is held");
+        };
+        let elapsed = start.elapsed();
+        assert_eq!(err.exit, SwitchExit::Operational);
+        assert!(
+            err.message.contains("timed out"),
+            "unexpected error: {}",
+            err.message
+        );
+        assert!(elapsed < Duration::from_secs(2));
+
+        drop(held);
+        let _ = fs::remove_dir_all(&repo_dir);
     }
 }

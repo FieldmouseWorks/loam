@@ -28,20 +28,17 @@ use loam_core::manifests::{
     ActiveWatchdogContext, BOOT_CONTEXT_SCHEMA, BOOT_VERIFY_SCHEMA, BootContext, BootMode,
     BootSelection, BootVerifyResult, resolve_watchdog_sysfs_dir,
 };
-use loam_core::seed::{TrustExpectation, verify_seed};
+use loam_core::seed::{AuthPolicy, TrustExpectation, strip_digest_prefix, verify_seed};
 use loam_core::systemd::parse_systemd_timespan_usec;
-use loam_core::zfs_compat::{
-    ZFS_FEATURES_USR_REL, ZfsFeaturesManifest, parse_zpool_get_all_output,
-    verify_pool_feature_compatibility,
-};
 use rustix::fs::{FileType, Mode, OFlags, fstat, major, minor, openat};
 use serde::Serialize;
 
 use crate::esp::{
-    EspAuditSummary, audit_mounted_esps, build_canonical_esp_expectation,
+    EspAuditSummary, NextEntryExpectation, audit_mounted_esps, build_canonical_esp_expectation,
     clear_next_entry_on_mounted_esps, collect_pstore_summary, force_reboot_now, load_disk_layout,
-    query_zpool_health_and_properties, repair_mounted_esps, stop_trial_watchdog_timer,
+    repair_mounted_esps, stop_trial_watchdog_timer,
 };
+use crate::i9::verify_complete_pool_i9;
 
 const TRUST_DIR: &str = "/run/loam/trust";
 const BOOT_VERIFY_RESULT_FILE: &str = "boot-verify-result.json";
@@ -70,6 +67,7 @@ struct StatusReport {
     pool_health: Option<String>,
     watchdog_active: Option<bool>,
     esp_audit: Option<EspAuditSummary>,
+    errors: Vec<String>,
 }
 
 fn load_trust_anchor() -> Result<TrustAnchor> {
@@ -245,26 +243,104 @@ fn verify_hostid_matches(boot_identity: &BootIdentity) -> Result<()> {
     Ok(())
 }
 
-fn verify_booted_pool_i9(boot_identity: &BootIdentity) -> Result<String> {
-    let (health, props_text) = query_zpool_health_and_properties(&boot_identity.pool_name)?;
-    let feat_bytes =
-        read_confined_root_owned_file_under(Path::new("/usr"), Path::new(ZFS_FEATURES_USR_REL))
-            .context("reading /usr/share/loam/zfs-features.json")?;
-    let feat_manifest: ZfsFeaturesManifest =
-        serde_json::from_slice(&feat_bytes).context("parsing /usr/share/loam/zfs-features.json")?;
-    feat_manifest.validate()?;
-    let parsed_pool = parse_zpool_get_all_output(&props_text)?;
-    verify_pool_feature_compatibility(
-        &parsed_pool,
-        &boot_identity.pool_compatibility,
-        &boot_identity.pinned_profile_feature_guids,
-        &feat_manifest.supported_rw_features,
-        &[("booted base", &feat_manifest.supported_rw_features)],
-    )?;
-    Ok(health)
+fn expected_next_entry_for_status(auth: &AuthorizedDeployments) -> Result<NextEntryExpectation> {
+    if let Some(trial) = &auth.trial
+        && matches!(
+            trial.phase,
+            TrialPhase::Arming | TrialPhase::Armed | TrialPhase::Consumed
+        )
+    {
+        let hex = strip_digest_prefix(&trial.boot_id, "sha256:")?;
+        return Ok(NextEntryExpectation::EmptyOrMatching(format!(
+            "loam-boot-{hex}"
+        )));
+    }
+    Ok(NextEntryExpectation::Empty)
 }
 
-pub fn run_status(json_mode: bool) -> Result<()> {
+#[derive(Default)]
+struct PersistStatusAudit {
+    active_boot_id: Option<String>,
+    authorized_revision: Option<u64>,
+    booted_non_active_fallback: bool,
+    pool_health: Option<String>,
+    esp_audit: Option<EspAuditSummary>,
+}
+
+fn audit_persist_status(
+    anchor: &TrustAnchor,
+    persist_root: &Path,
+    errors: &mut Vec<String>,
+) -> PersistStatusAudit {
+    let mut out = PersistStatusAudit::default();
+    let auth =
+        match read_confined_root_owned_file_under(persist_root, Path::new(AUTHORIZED_REL_PATH))
+            .and_then(|raw| AuthorizedDeployments::from_verified_bytes(&raw))
+        {
+            Ok(auth) => auth,
+            Err(e) => {
+                errors.push(format!("authorized.json verification failed: {e:#}"));
+                return out;
+            }
+        };
+
+    out.booted_non_active_fallback = auth.active_boot_id != anchor.boot_ctx.boot_id
+        && matches!(
+            anchor.boot_ctx.boot_selection,
+            BootSelection::FallbackPrevious | BootSelection::FallbackPinned
+        );
+    out.active_boot_id = Some(auth.active_boot_id.clone());
+    out.authorized_revision = Some(auth.revision);
+
+    let Some(id) = anchor.boot_identity.as_ref() else {
+        return out;
+    };
+
+    match verify_complete_pool_i9(
+        persist_root,
+        id,
+        &auth,
+        &anchor.boot_ctx.base_erofs_verity_digest,
+        &anchor.boot_ctx.store_repo_path,
+        &anchor.pubkey,
+        &anchor.expectation,
+        LOCK_TIMEOUT,
+    ) {
+        Ok(health) => out.pool_health = Some(health),
+        Err(e) => errors.push(format!("pool I9 verification failed: {e:#}")),
+    }
+
+    let _esp_lock = match acquire_esp_lock(LOCK_TIMEOUT) {
+        Ok(g) => g,
+        Err(e) => {
+            errors.push(format!("acquiring esp.lock failed: {e:#}"));
+            return out;
+        }
+    };
+
+    match (
+        load_disk_layout(persist_root),
+        build_canonical_esp_expectation(
+            persist_root,
+            &auth,
+            id,
+            &anchor.pubkey,
+            &anchor.expectation,
+        ),
+        expected_next_entry_for_status(&auth),
+    ) {
+        (Ok(layout), Ok(exp), Ok(next_exp)) => match audit_mounted_esps(&layout, &exp, &next_exp) {
+            Ok(audit) => out.esp_audit = Some(audit),
+            Err(e) => errors.push(format!("ESP audit failed: {e:#}")),
+        },
+        (Err(e), _, _) => errors.push(format!("disk-layout verification failed: {e:#}")),
+        (_, Err(e), _) => errors.push(format!("canonical ESP expectation failed: {e:#}")),
+        (_, _, Err(e)) => errors.push(format!("trial entry expectation failed: {e:#}")),
+    }
+    out
+}
+
+pub fn run_status(json_mode: bool) -> Result<bool> {
     let anchor = load_trust_anchor()?;
     let boot_settled = anchor
         .boot_ctx
@@ -281,78 +357,64 @@ pub fn run_status(json_mode: bool) -> Result<()> {
             .is_ok()
         });
 
-    let mut active_boot_id = None;
-    let mut authorized_revision = None;
-    let mut booted_non_active_fallback = false;
-    let mut pool_health = None;
-    let mut esp_audit = None;
+    let mut errors = Vec::new();
+    let persist = match anchor.boot_ctx.persist_root.as_deref() {
+        Some(persist_str) => audit_persist_status(&anchor, Path::new(persist_str), &mut errors),
+        None => PersistStatusAudit::default(),
+    };
 
-    if let Some(persist_str) = anchor.boot_ctx.persist_root.as_deref() {
-        let persist_root = Path::new(persist_str);
-        if let Ok(raw) =
-            read_confined_root_owned_file_under(persist_root, Path::new(AUTHORIZED_REL_PATH))
-            && let Ok(auth) = AuthorizedDeployments::from_verified_bytes(&raw)
-        {
-            booted_non_active_fallback = auth.active_boot_id != anchor.boot_ctx.boot_id
-                && matches!(
-                    anchor.boot_ctx.boot_selection,
-                    BootSelection::FallbackPrevious | BootSelection::FallbackPinned
-                );
-            active_boot_id = Some(auth.active_boot_id.clone());
-            authorized_revision = Some(auth.revision);
-
-            if let Some(id) = anchor.boot_identity.as_ref() {
-                pool_health = verify_booted_pool_i9(id).ok();
-                if let Ok(layout) = load_disk_layout(persist_root)
-                    && let Ok(exp) = build_canonical_esp_expectation(
-                        persist_root,
-                        &auth,
-                        id,
-                        &anchor.pubkey,
-                        &anchor.expectation,
-                    )
-                {
-                    esp_audit = audit_mounted_esps(&layout, &exp, false).ok();
+    let watchdog_active =
+        anchor
+            .boot_ctx
+            .watchdog
+            .as_ref()
+            .map(|w| match verify_active_hardware_watchdog(w) {
+                Ok(()) => true,
+                Err(e) => {
+                    errors.push(format!("watchdog verification failed: {e:#}"));
+                    false
                 }
-            }
-        }
-    }
+            });
 
-    let watchdog_active = anchor
-        .boot_ctx
-        .watchdog
-        .as_ref()
-        .map(|w| verify_active_hardware_watchdog(w).is_ok());
+    let ok = errors.is_empty()
+        && watchdog_active != Some(false)
+        && !persist.esp_audit.as_ref().is_some_and(|a| a.esp_divergent);
 
     let report = StatusReport {
-        ok: true,
+        ok,
         boot_mode: anchor.boot_ctx.boot_mode,
         boot_selection: anchor.boot_ctx.boot_selection,
         boot_id: anchor.boot_ctx.boot_id,
         kernel_boot_id: anchor.live_kboot,
         booted_seed_sha256: anchor.boot_ctx.booted_seed_sha256,
         boot_settled,
-        booted_non_active_fallback,
-        active_boot_id,
-        authorized_revision,
-        pool_health,
+        booted_non_active_fallback: persist.booted_non_active_fallback,
+        active_boot_id: persist.active_boot_id,
+        authorized_revision: persist.authorized_revision,
+        pool_health: persist.pool_health,
         watchdog_active,
-        esp_audit,
+        esp_audit: persist.esp_audit,
+        errors,
     };
 
     if json_mode {
         println!("{}", serde_json::to_string(&report)?);
     } else {
         println!(
-            "boot_id={} selection={:?} active={:?} pool={:?} watchdog={:?}",
+            "ok={} boot_id={} selection={:?} active={:?} pool={:?} watchdog={:?} errors={}",
+            report.ok,
             report.boot_id,
             report.boot_selection,
             report.active_boot_id,
             report.pool_health,
-            report.watchdog_active
+            report.watchdog_active,
+            report.errors.len()
         );
+        for err in &report.errors {
+            eprintln!("  error: {err}");
+        }
     }
-    Ok(())
+    Ok(report.ok)
 }
 
 pub fn run_settle(json_mode: bool) -> Result<()> {
@@ -393,13 +455,27 @@ pub fn run_settle(json_mode: bool) -> Result<()> {
         .as_ref()
         .context("M3 ZFS boot missing active watchdog context in boot-context.json")?;
     verify_active_hardware_watchdog(wdt)?;
-    let pool_health = verify_booted_pool_i9(boot_identity)?;
+
+    let auth_raw =
+        read_confined_root_owned_file_under(persist_root, Path::new(AUTHORIZED_REL_PATH))?;
+    let auth_snapshot = AuthorizedDeployments::from_verified_bytes(&auth_raw)?;
+    let pool_health = verify_complete_pool_i9(
+        persist_root,
+        boot_identity,
+        &auth_snapshot,
+        &anchor.boot_ctx.base_erofs_verity_digest,
+        &anchor.boot_ctx.store_repo_path,
+        &anchor.pubkey,
+        &anchor.expectation,
+        LOCK_TIMEOUT,
+    )?;
 
     match anchor.boot_ctx.boot_selection {
         BootSelection::PendingTrial => settle_pending_trial(
             &anchor,
             boot_identity,
             persist_root,
+            auth_snapshot.revision,
             &pool_health,
             json_mode,
         ),
@@ -420,6 +496,7 @@ fn settle_pending_trial(
     anchor: &TrustAnchor,
     boot_identity: &BootIdentity,
     persist_root: &Path,
+    checked_revision: u64,
     pool_health: &str,
     json_mode: bool,
 ) -> Result<()> {
@@ -443,6 +520,11 @@ fn settle_pending_trial(
 
     let raw = read_confined_root_owned_file_under(persist_root, Path::new(AUTHORIZED_REL_PATH))?;
     let mut authorized = AuthorizedDeployments::from_verified_bytes(&raw)?;
+    ensure!(
+        authorized.revision == checked_revision,
+        "authorized.json revision drifted from {checked_revision} to {} before trial promotion commit",
+        authorized.revision
+    );
     let trial = authorized
         .trial
         .as_ref()
@@ -616,6 +698,7 @@ fn reconcile_non_trial_boot(
         }
     }
 
+    let _esp_audit_lock = acquire_esp_lock(LOCK_TIMEOUT)?;
     let exp = build_canonical_esp_expectation(
         persist_root,
         &authorized,
@@ -623,7 +706,7 @@ fn reconcile_non_trial_boot(
         &anchor.pubkey,
         &anchor.expectation,
     )?;
-    let audit = audit_mounted_esps(&layout, &exp, true)?;
+    let audit = audit_mounted_esps(&layout, &exp, &NextEntryExpectation::Empty)?;
 
     if json_mode {
         println!(
@@ -759,8 +842,19 @@ fn collect_all_authorized_seed_epochs(
         let rel = Path::new(SEEDS_REL_DIR).join(format!("{digest}.json"));
         let bytes = read_confined_root_owned_file_under(persist_root, &rel)
             .with_context(|| format!("reading authorized seed {digest}"))?;
-        let seed = verify_seed(&bytes, &digest, &anchor.pubkey, &anchor.expectation, None)
-            .map_err(|e| anyhow::anyhow!("verifying authorized seed {digest}: {e}"))?;
+        let policy = AuthPolicy {
+            format: 1,
+            min_policy_epoch: authorized.min_policy_epoch,
+            authorized_seeds: Some(vec![digest.clone()]),
+        };
+        let seed = verify_seed(
+            &bytes,
+            &digest,
+            &anchor.pubkey,
+            &anchor.expectation,
+            Some(&policy),
+        )
+        .map_err(|e| anyhow::anyhow!("verifying authorized seed {digest}: {e}"))?;
         epochs.insert(digest, seed.policy_epoch);
     }
     Ok(epochs)

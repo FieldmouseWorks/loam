@@ -4,24 +4,36 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
-use loam_core::boot_auth::{AuthorizedDeployments, SEEDS_REL_DIR};
+use loam_core::boot_auth::{AuthorizedDeployments, SEEDS_REL_DIR, compute_boot_id};
 use loam_core::boot_trial::{BOOT_PAYLOADS_REL_DIR, RescueManifest, verify_rescue_manifest};
 use loam_core::disk::{BootIdentity, DiskLayout};
 use loam_core::durable::{
-    open_confined_dir_under, read_confined_root_owned_file_under,
-    write_atomic_durable_no_chmod_under,
+    read_confined_file_checked_bounded, read_confined_root_owned_file_under,
+    sha256_confined_root_owned_file_under_bounded, write_atomic_durable_no_chmod_under,
 };
 use loam_core::grub_cfg::{GrubBootEntry, GrubCfgInputs, render_grub_cfg};
 use loam_core::grubenv::{GrubEnv, read_grubenv_confined, write_grubenv_atomic};
 use loam_core::seed::{
-    SeedManifest, TrustExpectation, sha256_hex, strip_digest_prefix, verify_seed,
+    AuthPolicy, SeedManifest, TrustExpectation, sha256_hex, strip_digest_prefix, verify_seed,
 };
 use serde::Serialize;
+
+/// Upper bound (256 MiB) for confined verified boot payload reads/hashes
+/// (kernels, production initrds, and independent rescue initrds).
+pub const MAX_BOOT_PAYLOAD_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NextEntryExpectation {
+    /// `next_entry` MUST be absent/empty on every mounted ESP.
+    Empty,
+    /// `next_entry` may be empty (already consumed) OR equal to this exact
+    /// armed/active trial GRUB menu entry ID.
+    EmptyOrMatching(String),
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EspAuditSummary {
@@ -60,6 +72,19 @@ pub fn build_canonical_esp_expectation(
     pubkey: &[u8; 32],
     expectation: &TrustExpectation,
 ) -> Result<CanonicalEspExpectation> {
+    build_canonical_esp_expectation_checked(
+        persist_root,
+        authorized,
+        boot_identity,
+        pubkey,
+        expectation,
+        true,
+    )
+}
+
+fn collect_ordered_boot_ids(
+    authorized: &AuthorizedDeployments,
+) -> Result<Vec<(String, String, &'static str)>> {
     let mut ordered_boot_ids: Vec<(String, String, &'static str)> = Vec::new();
     let mut seen_boot_ids = BTreeSet::new();
 
@@ -83,15 +108,49 @@ pub fn build_canonical_esp_expectation(
             ordered_boot_ids.push((boot_id.clone(), staged.seed_sha256.clone(), "staged"));
         }
     }
+    Ok(ordered_boot_ids)
+}
+
+fn build_canonical_esp_expectation_checked(
+    persist_root: &Path,
+    authorized: &AuthorizedDeployments,
+    boot_identity: &BootIdentity,
+    pubkey: &[u8; 32],
+    expectation: &TrustExpectation,
+    require_root_owned: bool,
+) -> Result<CanonicalEspExpectation> {
+    let ordered_boot_ids = collect_ordered_boot_ids(authorized)?;
 
     let mut boots = Vec::with_capacity(ordered_boot_ids.len());
     let mut grub_entries = Vec::with_capacity(ordered_boot_ids.len());
     for (boot_id, seed_sha256, role_label) in ordered_boot_ids {
         let seed_rel = Path::new(SEEDS_REL_DIR).join(format!("{seed_sha256}.json"));
-        let seed_bytes = read_confined_root_owned_file_under(persist_root, &seed_rel)
-            .with_context(|| format!("reading persisted seed {}", seed_rel.display()))?;
-        let seed: SeedManifest = verify_seed(&seed_bytes, &seed_sha256, pubkey, expectation, None)
-            .map_err(|e| anyhow::anyhow!("verifying persisted seed {seed_sha256}: {e}"))?;
+        let seed_bytes = read_confined_file_checked_bounded(
+            persist_root,
+            &seed_rel,
+            require_root_owned,
+            false,
+            16 * 1024 * 1024,
+        )?
+        .with_context(|| format!("missing persisted seed {}", seed_rel.display()))?;
+        let policy = AuthPolicy {
+            format: 1,
+            min_policy_epoch: authorized.min_policy_epoch,
+            authorized_seeds: Some(vec![seed_sha256.clone()]),
+        };
+        let seed: SeedManifest = verify_seed(
+            &seed_bytes,
+            &seed_sha256,
+            pubkey,
+            expectation,
+            Some(&policy),
+        )
+        .map_err(|e| anyhow::anyhow!("verifying persisted seed {seed_sha256}: {e}"))?;
+        let computed_boot_id = compute_boot_id(&seed)?;
+        ensure!(
+            computed_boot_id == boot_id,
+            "persisted seed {seed_sha256} computes boot_id '{computed_boot_id}', expected '{boot_id}'"
+        );
         let boot_id_hex = strip_digest_prefix(&boot_id, "sha256:")?.to_string();
         let has_microcode = seed.products.base.microcode_sha256.is_some();
         grub_entries.push(GrubBootEntry {
@@ -110,9 +169,14 @@ pub fn build_canonical_esp_expectation(
     let rescue_manifest_rel = Path::new(BOOT_PAYLOADS_REL_DIR)
         .join("rescue")
         .join("rescue-manifest.json");
-    let rescue_manifest_bytes =
-        read_confined_root_owned_file_under(persist_root, &rescue_manifest_rel)
-            .context("reading persisted rescue-manifest.json")?;
+    let rescue_manifest_bytes = read_confined_file_checked_bounded(
+        persist_root,
+        &rescue_manifest_rel,
+        require_root_owned,
+        false,
+        16 * 1024 * 1024,
+    )?
+    .context("missing persisted rescue-manifest.json")?;
     let rescue_manifest = verify_rescue_manifest(
         &rescue_manifest_bytes,
         pubkey,
@@ -168,7 +232,7 @@ pub fn detect_mounted_esps(layout: &DiskLayout) -> Result<(Vec<String>, Vec<Stri
 pub fn audit_mounted_esps(
     layout: &DiskLayout,
     expected: &CanonicalEspExpectation,
-    require_empty_next_entry: bool,
+    next_entry_expectation: &NextEntryExpectation,
 ) -> Result<EspAuditSummary> {
     let (mounted_esps, missing_esps) = detect_mounted_esps(layout)?;
     let esp_degraded = !missing_esps.is_empty();
@@ -180,7 +244,7 @@ pub fn audit_mounted_esps(
 
     for esp_mp in &mounted_esps {
         let esp_root = Path::new(esp_mp);
-        audit_single_esp(esp_root, expected, require_empty_next_entry, &mut reasons);
+        audit_single_esp(esp_root, expected, next_entry_expectation, &mut reasons);
     }
 
     Ok(EspAuditSummary {
@@ -196,87 +260,119 @@ pub fn audit_mounted_esps(
 fn audit_single_esp(
     esp_root: &Path,
     expected: &CanonicalEspExpectation,
-    require_empty_next_entry: bool,
+    next_entry_expectation: &NextEntryExpectation,
     reasons: &mut Vec<String>,
 ) {
     let label = esp_root.display();
-    match fs::read(esp_root.join("grub/grub.cfg")) {
-        Ok(bytes) => {
-            let actual = sha256_hex(&bytes);
-            if actual != expected.grub_cfg_sha256 {
-                reasons.push(format!(
-                    "{label}/grub/grub.cfg sha256 mismatch (got {actual}, expected {})",
-                    expected.grub_cfg_sha256
-                ));
-            }
-        }
-        Err(e) => reasons.push(format!("{label}/grub/grub.cfg unreadable: {e}")),
-    }
+    check_file_sha_raw(
+        esp_root,
+        Path::new("grub/grub.cfg"),
+        &expected.grub_cfg_sha256,
+        reasons,
+    );
 
     match read_grubenv_confined(esp_root, Path::new("grub/grubenv")) {
-        Ok(env) => {
-            if require_empty_next_entry && env.next_entry().is_some() {
+        Ok(env) => match (next_entry_expectation, env.next_entry()) {
+            (NextEntryExpectation::Empty, Some(actual)) => {
                 reasons.push(format!(
-                    "{label}/grub/grubenv has non-empty next_entry={:?}",
-                    env.next_entry()
+                    "{label}/grub/grubenv has unexpected non-empty next_entry={actual:?}"
                 ));
             }
-        }
+            (NextEntryExpectation::EmptyOrMatching(expected_entry), Some(actual))
+                if actual != expected_entry =>
+            {
+                reasons.push(format!(
+                    "{label}/grub/grubenv next_entry={actual:?} != expected trial entry {expected_entry:?}"
+                ));
+            }
+            _ => {}
+        },
         Err(e) => reasons.push(format!("{label}/grub/grubenv invalid: {e:#}")),
     }
 
     for boot in &expected.boots {
-        let dir = esp_root.join("loam/boots").join(&boot.boot_id_hex);
-        check_file_sha_prefixed(&dir.join("vmlinuz"), &boot.kernel_sha256, reasons);
-        check_file_sha_prefixed(&dir.join("initrd"), &boot.initrd_sha256, reasons);
+        let rel_dir = Path::new("loam/boots").join(&boot.boot_id_hex);
+        check_file_sha_prefixed(
+            esp_root,
+            &rel_dir.join("vmlinuz"),
+            &boot.kernel_sha256,
+            reasons,
+        );
+        check_file_sha_prefixed(
+            esp_root,
+            &rel_dir.join("initrd"),
+            &boot.initrd_sha256,
+            reasons,
+        );
         if let Some(ucode_sha) = &boot.microcode_sha256 {
-            check_file_sha_prefixed(&dir.join("microcode.img"), ucode_sha, reasons);
+            check_file_sha_prefixed(esp_root, &rel_dir.join("microcode.img"), ucode_sha, reasons);
         }
     }
 
-    let rescue_dir = esp_root.join("loam/rescue");
+    let rescue_rel = Path::new("loam/rescue");
     check_file_sha_prefixed(
-        &rescue_dir.join("vmlinuz"),
+        esp_root,
+        &rescue_rel.join("vmlinuz"),
         &expected.rescue_manifest.kernel_sha256,
         reasons,
     );
     check_file_sha_prefixed(
-        &rescue_dir.join("initrd"),
+        esp_root,
+        &rescue_rel.join("initrd"),
         &expected.rescue_manifest.initrd_sha256,
         reasons,
     );
     if let Some(ucode_sha) = &expected.rescue_manifest.microcode_sha256 {
-        check_file_sha_prefixed(&rescue_dir.join("microcode.img"), ucode_sha, reasons);
+        check_file_sha_prefixed(
+            esp_root,
+            &rescue_rel.join("microcode.img"),
+            ucode_sha,
+            reasons,
+        );
     }
     check_file_sha_raw(
-        &rescue_dir.join("rescue-manifest.json"),
+        esp_root,
+        &rescue_rel.join("rescue-manifest.json"),
         &sha256_hex(&expected.rescue_manifest_bytes),
         reasons,
     );
 }
 
-fn check_file_sha_prefixed(path: &Path, expected_prefixed: &str, reasons: &mut Vec<String>) {
+fn check_file_sha_prefixed(
+    esp_root: &Path,
+    rel_path: &Path,
+    expected_prefixed: &str,
+    reasons: &mut Vec<String>,
+) {
     match strip_digest_prefix(expected_prefixed, "sha256:") {
-        Ok(hex) => check_file_sha_raw(path, hex, reasons),
+        Ok(hex) => check_file_sha_raw(esp_root, rel_path, hex, reasons),
         Err(e) => reasons.push(format!(
             "{} has malformed expected digest '{expected_prefixed}': {e:#}",
-            path.display()
+            esp_root.join(rel_path).display()
         )),
     }
 }
 
-fn check_file_sha_raw(path: &Path, expected_hex: &str, reasons: &mut Vec<String>) {
-    match fs::read(path) {
-        Ok(bytes) => {
-            let actual = sha256_hex(&bytes);
+fn check_file_sha_raw(
+    esp_root: &Path,
+    rel_path: &Path,
+    expected_hex: &str,
+    reasons: &mut Vec<String>,
+) {
+    match sha256_confined_root_owned_file_under_bounded(esp_root, rel_path, MAX_BOOT_PAYLOAD_BYTES)
+    {
+        Ok(actual) => {
             if actual != expected_hex {
                 reasons.push(format!(
                     "{} sha256 mismatch (got {actual}, expected {expected_hex})",
-                    path.display()
+                    esp_root.join(rel_path).display()
                 ));
             }
         }
-        Err(e) => reasons.push(format!("{} unreadable: {e}", path.display())),
+        Err(e) => reasons.push(format!(
+            "{} unreadable: {e:#}",
+            esp_root.join(rel_path).display()
+        )),
     }
 }
 
@@ -295,44 +391,44 @@ pub fn repair_mounted_esps(
         "cannot repair ESPs: no ESP mountpoints are currently mounted"
     );
 
-    let payloads_root = persist_root.join(BOOT_PAYLOADS_REL_DIR);
+    let payloads_rel = Path::new(BOOT_PAYLOADS_REL_DIR);
     let mut verified_boots: BTreeMap<String, Vec<(&'static str, Vec<u8>)>> = BTreeMap::new();
     for boot in &expected.boots {
-        let src_dir = payloads_root.join("boots").join(&boot.boot_id_hex);
+        let src_rel = payloads_rel.join("boots").join(&boot.boot_id_hex);
         let mut files = vec![
             (
                 "vmlinuz",
-                read_verified_payload(&src_dir, "vmlinuz", &boot.kernel_sha256)?,
+                read_verified_payload(persist_root, &src_rel.join("vmlinuz"), &boot.kernel_sha256)?,
             ),
             (
                 "initrd",
-                read_verified_payload(&src_dir, "initrd", &boot.initrd_sha256)?,
+                read_verified_payload(persist_root, &src_rel.join("initrd"), &boot.initrd_sha256)?,
             ),
         ];
         if let Some(ucode_sha) = &boot.microcode_sha256 {
             files.push((
                 "microcode.img",
-                read_verified_payload(&src_dir, "microcode.img", ucode_sha)?,
+                read_verified_payload(persist_root, &src_rel.join("microcode.img"), ucode_sha)?,
             ));
         }
         verified_boots.insert(boot.boot_id_hex.clone(), files);
     }
 
-    let rescue_src = payloads_root.join("rescue");
+    let rescue_rel = payloads_rel.join("rescue");
     let mut rescue_files = vec![
         (
             "vmlinuz",
             read_verified_payload(
-                &rescue_src,
-                "vmlinuz",
+                persist_root,
+                &rescue_rel.join("vmlinuz"),
                 &expected.rescue_manifest.kernel_sha256,
             )?,
         ),
         (
             "initrd",
             read_verified_payload(
-                &rescue_src,
-                "initrd",
+                persist_root,
+                &rescue_rel.join("initrd"),
                 &expected.rescue_manifest.initrd_sha256,
             )?,
         ),
@@ -344,7 +440,7 @@ pub fn repair_mounted_esps(
     if let Some(ucode_sha) = &expected.rescue_manifest.microcode_sha256 {
         rescue_files.push((
             "microcode.img",
-            read_verified_payload(&rescue_src, "microcode.img", ucode_sha)?,
+            read_verified_payload(persist_root, &rescue_rel.join("microcode.img"), ucode_sha)?,
         ));
     }
 
@@ -392,16 +488,40 @@ pub fn clear_next_entry_on_mounted_esps(layout: &DiskLayout) -> Result<Vec<Strin
     Ok(mounted_esps)
 }
 
-fn read_verified_payload(dir: &Path, name: &str, expected_prefixed: &str) -> Result<Vec<u8>> {
+fn read_verified_payload(
+    persist_root: &Path,
+    rel_path: &Path,
+    expected_prefixed: &str,
+) -> Result<Vec<u8>> {
+    read_verified_payload_checked(persist_root, rel_path, expected_prefixed, true)
+}
+
+fn read_verified_payload_checked(
+    persist_root: &Path,
+    rel_path: &Path,
+    expected_prefixed: &str,
+    require_root_owned: bool,
+) -> Result<Vec<u8>> {
     let expected_hex = strip_digest_prefix(expected_prefixed, "sha256:")
         .with_context(|| format!("invalid expected sha256 digest '{expected_prefixed}'"))?;
-    let bytes = read_confined_root_owned_file_under(dir, Path::new(name))
-        .with_context(|| format!("reading durable payload {}/{name}", dir.display()))?;
+    let bytes = read_confined_file_checked_bounded(
+        persist_root,
+        rel_path,
+        require_root_owned,
+        false,
+        MAX_BOOT_PAYLOAD_BYTES,
+    )?
+    .with_context(|| {
+        format!(
+            "missing durable payload {}",
+            persist_root.join(rel_path).display()
+        )
+    })?;
     let actual = sha256_hex(&bytes);
     ensure!(
         actual == expected_hex,
-        "durable payload {}/{name} sha256 mismatch (got {actual}, expected {expected_hex})",
-        dir.display()
+        "durable payload {} sha256 mismatch (got {actual}, expected {expected_hex})",
+        persist_root.join(rel_path).display()
     );
     Ok(bytes)
 }
@@ -431,15 +551,6 @@ pub fn collect_pstore_summary() -> Option<loam_core::boot_trial::PstoreSummary> 
     } else {
         Some(loam_core::boot_trial::PstoreSummary { files, excerpt })
     }
-}
-
-/// Ensures `/persist/var/lib/loam/boot-payloads` permissions and returns path.
-#[allow(dead_code)]
-pub fn ensure_payloads_dir(persist_root: &Path) -> Result<PathBuf> {
-    let _ = open_confined_dir_under(persist_root, Path::new(BOOT_PAYLOADS_REL_DIR), true, 0o755)?;
-    let p = persist_root.join(BOOT_PAYLOADS_REL_DIR);
-    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o755));
-    Ok(p)
 }
 
 /// Helper to stop `loam-trial-watchdog.timer` after durable trial promotion.
@@ -504,4 +615,238 @@ pub fn query_zpool_health_and_properties(pool_name: &str) -> Result<(String, Str
     );
     let props_text = String::from_utf8(props_out.stdout).context("non-UTF8 zpool properties")?;
     Ok((health, props_text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loam_core::boot_trial::{
+        RESCUE_MANIFEST_FORMAT, UnsignedRescueManifest, sign_rescue_manifest,
+    };
+    use loam_core::disk::{BOOT_IDENTITY_SCHEMA, StoreBackend, WatchdogSpec};
+    use loam_core::durable::write_atomic_durable_under;
+    use loam_core::seed::{
+        AppsProduct, BaseProduct, ConfigProduct, EROFS_IMAGE_FORMAT, SeedEvidence, SeedProducts,
+        StateProduct, UnsignedSeedManifest, generate_ed25519_keypair, sign_seed,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    fn test_root(tag: &str) -> PathBuf {
+        let base = if Path::new("/data/scratch/loam-m1").is_dir() {
+            PathBuf::from("/data/scratch/loam-m1/tmp")
+        } else {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/loam-boot-test-tmp")
+        };
+        fs::create_dir_all(&base).unwrap();
+        let dir = base.join(format!("esp-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    }
+
+    fn make_signed_seed(
+        sk: &[u8; 32],
+        epoch: u64,
+        boot_crit_char: char,
+    ) -> (SeedManifest, Vec<u8>, String) {
+        let h = "a".repeat(64);
+        let bc = boot_crit_char.to_string().repeat(64);
+        let unsigned = UnsignedSeedManifest {
+            format: 1,
+            target: "x86_64-linux-gnu".into(),
+            host: "m1-lab".into(),
+            policy_epoch: epoch,
+            products: SeedProducts {
+                base: BaseProduct {
+                    erofs_verity_digest: format!("fsverity-sha256:{h}"),
+                    image_format: EROFS_IMAGE_FORMAT.into(),
+                    kernel_sha256: format!("sha256:{h}"),
+                    initrd_sha256: format!("sha256:{h}"),
+                    abi_id: format!("sha256:{h}"),
+                    microcode_sha256: None,
+                    cmdline_policy: None,
+                },
+                apps: AppsProduct {
+                    erofs_verity_digest: format!("fsverity-sha256:{h}"),
+                    image_format: EROFS_IMAGE_FORMAT.into(),
+                    requires_base: format!("sha256:{h}"),
+                    entries: BTreeMap::new(),
+                },
+                config: ConfigProduct {
+                    erofs_verity_digest: format!("fsverity-sha256:{h}"),
+                    image_format: EROFS_IMAGE_FORMAT.into(),
+                    boot_critical_digest: format!("sha256:{bc}"),
+                },
+                state: StateProduct {
+                    digest: format!("sha256:{h}"),
+                },
+            },
+            evidence: SeedEvidence {
+                host_git_rev: Some("rev1".into()),
+                lock_sha256: format!("sha256:{h}"),
+                built_at: "2026-12-31T00:00:00Z".into(),
+            },
+        };
+        sign_seed(unsigned, sk, "k1").unwrap()
+    }
+
+    fn sample_boot_identity() -> BootIdentity {
+        BootIdentity {
+            schema: BOOT_IDENTITY_SCHEMA,
+            host: "m1-lab".into(),
+            target: "x86_64-linux-gnu".into(),
+            host_id: "01020304".into(),
+            pool_name: "rpool".into(),
+            pool_guid: "1234567890123456789".into(),
+            pool_compatibility: "openzfs-2.2-linux".into(),
+            pinned_profile_feature_guids: BTreeSet::from(["org.freebsd:zstd_compress".into()]),
+            root_dataset_guid: "11111".into(),
+            blank_snapshot_guid: "22222".into(),
+            store_backend: StoreBackend::Zvol,
+            store_fs_uuid: "11111111-2222-4333-8444-555555555555".into(),
+            mdraid_uuid: None,
+            initial_member_serials: vec!["disk-a".into(), "disk-b".into()],
+            esp_part_num: 2,
+            zfs_part_num: 3,
+            raid_part_num: None,
+            watchdog: WatchdogSpec {
+                driver: "i6300esb".into(),
+                identity: "i6300ESB timer".into(),
+                initrd_timeout_secs: 60,
+                runtime_timeout_secs: 30,
+                trial_settle_secs: 180,
+            },
+            arc_max_bytes: 256 * 1024 * 1024,
+            extra_datasets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn read_verified_payload_handles_large_initrd_above_16_mib_and_rejects_mismatch() {
+        let root = test_root("large-payload");
+        let payload = vec![0xA5u8; 17 * 1024 * 1024];
+        let expected_sha = format!("sha256:{}", sha256_hex(&payload));
+        let rel = Path::new("var/lib/loam/boot-payloads/rescue/initrd");
+        write_atomic_durable_under(&root, rel, &payload, 0o444).unwrap();
+
+        let got = read_verified_payload_checked(&root, rel, &expected_sha, false).unwrap();
+        assert_eq!(got.len(), payload.len());
+
+        let wrong_sha = format!("sha256:{}", "0".repeat(64));
+        assert!(read_verified_payload_checked(&root, rel, &wrong_sha, false).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn canonical_esp_expectation_enforces_boot_id_binding_and_epoch_floor() {
+        let root = test_root("esp-binding");
+        let (sk, pk) = generate_ed25519_keypair().unwrap();
+        let exp = TrustExpectation {
+            host: "m1-lab".into(),
+            target: "x86_64-linux-gnu".into(),
+        };
+        let boot_id_identity = sample_boot_identity();
+
+        let (seed_a, seed_a_bytes, seed_a_sha) = make_signed_seed(&sk, 1, 'a');
+        let boot_id_a = compute_boot_id(&seed_a).unwrap();
+        let (seed_b, seed_b_bytes, seed_b_sha) = make_signed_seed(&sk, 2, 'b');
+        let boot_id_b = compute_boot_id(&seed_b).unwrap();
+        assert_ne!(boot_id_a, boot_id_b);
+
+        write_atomic_durable_under(
+            &root,
+            &Path::new(SEEDS_REL_DIR).join(format!("{seed_a_sha}.json")),
+            &seed_a_bytes,
+            0o444,
+        )
+        .unwrap();
+        write_atomic_durable_under(
+            &root,
+            &Path::new(SEEDS_REL_DIR).join(format!("{seed_b_sha}.json")),
+            &seed_b_bytes,
+            0o444,
+        )
+        .unwrap();
+
+        let rescue_bytes = sign_rescue_manifest(
+            &UnsignedRescueManifest {
+                format: RESCUE_MANIFEST_FORMAT,
+                host: "m1-lab".into(),
+                target: "x86_64-linux-gnu".into(),
+                rescue_epoch: 1,
+                kernel_sha256: format!("sha256:{}", "1".repeat(64)),
+                initrd_sha256: format!("sha256:{}", "2".repeat(64)),
+                microcode_sha256: None,
+                openzfs_version: "2.4.5".into(),
+                supported_rw_features: BTreeMap::from([(
+                    "zstd_compress".into(),
+                    "org.freebsd:zstd_compress".into(),
+                )]),
+            },
+            "k1",
+            &sk,
+        )
+        .unwrap();
+        write_atomic_durable_under(
+            &root,
+            &Path::new(BOOT_PAYLOADS_REL_DIR).join("rescue/rescue-manifest.json"),
+            &rescue_bytes,
+            0o444,
+        )
+        .unwrap();
+
+        // 1. Valid deployment succeeds.
+        let auth_ok = AuthorizedDeployments::new_initial(
+            "m1-lab",
+            "x86_64-linux-gnu",
+            &boot_id_a,
+            &seed_a_sha,
+        );
+        build_canonical_esp_expectation_checked(
+            &root,
+            &auth_ok,
+            &boot_id_identity,
+            &pk,
+            &exp,
+            false,
+        )
+        .unwrap();
+
+        // 2. Same-host valid Seed B bound to wrong boot_id_a MUST be rejected.
+        let auth_wrong_bid = AuthorizedDeployments::new_initial(
+            "m1-lab",
+            "x86_64-linux-gnu",
+            &boot_id_a,
+            &seed_b_sha,
+        );
+        let err_bid = build_canonical_esp_expectation_checked(
+            &root,
+            &auth_wrong_bid,
+            &boot_id_identity,
+            &pk,
+            &exp,
+            false,
+        )
+        .expect_err("seed associated with wrong boot_id must be rejected");
+        assert!(format!("{err_bid:#}").contains("computes boot_id"));
+
+        // 3. Seed below min_policy_epoch floor MUST be rejected.
+        let mut auth_floor = auth_ok;
+        auth_floor.min_policy_epoch = 2;
+        let err_floor = build_canonical_esp_expectation_checked(
+            &root,
+            &auth_floor,
+            &boot_id_identity,
+            &pk,
+            &exp,
+            false,
+        )
+        .expect_err("seed below authorized min_policy_epoch must be rejected");
+        assert!(format!("{err_floor:#}").contains("policy_epoch"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

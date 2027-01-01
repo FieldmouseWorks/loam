@@ -9,8 +9,10 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use composefs::fsverity::{FsVerityHashValue, Sha256HashValue};
+use composefs::repository::Repository;
 use loam_core::boot_trial::{
-    GC_ROOT_PIN_SCHEMA, GcRootPin, acquire_shared_switch_lock, acquire_store_lock,
+    GC_ROOT_PIN_SCHEMA, GcRootPin, acquire_shared_switch_lock,
     remove_gc_root_pin as core_remove_gc_root_pin, write_gc_root_pin as core_write_gc_root_pin,
 };
 use loam_core::durable::{
@@ -475,6 +477,10 @@ pub fn append_escalation_trace(
 /// Scoped RAII guard for temporary `/run/loam/gc-roots/tx-<tx_id>.json` pins
 /// (`M3_SPEC.md` §7.2, `S16`). Automatically removes the pin on early `?` return
 /// unless `.disarm()` is called after durable `state.json` ownership takes over.
+///
+/// The only constructor requires an already-opened verified `Repository` (under
+/// the caller's held `store.lock`) and verifies all three candidate EROFS
+/// digests via `repo.open_digest(...)` BEFORE publishing the pin.
 pub struct GcRootPinGuard {
     run_loam_root: PathBuf,
     tx_id: String,
@@ -482,13 +488,17 @@ pub struct GcRootPinGuard {
 }
 
 impl GcRootPinGuard {
-    pub fn pin(
+    pub fn pin_verified_under_store_lock(
         run_loam_root: &Path,
         tx_id: &str,
         seed_sha256: &str,
         seed: &SeedManifest,
+        repo: &Repository<Sha256HashValue>,
     ) -> Result<Self> {
-        write_gc_root_pin(run_loam_root, tx_id, seed_sha256, seed)?;
+        validate_tx_id_token(tx_id)?;
+        repo.require_verity()
+            .context("composefs repo require_verity failed before GC pin publication")?;
+        verify_candidate_digests_and_write_pin(run_loam_root, tx_id, seed_sha256, seed, repo)?;
         Ok(Self {
             run_loam_root: run_loam_root.to_path_buf(),
             tx_id: tx_id.to_string(),
@@ -499,6 +509,41 @@ impl GcRootPinGuard {
     pub fn disarm(mut self) {
         self.armed = false;
     }
+}
+
+fn verify_candidate_digests_and_write_pin(
+    run_loam_root: &Path,
+    tx_id: &str,
+    seed_sha256: &str,
+    seed: &SeedManifest,
+    repo: &Repository<Sha256HashValue>,
+) -> Result<()> {
+    let digests = [
+        strip_digest_prefix(&seed.products.base.erofs_verity_digest, "fsverity-sha256:")?
+            .to_string(),
+        strip_digest_prefix(&seed.products.apps.erofs_verity_digest, "fsverity-sha256:")?
+            .to_string(),
+        strip_digest_prefix(
+            &seed.products.config.erofs_verity_digest,
+            "fsverity-sha256:",
+        )?
+        .to_string(),
+    ];
+    for (kind, hex) in ["base", "apps", "config"].into_iter().zip(&digests) {
+        let expected = Sha256HashValue::from_hex(hex).map_err(|e| {
+            anyhow::anyhow!("invalid candidate {kind} fsverity digest '{hex}': {e}")
+        })?;
+        repo.open_digest(&expected).with_context(|| {
+            format!("verifying candidate {kind} image fsverity-sha256:{hex} via open_digest before GC pin")
+        })?;
+    }
+    let pin = GcRootPin {
+        schema: GC_ROOT_PIN_SCHEMA,
+        id: format!("tx-{tx_id}"),
+        seed_sha256: seed_sha256.to_string(),
+        erofs_digests: digests,
+    };
+    core_write_gc_root_pin(run_loam_root, &pin)
 }
 
 impl Drop for GcRootPinGuard {
@@ -752,37 +797,6 @@ pub fn load_test_fault_config(has_trusted_initrd_probe: bool) -> TestFaultConfig
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
-pub fn write_gc_root_pin(
-    run_loam_root: &Path,
-    tx_id: &str,
-    seed_sha256: &str,
-    seed: &SeedManifest,
-) -> Result<()> {
-    validate_tx_id_token(tx_id)?;
-    let _store_lock = if run_loam_root == Path::new(RUN_LOAM_DIR) {
-        Some(acquire_store_lock(std::time::Duration::from_secs(15))?)
-    } else {
-        None
-    };
-    let pin = GcRootPin {
-        schema: GC_ROOT_PIN_SCHEMA,
-        id: format!("tx-{tx_id}"),
-        seed_sha256: seed_sha256.to_string(),
-        erofs_digests: [
-            strip_digest_prefix(&seed.products.base.erofs_verity_digest, "fsverity-sha256:")?
-                .to_string(),
-            strip_digest_prefix(&seed.products.apps.erofs_verity_digest, "fsverity-sha256:")?
-                .to_string(),
-            strip_digest_prefix(
-                &seed.products.config.erofs_verity_digest,
-                "fsverity-sha256:",
-            )?
-            .to_string(),
-        ],
-    };
-    core_write_gc_root_pin(run_loam_root, &pin)
-}
-
 pub fn remove_gc_root_pin(run_loam_root: &Path, tx_id: &str) {
     if validate_tx_id_token(tx_id).is_ok() {
         let _ = core_remove_gc_root_pin(run_loam_root, &format!("tx-{tx_id}"));
@@ -911,6 +925,98 @@ mod tests {
             .unwrap()
             .expect("marker");
         assert_eq!(dm.terminal_state, TxPhase::Confirmed);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_root_pin_refuses_unverified_or_missing_candidate_images_without_writing_pin() {
+        use composefs::fsverity::Algorithm;
+        use composefs::repository::RepositoryConfig;
+        use loam_core::seed::{
+            AppsProduct, BaseProduct, ConfigProduct, EROFS_IMAGE_FORMAT, SeedEvidence,
+            SeedProducts, StateProduct, UnsignedSeedManifest, generate_ed25519_keypair, sign_seed,
+        };
+        use rustix::fs::CWD;
+        use std::collections::BTreeMap;
+
+        let base = if Path::new("/data/scratch/loam-m1").is_dir() {
+            PathBuf::from("/data/scratch/loam-m1/tmp")
+        } else {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/loam-switch-test-tmp")
+        };
+        fs::create_dir_all(&base).unwrap();
+        let dir = base.join(format!("gc-pin-verify-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let run_root = dir.join("run");
+        let repo_dir = dir.join("repo");
+        fs::create_dir_all(&run_root).unwrap();
+
+        let cfg = RepositoryConfig::new(Algorithm::for_hash::<Sha256HashValue>()).set_insecure();
+        let (repo, _) = Repository::<Sha256HashValue>::init_path(CWD, &repo_dir, cfg).unwrap();
+
+        let (sk, _) = generate_ed25519_keypair().unwrap();
+        let unsigned = UnsignedSeedManifest {
+            format: 1,
+            host: "m1-lab".into(),
+            target: "x86_64-linux-gnu".into(),
+            policy_epoch: 1,
+            products: SeedProducts {
+                base: BaseProduct {
+                    erofs_verity_digest: format!("fsverity-sha256:{}", "1".repeat(64)),
+                    image_format: EROFS_IMAGE_FORMAT.into(),
+                    abi_id: format!("sha256:{}", "a".repeat(64)),
+                    kernel_sha256: format!("sha256:{}", "2".repeat(64)),
+                    initrd_sha256: format!("sha256:{}", "3".repeat(64)),
+                    microcode_sha256: None,
+                    cmdline_policy: None,
+                },
+                apps: AppsProduct {
+                    erofs_verity_digest: format!("fsverity-sha256:{}", "5".repeat(64)),
+                    image_format: EROFS_IMAGE_FORMAT.into(),
+                    requires_base: format!("sha256:{}", "a".repeat(64)),
+                    entries: BTreeMap::new(),
+                },
+                config: ConfigProduct {
+                    erofs_verity_digest: format!("fsverity-sha256:{}", "6".repeat(64)),
+                    image_format: EROFS_IMAGE_FORMAT.into(),
+                    boot_critical_digest: format!("sha256:{}", "7".repeat(64)),
+                },
+                state: StateProduct {
+                    digest: format!("sha256:{}", "8".repeat(64)),
+                },
+            },
+            evidence: SeedEvidence {
+                host_git_rev: Some("rev1".into()),
+                lock_sha256: format!("sha256:{}", "4".repeat(64)),
+                built_at: "2026-12-31T00:00:00Z".into(),
+            },
+        };
+        let (seed, _, seed_sha) = sign_seed(unsigned, &sk, "k1").unwrap();
+
+        // 1. Public API rejects unverified repo before writing any pin.
+        let Err(verity_err) = GcRootPinGuard::pin_verified_under_store_lock(
+            &run_root,
+            "txdeadbeef",
+            &seed_sha,
+            &seed,
+            &repo,
+        ) else {
+            panic!("insecure repo must refuse pin publication");
+        };
+        assert!(format!("{verity_err:#}").contains("require_verity"));
+        assert!(!run_root.join("gc-roots/tx-txdeadbeef.json").exists());
+
+        // 2. Digest verification rejects missing candidate images via open_digest before writing any pin.
+        let missing_err = verify_candidate_digests_and_write_pin(
+            &run_root,
+            "txdeadbeef",
+            &seed_sha,
+            &seed,
+            &repo,
+        )
+        .expect_err("missing candidate image must fail open_digest before pin write");
+        assert!(format!("{missing_err:#}").contains("open_digest"));
+        assert!(!run_root.join("gc-roots/tx-txdeadbeef.json").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

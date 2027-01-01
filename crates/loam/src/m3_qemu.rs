@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use loam_core::{REPORT_BEGIN, REPORT_END};
 
+use crate::m2_suite::{collect_qmp_lines, create_short_exclusive_qmp_dir, parse_qmp_reboot_events};
 use crate::scratch::{confine_scratch_file, ensure_confined_dir, write_new_scratch_file};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +68,10 @@ pub struct M3VmRunResult {
     pub serial_stdout: String,
     pub qemu_stderr: String,
     pub reports: Vec<serde_json::Value>,
+    pub qmp_connected: bool,
+    pub qmp_guest_reset: bool,
+    pub qmp_guest_poweroff: bool,
+    pub qmp_events: Vec<String>,
 }
 
 /// Discovers OVMF x86_64 code + vars firmware images relative to
@@ -125,7 +130,7 @@ fn resolve_executable_in_path(bin: &str) -> Result<PathBuf> {
     bail!("executable '{bin}' not found in PATH")
 }
 
-fn build_m3_qemu_command(opts: &M3VmOptions, run_dir: &Path) -> Result<Command> {
+fn build_m3_qemu_command(opts: &M3VmOptions, run_dir: &Path, qmp_sock: &Path) -> Result<Command> {
     let mut cmd = Command::new("qemu-system-x86_64");
     cmd.env("TMPDIR", &opts.tmpdir).args([
         "-machine",
@@ -142,6 +147,8 @@ fn build_m3_qemu_command(opts: &M3VmOptions, run_dir: &Path) -> Result<Command> 
         "none",
         "-serial",
         "stdio",
+        "-qmp",
+        &format!("unix:{},server=on,wait=off", qmp_sock.display()),
     ]);
     if !opts.allow_reboot {
         cmd.arg("-no-reboot");
@@ -207,7 +214,18 @@ pub fn run_m3_installed_vm(opts: &M3VmOptions) -> Result<M3VmRunResult> {
     let run_dir = ensure_confined_dir(&opts.run_dir)?;
     let start = Instant::now();
 
-    let mut cmd = build_m3_qemu_command(opts, &run_dir)?;
+    struct QmpDirGuard(PathBuf);
+    impl Drop for QmpDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let qmp_dir = create_short_exclusive_qmp_dir(&opts.tmpdir)?;
+    let _qmp_guard = QmpDirGuard(qmp_dir.clone());
+    let qmp_sock = qmp_dir.join("s");
+
+    let mut cmd = build_m3_qemu_command(opts, &run_dir, &qmp_sock)?;
 
     let mut child = cmd
         .spawn()
@@ -215,6 +233,10 @@ pub fn run_m3_installed_vm(opts: &M3VmOptions) -> Result<M3VmRunResult> {
     let mut stdout_pipe = child.stdout.take().context("missing qemu stdout")?;
     let mut stderr_pipe = child.stderr.take().context("missing qemu stderr")?;
     let stdin_opt = child.stdin.take();
+    let qmp_sock_for_thread = qmp_sock.clone();
+    let qmp_read_timeout = opts.timeout + Duration::from_secs(10);
+    let qmp_thread =
+        thread::spawn(move || collect_qmp_lines(&qmp_sock_for_thread, qmp_read_timeout));
 
     let serial_buf = Arc::new(Mutex::new(String::new()));
     let serial_buf_reader = Arc::clone(&serial_buf);
@@ -275,6 +297,8 @@ pub fn run_m3_installed_vm(opts: &M3VmOptions) -> Result<M3VmRunResult> {
 
     let _ = stdout_thread.join();
     let qemu_stderr = stderr_thread.join().unwrap_or_default();
+    let (qmp_connected, qmp_lines) = qmp_thread.join().unwrap_or((false, Vec::new()));
+    let parsed_qmp = parse_qmp_reboot_events(&qmp_lines);
     let serial_stdout = serial_buf.lock().expect("serial mutex").clone();
     let reports = extract_all_reports(&serial_stdout);
 
@@ -285,6 +309,10 @@ pub fn run_m3_installed_vm(opts: &M3VmOptions) -> Result<M3VmRunResult> {
         serial_stdout,
         qemu_stderr,
         reports,
+        qmp_connected,
+        qmp_guest_reset: parsed_qmp.saw_guest_reset,
+        qmp_guest_poweroff: parsed_qmp.saw_guest_poweroff,
+        qmp_events: parsed_qmp.events,
     })
 }
 

@@ -20,12 +20,13 @@ use crate::cache::{
     compute_base_cache_key, compute_config_cache_key,
 };
 use crate::classify::BuildReason;
-use crate::initrd::pack_builder_assets;
+use crate::initrd::{pack_builder_assets, verify_fhs_elf};
 use crate::ir::LinkedHost;
 use crate::lock::{LockedPackage, LockedRepo, sha256_file};
 use crate::render::RenderedConfig;
 use crate::scratch::{
-    confine_scratch_file, publish_new_scratch_file_no_replace, unlink_confined_scratch_file,
+    confine_scratch_file, ensure_confined_dir, publish_new_scratch_file_no_replace,
+    unlink_confined_scratch_file, write_new_scratch_file,
 };
 use crate::seed_lock::{SeedLock, VerifiedSeedCache, ZfsSourceLock};
 use crate::tier3::{STORE_SIZE_BYTES, create_sparse_raw_disk};
@@ -144,6 +145,7 @@ impl WarmProductSession {
         let in_dir = run_dir.join("in");
         let (keyring_filename, _staged_specs) =
             stage_warm_appliance_inputs(lock, verified, vendor_baseline, &in_dir)?;
+        stage_guest_overlay_binaries(&in_dir, &loam_init, &loam_agent)?;
         let staged_workspace = in_dir.join("workspace");
         let overlay = create_builder_overlay(
             &verified.builder_image,
@@ -737,6 +739,18 @@ fn verify_and_select_locked_pkgs(
         });
     }
     Ok((specs, zfs_specs))
+}
+
+fn stage_guest_overlay_binaries(in_dir: &Path, loam_init: &Path, loam_agent: &Path) -> Result<()> {
+    let dst_dir = ensure_confined_dir(&in_dir.join("guest-bins"))?;
+    for (src, name) in [(loam_init, "loam-init"), (loam_agent, "loam-agent")] {
+        let bytes = std::fs::read(src)
+            .with_context(|| format!("reading {name} {} for closure packing", src.display()))?;
+        verify_fhs_elf(&bytes).with_context(|| format!("verifying FHS ELF linkage for {name}"))?;
+        let dst = write_new_scratch_file(&dst_dir.join(name), &bytes)?;
+        std::fs::set_permissions(&dst, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

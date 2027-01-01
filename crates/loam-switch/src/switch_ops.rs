@@ -237,18 +237,14 @@ fn admit_and_stage_loop(
     window_secs: u64,
     allow_downgrade: bool,
 ) -> SwitchResult<AdmitOutcome> {
-    // S16: Authenticate the candidate seed and pin its digest with a scoped RAII
-    // guard BEFORE mounting or staging; disarm ONLY once durable `state.json`
-    // (`Arming`) assumes ownership!
+    // Authenticate the candidate seed first; `stage_candidate_lock_free` opens
+    // the verified composefs repo under `store.lock`, verifies all three
+    // candidate digests via `open_digest`, and publishes the scoped GC pin
+    // under that same `store.lock`. Disarm ONLY once durable `state.json`
+    // (`Arming`) assumes ownership.
     let (cand_seed_bytes, cand_seed_sha256, cand_seed) =
         verify_candidate_seed_file(anchor, seed_path)?;
-    let pin_guard = GcRootPinGuard::pin(
-        Path::new(crate::state::RUN_LOAM_DIR),
-        tx_id,
-        &cand_seed_sha256,
-        &cand_seed,
-    )
-    .map_err(|e| SwitchError::operational(format!("pinning candidate gc-root: {e:#}")))?;
+    let mut pin_guard: Option<GcRootPinGuard> = None;
 
     for _attempt in 0..MAX_REVISION_RETRIES {
         let (auth_snap, running_seed_sha) = {
@@ -291,6 +287,7 @@ fn admit_and_stage_loop(
             cand_seed.clone(),
             &auth_snap,
             &running_seed_sha,
+            &mut pin_guard,
         )?;
 
         match try_admit_under_locks(
@@ -312,8 +309,10 @@ fn admit_and_stage_loop(
             }
             LockAdmitStep::RetryRevisionDrift => {}
             LockAdmitStep::Done(outcome) => {
-                if matches!(*outcome, AdmitOutcome::Arming(_, _)) {
-                    pin_guard.disarm();
+                if matches!(*outcome, AdmitOutcome::Arming(_, _))
+                    && let Some(guard) = pin_guard.take()
+                {
+                    guard.disarm();
                 }
                 return Ok(*outcome);
             }

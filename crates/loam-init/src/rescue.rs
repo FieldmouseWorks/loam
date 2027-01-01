@@ -74,8 +74,10 @@ fn execute_rescue_smoke(boot_identity: &loam_core::disk::BootIdentity) -> Rescue
     let krel = sys::kernel_release();
     match (|| -> Result<String> {
         let import_dir = Path::new("/run/loam/import-devs");
+        let expected_members = boot_identity.initial_member_serials.len().max(1);
         let members = discover_and_stage_bf00_members(
             boot_identity.zfs_part_num,
+            expected_members,
             import_dir,
             Duration::from_secs(15),
         )?;
@@ -84,6 +86,7 @@ fn execute_rescue_smoke(boot_identity: &loam_core::disk::BootIdentity) -> Rescue
         import_and_verify_pool_by_guid(
             &boot_identity.pool_name,
             &boot_identity.pool_guid,
+            boot_identity.zfs_part_num,
             import_dir,
             Duration::from_secs(15),
         )?;

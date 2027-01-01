@@ -251,6 +251,7 @@ fn dispatch_m3_request(
             let repo = state.require_repo()?;
             Ok(handle_pack_boot_closures(
                 repo,
+                &state.in_dir,
                 &base_erofs_verity_digest,
                 &expected_kernel_release,
                 include_rescue_9p,

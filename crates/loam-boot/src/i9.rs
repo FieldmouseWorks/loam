@@ -1,0 +1,404 @@
+//! Complete `I9` pool-feature compatibility verification across booted `base`,
+//! all retained deployments' verified `base` EROFS images, and authenticated
+//! independent `rescue` capabilities & durable payloads (`M3_SPEC.md` §6.4, §7.2).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+use composefs::fsverity::{FsVerityHashValue, Sha256HashValue};
+use composefs::mount::{MountOptions, mount_at};
+use composefs::repository::{IntegrityPolicy, Repository, VerityState};
+use loam_core::boot_auth::{AuthorizedDeployments, SEEDS_REL_DIR, compute_boot_id};
+use loam_core::boot_trial::{
+    BOOT_PAYLOADS_REL_DIR, RUN_LOAM_ROOT, acquire_store_lock, verify_rescue_manifest,
+};
+use loam_core::disk::BootIdentity;
+use loam_core::durable::{
+    BoundedFlock, random_tx_id, read_confined_root_owned_file_under,
+    sha256_confined_root_owned_file_under_bounded,
+};
+use loam_core::seed::{AuthPolicy, TrustExpectation, strip_digest_prefix, verify_seed};
+use loam_core::zfs_compat::{
+    ZFS_FEATURES_USR_REL, ZfsFeaturesManifest, parse_zpool_get_all_output,
+    verify_pool_feature_compatibility,
+};
+use rustix::fs::CWD;
+use rustix::mount::{UnmountFlags, unmount};
+
+use crate::esp::{MAX_BOOT_PAYLOAD_BYTES, query_zpool_health_and_properties};
+
+/// Opens a `composefs` repository with a bounded timeout against external
+/// exclusive repository flocks (`M3_SPEC.md` §7.2), enforcing `require_verity()`
+/// and `IntegrityPolicy::Explicit(VerityState::Enabled)`.
+pub fn open_verified_repo_bounded(
+    repo_path: &Path,
+    timeout: Duration,
+) -> Result<Repository<Sha256HashValue>> {
+    let start = Instant::now();
+    // Acquire a non-blocking bounded shared flock directly on the repository
+    // directory first. Holding LOCK_SH here prevents any concurrent LOCK_EX
+    // from stalling composefs's internal flock(LOCK_SH) inside open_path.
+    let _dir_shared = BoundedFlock::acquire_shared_dir(repo_path, timeout)
+        .map_err(|e| anyhow::anyhow!("bounded shared lock on composefs repo: {e}"))?;
+
+    let remaining = timeout
+        .saturating_sub(start.elapsed())
+        .max(Duration::from_millis(50));
+    let owned_path = repo_path.to_path_buf();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let res = Repository::<Sha256HashValue>::open_path(CWD, &owned_path);
+        let _ = tx.send(res);
+    });
+
+    let mut repo = match rx.recv_timeout(remaining) {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            bail!(
+                "opening composefs repository '{}': {e:#}",
+                repo_path.display()
+            );
+        }
+        Err(_) => {
+            bail!(
+                "timed out waiting {}ms opening composefs repository '{}'",
+                timeout.as_millis(),
+                repo_path.display()
+            );
+        }
+    };
+    repo.require_verity()
+        .context("composefs store repository failed require_verity()")?;
+    repo.set_integrity_policy(IntegrityPolicy::Explicit(VerityState::Enabled))
+        .context("setting Explicit(VerityState::Enabled) on composefs store repository")?;
+    Ok(repo)
+}
+
+/// Verifies the complete `I9` intersection of RW-supported OpenZFS features
+/// across:
+/// 1. Booted verified `/usr/share/loam/zfs-features.json`,
+/// 2. Authenticated persisted `rescue-manifest.json` AND verified durable
+///    rescue payloads (`vmlinuz`, `initrd`, optional `microcode.img`),
+/// 3. Every retained deployment slot in `authorized.json` (loading each
+///    distinct retained `base` EROFS image's verified `zfs-features.json`
+///    under `store.lock`).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_complete_pool_i9(
+    persist_root: &Path,
+    boot_identity: &BootIdentity,
+    authorized: &AuthorizedDeployments,
+    booted_base_verity_digest: &str,
+    store_repo_path: &str,
+    pubkey: &[u8; 32],
+    expectation: &TrustExpectation,
+    lock_timeout: Duration,
+) -> Result<String> {
+    let (health, props_text) = query_zpool_health_and_properties(&boot_identity.pool_name)?;
+    let parsed_pool = parse_zpool_get_all_output(&props_text)?;
+
+    let booted_feat_bytes =
+        read_confined_root_owned_file_under(Path::new("/usr"), Path::new(ZFS_FEATURES_USR_REL))
+            .context("reading /usr/share/loam/zfs-features.json")?;
+    let booted_feat: ZfsFeaturesManifest = serde_json::from_slice(&booted_feat_bytes)
+        .context("parsing /usr/share/loam/zfs-features.json")?;
+    booted_feat.validate()?;
+
+    // 1. Authenticate installed independent rescue manifest AND its durable payloads.
+    let rescue_manifest =
+        authenticate_rescue_for_i9(persist_root, authorized, pubkey, expectation)?;
+
+    // 2. Authenticate every retained deployment Seed and collect distinct base digests.
+    let retained_bases = collect_retained_slot_bases(
+        persist_root,
+        authorized,
+        booted_base_verity_digest,
+        pubkey,
+        expectation,
+    )?;
+
+    // 3. Load verified ZfsFeaturesManifest from any retained base image that
+    //    differs from the currently booted verified /usr.
+    let mut base_features: BTreeMap<String, ZfsFeaturesManifest> = BTreeMap::new();
+    base_features.insert(booted_base_verity_digest.to_string(), booted_feat.clone());
+    if !retained_bases.extra_base_digests.is_empty() {
+        let _store_lock = acquire_store_lock(lock_timeout)
+            .context("acquiring store.lock for retained base I9 verification")?;
+        let repo = open_verified_repo_bounded(Path::new(store_repo_path), lock_timeout)?;
+        for digest_str in &retained_bases.extra_base_digests {
+            let feat = read_zfs_features_from_verified_base(&repo, digest_str)?;
+            base_features.insert(digest_str.clone(), feat);
+        }
+    }
+
+    // 4. Verify complete I9 intersection across booted base, installed rescue,
+    //    and every retained deployment.
+    let mut required_sets: Vec<(String, &BTreeMap<String, String>)> =
+        Vec::with_capacity(2 + retained_bases.slot_base_digests.len());
+    required_sets.push((
+        "booted base".to_string(),
+        &booted_feat.supported_rw_features,
+    ));
+    required_sets.push((
+        "installed rescue".to_string(),
+        &rescue_manifest.supported_rw_features,
+    ));
+    for (label, digest_str) in &retained_bases.slot_base_digests {
+        let feat = base_features
+            .get(digest_str)
+            .with_context(|| format!("missing loaded zfs-features for base '{digest_str}'"))?;
+        required_sets.push((label.clone(), &feat.supported_rw_features));
+    }
+    let borrowed: Vec<(&str, &BTreeMap<String, String>)> = required_sets
+        .iter()
+        .map(|(l, m)| (l.as_str(), *m))
+        .collect();
+
+    verify_pool_feature_compatibility(
+        &parsed_pool,
+        &boot_identity.pool_compatibility,
+        &boot_identity.pinned_profile_feature_guids,
+        &booted_feat.supported_rw_features,
+        &borrowed,
+    )?;
+    Ok(health)
+}
+
+fn authenticate_rescue_for_i9(
+    persist_root: &Path,
+    authorized: &AuthorizedDeployments,
+    pubkey: &[u8; 32],
+    expectation: &TrustExpectation,
+) -> Result<loam_core::boot_trial::RescueManifest> {
+    let rescue_rel_dir = Path::new(BOOT_PAYLOADS_REL_DIR).join("rescue");
+    let rescue_manifest_bytes = read_confined_root_owned_file_under(
+        persist_root,
+        &rescue_rel_dir.join("rescue-manifest.json"),
+    )
+    .context("reading persisted rescue-manifest.json for I9 gate")?;
+    let rescue_manifest = verify_rescue_manifest(
+        &rescue_manifest_bytes,
+        pubkey,
+        expectation,
+        authorized.min_rescue_epoch,
+    )
+    .context("authenticating persisted rescue-manifest.json for I9 gate")?;
+    verify_durable_payload_sha(
+        persist_root,
+        &rescue_rel_dir.join("vmlinuz"),
+        &rescue_manifest.kernel_sha256,
+    )?;
+    verify_durable_payload_sha(
+        persist_root,
+        &rescue_rel_dir.join("initrd"),
+        &rescue_manifest.initrd_sha256,
+    )?;
+    if let Some(ucode_sha) = &rescue_manifest.microcode_sha256 {
+        verify_durable_payload_sha(
+            persist_root,
+            &rescue_rel_dir.join("microcode.img"),
+            ucode_sha,
+        )?;
+    }
+    Ok(rescue_manifest)
+}
+
+struct RetainedSlotBases {
+    slot_base_digests: Vec<(String, String)>,
+    extra_base_digests: BTreeSet<String>,
+}
+
+fn collect_retained_slot_bases(
+    persist_root: &Path,
+    authorized: &AuthorizedDeployments,
+    booted_base_verity_digest: &str,
+    pubkey: &[u8; 32],
+    expectation: &TrustExpectation,
+) -> Result<RetainedSlotBases> {
+    let retained_slots = authorized.all_retained_slots();
+    let mut slot_base_digests: Vec<(String, String)> = Vec::with_capacity(retained_slots.len());
+    let mut extra_base_digests: BTreeSet<String> = BTreeSet::new();
+    let mut verified_seed_bases: BTreeMap<String, String> = BTreeMap::new();
+
+    for slot in &retained_slots {
+        let base_digest = if let Some(cached) = verified_seed_bases.get(&slot.seed_sha256) {
+            cached.clone()
+        } else {
+            let seed_rel = Path::new(SEEDS_REL_DIR).join(format!("{}.json", slot.seed_sha256));
+            let seed_bytes = read_confined_root_owned_file_under(persist_root, &seed_rel)
+                .with_context(|| {
+                    format!(
+                        "reading retained seed {} ({}[{}]) for I9 gate",
+                        slot.seed_sha256, slot.boot_id, slot.slot
+                    )
+                })?;
+            let policy = AuthPolicy {
+                format: 1,
+                min_policy_epoch: authorized.min_policy_epoch,
+                authorized_seeds: Some(vec![slot.seed_sha256.clone()]),
+            };
+            let seed = verify_seed(
+                &seed_bytes,
+                &slot.seed_sha256,
+                pubkey,
+                expectation,
+                Some(&policy),
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "verifying retained seed {} ({}[{}]) for I9 gate: {e}",
+                    slot.seed_sha256,
+                    slot.boot_id,
+                    slot.slot
+                )
+            })?;
+            let computed_boot_id = compute_boot_id(&seed)?;
+            ensure!(
+                computed_boot_id == slot.boot_id,
+                "retained seed {} computes boot_id '{computed_boot_id}', expected '{}'",
+                slot.seed_sha256,
+                slot.boot_id
+            );
+            let bd = seed.products.base.erofs_verity_digest.clone();
+            verified_seed_bases.insert(slot.seed_sha256.clone(), bd.clone());
+            bd
+        };
+
+        if base_digest != booted_base_verity_digest {
+            extra_base_digests.insert(base_digest.clone());
+        }
+        slot_base_digests.push((
+            format!("retained {}[{}]", slot.boot_id, slot.slot),
+            base_digest,
+        ));
+    }
+    Ok(RetainedSlotBases {
+        slot_base_digests,
+        extra_base_digests,
+    })
+}
+
+fn verify_durable_payload_sha(
+    persist_root: &Path,
+    rel_path: &Path,
+    expected_prefixed: &str,
+) -> Result<()> {
+    let expected_hex = strip_digest_prefix(expected_prefixed, "sha256:")
+        .with_context(|| format!("invalid expected sha256 digest '{expected_prefixed}'"))?;
+    let actual = sha256_confined_root_owned_file_under_bounded(
+        persist_root,
+        rel_path,
+        MAX_BOOT_PAYLOAD_BYTES,
+    )
+    .with_context(|| {
+        format!(
+            "verifying durable rescue payload {}",
+            persist_root.join(rel_path).display()
+        )
+    })?;
+    ensure!(
+        actual == expected_hex,
+        "durable rescue payload {} sha256 mismatch (got {actual}, expected {expected_hex})",
+        persist_root.join(rel_path).display()
+    );
+    Ok(())
+}
+
+fn read_zfs_features_from_verified_base(
+    repo: &Repository<Sha256HashValue>,
+    base_erofs_verity_digest: &str,
+) -> Result<ZfsFeaturesManifest> {
+    repo.require_verity()?;
+    let hex = strip_digest_prefix(base_erofs_verity_digest, "fsverity-sha256:")?;
+    let digest = Sha256HashValue::from_hex(hex)
+        .map_err(|e| anyhow::anyhow!("invalid retained base verity digest '{hex}': {e}"))?;
+
+    struct TempMountGuard(PathBuf);
+    impl Drop for TempMountGuard {
+        fn drop(&mut self) {
+            let _ = unmount(&self.0, UnmountFlags::DETACH);
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let token = random_tx_id()?;
+    let mnt_dir = Path::new(RUN_LOAM_ROOT).join(format!("i9-base-{}", &token[..12]));
+    fs::create_dir_all(&mnt_dir)
+        .with_context(|| format!("creating temp I9 mountpoint {}", mnt_dir.display()))?;
+    let _guard = TempMountGuard(mnt_dir.clone());
+
+    let mnt_fd = repo
+        .mount_digest(&digest, &MountOptions::default())
+        .with_context(|| {
+            format!("mounting verified retained base image '{base_erofs_verity_digest}'")
+        })?;
+    mount_at(mnt_fd, CWD, &mnt_dir).with_context(|| {
+        format!(
+            "attaching verified retained base image at {}",
+            mnt_dir.display()
+        )
+    })?;
+
+    let feat_bytes = read_confined_root_owned_file_under(&mnt_dir, Path::new(ZFS_FEATURES_USR_REL))
+        .with_context(|| {
+            format!(
+                "reading {ZFS_FEATURES_USR_REL} from retained base '{base_erofs_verity_digest}'"
+            )
+        })?;
+    let feat: ZfsFeaturesManifest = serde_json::from_slice(&feat_bytes).with_context(|| {
+        format!("parsing {ZFS_FEATURES_USR_REL} from retained base '{base_erofs_verity_digest}'")
+    })?;
+    feat.validate()?;
+    Ok(feat)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::fs::{FlockOperation, Mode, OFlags, flock, openat};
+    use std::fs::File;
+
+    #[test]
+    fn open_verified_repo_bounded_times_out_when_exclusive_flock_held() {
+        let base = if Path::new("/data/scratch/loam-m1").is_dir() {
+            PathBuf::from("/data/scratch/loam-m1/tmp")
+        } else {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/loam-boot-test-tmp")
+        };
+        fs::create_dir_all(&base).unwrap();
+        let repo_dir = base.join(format!("i9-flock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&repo_dir);
+        fs::create_dir_all(&repo_dir).unwrap();
+
+        let fd = openat(
+            CWD,
+            &repo_dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let held = File::from(fd);
+        flock(&held, FlockOperation::NonBlockingLockExclusive).unwrap();
+
+        let start = Instant::now();
+        let Err(err) = open_verified_repo_bounded(&repo_dir, Duration::from_millis(120)) else {
+            panic!("must time out when external exclusive repo flock is held");
+        };
+        let elapsed = start.elapsed();
+        assert!(
+            format!("{err:#}").contains("timed out"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "bounded repo open stalled for {elapsed:?}"
+        );
+
+        drop(held);
+        let _ = fs::remove_dir_all(&repo_dir);
+    }
+}
