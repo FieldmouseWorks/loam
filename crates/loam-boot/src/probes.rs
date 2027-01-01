@@ -177,7 +177,7 @@ pub struct VerifiedCurrentMounts {
 pub(crate) fn verify_current_product_mounts(
     anchor: &TrustAnchor,
     min_policy_epoch: u64,
-    expected_seed_sha256: Option<&str>,
+    expected_seed_sha256: &str,
 ) -> Result<VerifiedCurrentMounts> {
     let (seed_sha256, seed, apps_mount, config_mount) = resolve_and_verify_current_generation(
         Path::new(RUN_LOAM_ROOT),
@@ -227,7 +227,7 @@ fn resolve_and_verify_current_generation(
     min_policy_epoch: u64,
     expected_boot_id: &str,
     expected_base_verity_digest: &str,
-    expected_seed_sha256: Option<&str>,
+    expected_seed_sha256: &str,
     require_root_owned: bool,
 ) -> Result<(String, SeedManifest, PathBuf, PathBuf)> {
     let current_link = run_loam_root.join("current");
@@ -261,15 +261,17 @@ fn resolve_and_verify_current_generation(
         .to_str()
         .filter(|s| !s.contains('/'))
         .with_context(|| format!("invalid generation target '{}'", cur_target.display()))?;
+    validate_raw_sha256(
+        expected_seed_sha256,
+        "expected current generation seed_sha256",
+    )?;
     validate_raw_sha256(seed_hex, "current generation seed_sha256")?;
-    if let Some(exp) = expected_seed_sha256 {
-        ensure!(
-            seed_hex == exp,
-            "/run/loam/current points to seed '{seed_hex}', expected '{exp}'"
-        );
-    }
+    ensure!(
+        seed_hex == expected_seed_sha256,
+        "/run/loam/current points to seed '{seed_hex}', expected authorized seed '{expected_seed_sha256}'"
+    );
 
-    let gen_dir = expected_gen_prefix.join(seed_hex);
+    let gen_dir = expected_gen_prefix.join(expected_seed_sha256);
     let seed_bytes = if require_root_owned {
         read_confined_root_owned_file_under(&gen_dir, Path::new("seed.json"))
             .context("reading authenticated current generation seed.json")?
@@ -277,16 +279,24 @@ fn resolve_and_verify_current_generation(
         fs::read(gen_dir.join("seed.json")).context("reading generation seed.json")?
     };
     ensure!(
-        sha256_hex(&seed_bytes) == seed_hex,
-        "generation seed.json sha256 mismatch for '{seed_hex}'"
+        sha256_hex(&seed_bytes) == expected_seed_sha256,
+        "generation seed.json sha256 mismatch for '{expected_seed_sha256}'"
     );
     let policy = AuthPolicy {
         format: 1,
         min_policy_epoch,
-        authorized_seeds: Some(vec![seed_hex.to_string()]),
+        authorized_seeds: Some(vec![expected_seed_sha256.to_string()]),
     };
-    let seed = verify_seed(&seed_bytes, seed_hex, pubkey, expectation, Some(&policy))
-        .map_err(|e| anyhow::anyhow!("authenticating current generation seed '{seed_hex}': {e}"))?;
+    let seed = verify_seed(
+        &seed_bytes,
+        expected_seed_sha256,
+        pubkey,
+        expectation,
+        Some(&policy),
+    )
+    .map_err(|e| {
+        anyhow::anyhow!("authenticating current generation seed '{expected_seed_sha256}': {e}")
+    })?;
     ensure!(
         seed.products.base.erofs_verity_digest == expected_base_verity_digest,
         "current generation seed base digest '{}' != booted '{}'",
@@ -610,14 +620,12 @@ mod tests {
         let _ = fs::remove_dir_all(&sys_net);
     }
 
-    #[test]
-    fn resolve_current_generation_binds_symlinks_to_signed_seed_digests() {
-        let root = test_dir("gen-signed");
-        let run_root = root.join("run/loam");
+    fn sample_signed_seed_fixture(
+        base_h: &str,
+        apps_h: &str,
+        cfg_h: &str,
+    ) -> ([u8; 32], SeedManifest, Vec<u8>, String) {
         let (sk, pk) = generate_ed25519_keypair().unwrap();
-        let base_h = "1".repeat(64);
-        let apps_h = "2".repeat(64);
-        let cfg_h = "3".repeat(64);
         let abi_h = "4".repeat(64);
         let (seed, seed_bytes, seed_sha) = sign_seed(
             UnsignedSeedManifest {
@@ -660,6 +668,17 @@ mod tests {
             "k1",
         )
         .unwrap();
+        (pk, seed, seed_bytes, seed_sha)
+    }
+
+    #[test]
+    fn resolve_current_generation_binds_symlinks_to_signed_seed_digests() {
+        let root = test_dir("gen-signed");
+        let run_root = root.join("run/loam");
+        let base_h = "1".repeat(64);
+        let apps_h = "2".repeat(64);
+        let cfg_h = "3".repeat(64);
+        let (pk, seed, seed_bytes, seed_sha) = sample_signed_seed_fixture(&base_h, &apps_h, &cfg_h);
         let boot_id = compute_boot_id(&seed).unwrap();
         let exp = TrustExpectation {
             host: "m1-lab".into(),
@@ -680,13 +699,30 @@ mod tests {
             1,
             &boot_id,
             &format!("fsverity-sha256:{base_h}"),
-            Some(&seed_sha),
+            &seed_sha,
             false,
         )
         .unwrap();
         assert_eq!(resolved_sha, seed_sha);
         assert_eq!(apps_p, PathBuf::from(format!("/opt/loam/apps/{apps_h}")));
         assert_eq!(cfg_p, PathBuf::from(format!("/opt/loam/configs/{cfg_h}")));
+
+        // S8: A different signed (unconfirmed) generation MUST be rejected when
+        // expected_seed_sha256 is bound to the active deployment's current_confirmed.
+        let other_expected = "9".repeat(64);
+        assert!(
+            resolve_and_verify_current_generation(
+                &run_root,
+                &pk,
+                &exp,
+                1,
+                &boot_id,
+                &format!("fsverity-sha256:{base_h}"),
+                &other_expected,
+                false,
+            )
+            .is_err()
+        );
 
         // Substituting a different syntactically valid config digest symlink MUST fail!
         fs::remove_file(gen_dir.join("config")).unwrap();
@@ -703,7 +739,7 @@ mod tests {
                 1,
                 &boot_id,
                 &format!("fsverity-sha256:{base_h}"),
-                Some(&seed_sha),
+                &seed_sha,
                 false,
             )
             .is_err()

@@ -27,12 +27,8 @@
 //!      reconciliation (`trial == None`) and `E_BOOT_PREVIOUSLY_FAILED` on replay.
 
 use std::fs;
-use std::io::ErrorKind;
-use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -355,34 +351,22 @@ fn run_case_trial_promote_and_gc(
     let script = render_promote_and_gc_script(boot_id_a, bundle_b);
     write_new_scratch_file(&share_dir.join("run.sh"), script.as_bytes())?;
 
-    // Start an offline loopback peer forwarded into the guest via QEMU SLIRP
-    // `guestfwd=tcp:10.0.2.100:18080-tcp:127.0.0.1:<port>` so Candidate B
-    // proves a real reachable non-loopback network probe succeeds during settle (S13).
-    let listener =
-        TcpListener::bind("127.0.0.1:0").context("binding offline host network probe peer")?;
-    listener
-        .set_nonblocking(true)
-        .context("setting nonblocking mode on host network probe peer")?;
-    let host_port = listener.local_addr()?.port();
-    let stop_peer = Arc::new(AtomicBool::new(false));
-    let accepted_conns = Arc::new(AtomicUsize::new(0));
-    let stop_flag = Arc::clone(&stop_peer);
-    let accepted_counter = Arc::clone(&accepted_conns);
-    let peer_thread = thread::spawn(move || {
-        while !stop_flag.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((_stream, _addr)) => {
-                    accepted_counter.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(20));
-                }
-                Err(_) => break,
-            }
-        }
-    });
+    // Use QEMU SLIRP per-connection `guestfwd=tcp:10.0.2.100:18080-cmd:<helper>`
+    // (NOT `tcp:` chardev, which pre-connects at QEMU startup). QEMU spawns
+    // `<helper>` strictly when the guest opens a real TCP connection to
+    // 10.0.2.100:18080, recording one line per guest connection (`S13`).
+    let peer_dir = ensure_confined_dir(&suite_dir.join("vm-promote-peer"))?;
+    let hits_path = peer_dir.join("guestfwd-hits.log");
+    let _ = fs::remove_file(&hits_path);
+    let helper_script = format!(
+        "#!/bin/sh\nprintf 'hit\\n' >> '{}'\nwhile IFS= read -r _; do :; done\n",
+        hits_path.display()
+    );
+    let helper_path =
+        write_new_scratch_file(&peer_dir.join("guestfwd-peer.sh"), helper_script.as_bytes())?;
+    fs::set_permissions(&helper_path, fs::Permissions::from_mode(0o755))?;
 
-    let run_res = run_m3_installed_vm(&M3VmOptions {
+    let run = run_m3_installed_vm(&M3VmOptions {
         firmware: FirmwareMode::SeaBios,
         disks: disks.to_vec(),
         run_dir: suite_dir.join("vm-promote"),
@@ -394,13 +378,12 @@ fn run_case_trial_promote_and_gc(
         select_rescue_menu: false,
         share_test_dir: Some(share_dir),
         enable_user_net: true,
-        user_net_guestfwd: Some(("10.0.2.100:18080".to_string(), host_port)),
+        user_net_guestfwd: Some(("10.0.2.100:18080".to_string(), helper_path)),
         timeout: Duration::from_secs(240),
-    });
-    stop_peer.store(true, Ordering::Relaxed);
-    let _ = peer_thread.join();
-    let run = run_res?;
-    let peer_hits = accepted_conns.load(Ordering::Relaxed);
+    })?;
+    let peer_hits = fs::read_to_string(&hits_path)
+        .map(|s| s.lines().filter(|l| *l == "hit").count())
+        .unwrap_or(0);
 
     Ok(evaluate_promote_and_gc_run(
         &run,

@@ -129,15 +129,16 @@ fn classify_pending_trial_state(
 ) -> PendingTrialResolution {
     if let Some(trial) = &auth.trial {
         if trial.trial_id == consumed_tid {
-            if trial.boot_id == booted_boot_id
+            if trial.phase == TrialPhase::Consumed
+                && trial.boot_id == booted_boot_id
                 && trial.seed_sha256 == booted_seed_sha256
                 && trial.kernel_boot_id.as_deref() == Some(live_kboot)
             {
                 return PendingTrialResolution::PendingForThisBoot;
             }
             return PendingTrialResolution::Unexpected(format!(
-                "matching trial_id '{consumed_tid}' has mismatched context (boot_id={}, seed={}, kboot={:?})",
-                trial.boot_id, trial.seed_sha256, trial.kernel_boot_id
+                "matching trial_id '{consumed_tid}' is not Consumed for this boot (phase={:?}, boot_id={}, seed={}, kboot={:?})",
+                trial.phase, trial.boot_id, trial.seed_sha256, trial.kernel_boot_id
             ));
         }
         if auth.active_boot_id == booted_boot_id {
@@ -462,7 +463,7 @@ fn settle_pending_trial(
     let verified_mounts = verify_current_product_mounts(
         anchor,
         auth_snapshot.min_policy_epoch,
-        Some(&anchor.boot_ctx.booted_seed_sha256),
+        &anchor.boot_ctx.booted_seed_sha256,
     )?;
     let boot_inv = read_authenticated_boot_inventory_from(&verified_mounts.config_mount)?;
     let network_peer = verify_network_reachability(&boot_inv)?;
@@ -782,28 +783,30 @@ pub fn run_internal_trial_timeout() -> Result<()> {
         force_reboot_now();
     };
 
-    // Settler already won the commit point before timeout fired (even if a
-    // newer trial has since been armed in the same session, `S7`).
-    if matches!(
-        classify_pending_trial_state(
-            &auth,
-            &anchor.boot_ctx.boot_id,
-            &anchor.boot_ctx.booted_seed_sha256,
-            consumed_tid,
-            &anchor.live_kboot,
-        ),
-        PendingTrialResolution::AlreadyPromotedNoNewTrial { .. }
-            | PendingTrialResolution::AlreadyPromotedNewerTrialArmed { .. }
+    // S7: Require exact `PendingForThisBoot` (Consumed match for this boot)
+    // before mutating authorized.json, recording boot-failed.json, clearing
+    // ESP next_entry, or rebooting. Already-promoted sessions exit 0; any
+    // unexpected/already-failed/unrelated state fails without mutating state.
+    match classify_pending_trial_state(
+        &auth,
+        &anchor.boot_ctx.boot_id,
+        &anchor.boot_ctx.booted_seed_sha256,
+        consumed_tid,
+        &anchor.live_kboot,
     ) {
-        return Ok(());
+        PendingTrialResolution::AlreadyPromotedNoNewTrial { .. }
+        | PendingTrialResolution::AlreadyPromotedNewerTrialArmed { .. } => return Ok(()),
+        PendingTrialResolution::Unexpected(reason) => {
+            anyhow::bail!(
+                "internal-trial-timeout refused non-Consumed/unexpected state for trial '{consumed_tid}': {reason}"
+            );
+        }
+        PendingTrialResolution::PendingForThisBoot => {}
     }
 
-    if let Some(t) = auth.trial.as_ref()
-        && t.trial_id == consumed_tid
-        && t.kernel_boot_id.as_deref() == Some(anchor.live_kboot.as_str())
-        && auth
-            .fail_trial(consumed_tid, "trial_settle_timeout".to_string())
-            .is_ok()
+    if auth
+        .fail_trial(consumed_tid, "trial_settle_timeout".to_string())
+        .is_ok()
         && let Ok(bytes) = auth.to_canonical_bytes()
     {
         let _ =
@@ -916,6 +919,16 @@ mod tests {
             classify_pending_trial_state(&auth, &b, &sb, t1, kboot),
             PendingTrialResolution::PendingForThisBoot
         );
+
+        // S7: Already-Failed trial record for the same boot MUST NOT classify as PendingForThisBoot.
+        let mut failed_clone = auth.clone();
+        failed_clone
+            .fail_trial(t1, "already_failed".into())
+            .unwrap();
+        assert!(matches!(
+            classify_pending_trial_state(&failed_clone, &b, &sb, t1, kboot),
+            PendingTrialResolution::Unexpected(_)
+        ));
 
         let epochs = BTreeMap::from([(sa.clone(), 1u64), (sb.clone(), 1u64)]);
         auth.commit_trial_promotion(t1, kboot, &epochs).unwrap();

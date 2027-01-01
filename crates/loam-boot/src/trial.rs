@@ -98,6 +98,7 @@ pub fn run_trial(opts: &TrialOptions) -> Result<()> {
     // Phase 1: Commit non-consumable `TrialPhase::Arming` under switch.lock -> authorized.lock.
     let trial_id = random_tx_id()?;
     let rev1 = commit_trial_phase1_arming(
+        opts,
         &anchor,
         persist_root,
         rev0,
@@ -218,8 +219,15 @@ fn run_trial_prechecks(
     }
 
     if !opts.force {
-        let verified_mounts =
-            verify_current_product_mounts(anchor, auth_snapshot.min_policy_epoch, None)?;
+        let active_slot = auth_snapshot
+            .deployments
+            .get(&auth_snapshot.active_boot_id)
+            .context("authorized.json missing active deployment slot")?;
+        let verified_mounts = verify_current_product_mounts(
+            anchor,
+            auth_snapshot.min_policy_epoch,
+            &active_slot.current_confirmed,
+        )?;
         let boot_inv = read_authenticated_boot_inventory_from(&verified_mounts.config_mount)?;
         check_boot_blockers_inactive(&boot_inv)?;
     }
@@ -395,7 +403,9 @@ fn authenticate_staged_seed(
     Ok(seed)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn commit_trial_phase1_arming(
+    opts: &TrialOptions,
     anchor: &TrustAnchor,
     persist_root: &Path,
     rev0: u64,
@@ -422,6 +432,22 @@ fn commit_trial_phase1_arming(
         "E_CONCURRENT_REVISION_CHANGE: authorized.json revision drifted from {rev0} to {} before Phase 1 Arming",
         authorized.revision
     );
+    if !opts.force {
+        // S8: Re-verify under switch.lock -> authorized.lock that /run/loam/current
+        // still points to active deployment's current_confirmed generation and
+        // its verified BootBlocker inventory remains inactive before arming.
+        let active_slot = authorized
+            .deployments
+            .get(&authorized.active_boot_id)
+            .context("authorized.json missing active deployment slot before arming")?;
+        let verified_mounts = verify_current_product_mounts(
+            anchor,
+            authorized.min_policy_epoch,
+            &active_slot.current_confirmed,
+        )?;
+        let boot_inv = read_authenticated_boot_inventory_from(&verified_mounts.config_mount)?;
+        check_boot_blockers_inactive(&boot_inv)?;
+    }
     let _ = authenticate_staged_seed(anchor, persist_root, &authorized, boot_id, seed_sha256)?;
     authorized.begin_trial_arming(
         trial_id.to_string(),

@@ -59,7 +59,10 @@ pub struct M3VmOptions {
     pub select_rescue_menu: bool,
     pub share_test_dir: Option<PathBuf>,
     pub enable_user_net: bool,
-    pub user_net_guestfwd: Option<(String, u16)>,
+    /// Optional per-connection QEMU SLIRP `guestfwd=tcp:<guest_addr>-cmd:<script>`
+    /// forwarder (spawned strictly on real guest-originated TCP connections, never
+    /// at QEMU startup, `S13`).
+    pub user_net_guestfwd: Option<(String, PathBuf)>,
     pub timeout: Duration,
 }
 
@@ -154,9 +157,13 @@ fn build_m3_qemu_command(opts: &M3VmOptions, run_dir: &Path, qmp_sock: &Path) ->
     ]);
     if opts.enable_user_net || opts.user_net_guestfwd.is_some() {
         let netdev = match &opts.user_net_guestfwd {
-            Some((guest_addr, host_port)) => format!(
-                "user,id=net0,restrict=on,guestfwd=tcp:{guest_addr}-tcp:127.0.0.1:{host_port}"
-            ),
+            Some((guest_addr, cmd_path)) => {
+                let confined_cmd = confine_scratch_file(cmd_path)?;
+                format!(
+                    "user,id=net0,restrict=on,guestfwd=tcp:{guest_addr}-cmd:{}",
+                    confined_cmd.display()
+                )
+            }
             None => "user,id=net0,restrict=on".to_string(),
         };
         cmd.args(["-netdev", &netdev, "-device", "virtio-net-pci,netdev=net0"]);

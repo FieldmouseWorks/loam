@@ -2,6 +2,7 @@
 
 pub mod bundle;
 pub mod disk_replace;
+pub mod disk_replace_check;
 pub mod esp;
 pub mod gc;
 pub mod i7;
