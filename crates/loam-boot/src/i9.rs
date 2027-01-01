@@ -108,6 +108,67 @@ pub fn verify_pool_i9_base_and_persist(
     expectation: &TrustExpectation,
     lock_timeout: Duration,
 ) -> Result<VerifiedPoolAndRescue> {
+    verify_pool_i9_inner(
+        persist_root,
+        boot_identity,
+        authorized,
+        booted_base_verity_digest,
+        None,
+        RepoAccess::OpenOnDemand {
+            store_repo_path,
+            lock_timeout,
+        },
+        pubkey,
+        expectation,
+    )
+}
+
+/// Verifies the complete `I9` intersection for a candidate trial boot
+/// (`booted base ∩ candidate base ∩ all retained bases ∩ installed rescue`)
+/// using an already-opened verified `Repository` while the caller holds
+/// `store.lock` (`M3_SPEC.md` §3.3, §6.4, §7.2).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_pool_i9_for_candidate_with_repo(
+    persist_root: &Path,
+    boot_identity: &BootIdentity,
+    authorized: &AuthorizedDeployments,
+    booted_base_verity_digest: &str,
+    candidate_base_verity_digest: &str,
+    repo: &Repository<Sha256HashValue>,
+    pubkey: &[u8; 32],
+    expectation: &TrustExpectation,
+) -> Result<VerifiedPoolAndRescue> {
+    verify_pool_i9_inner(
+        persist_root,
+        boot_identity,
+        authorized,
+        booted_base_verity_digest,
+        Some(candidate_base_verity_digest),
+        RepoAccess::Held(repo),
+        pubkey,
+        expectation,
+    )
+}
+
+enum RepoAccess<'a> {
+    OpenOnDemand {
+        store_repo_path: &'a str,
+        lock_timeout: Duration,
+    },
+    Held(&'a Repository<Sha256HashValue>),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_pool_i9_inner(
+    persist_root: &Path,
+    boot_identity: &BootIdentity,
+    authorized: &AuthorizedDeployments,
+    booted_base_verity_digest: &str,
+    candidate_base_verity_digest: Option<&str>,
+    repo_access: RepoAccess<'_>,
+    pubkey: &[u8; 32],
+    expectation: &TrustExpectation,
+) -> Result<VerifiedPoolAndRescue> {
     let (health, props_text) = query_zpool_health_and_properties(&boot_identity.pool_name)?;
     let parsed_pool = parse_zpool_get_all_output(&props_text)?;
 
@@ -123,7 +184,7 @@ pub fn verify_pool_i9_base_and_persist(
         authenticate_rescue_for_i9(persist_root, authorized, pubkey, expectation)?;
 
     // 2. Authenticate every retained deployment Seed and collect distinct base digests.
-    let retained_bases = collect_retained_slot_bases(
+    let mut retained_bases = collect_retained_slot_bases(
         persist_root,
         authorized,
         booted_base_verity_digest,
@@ -131,23 +192,46 @@ pub fn verify_pool_i9_base_and_persist(
         expectation,
         true,
     )?;
+    if let Some(cand_base) = candidate_base_verity_digest {
+        if cand_base != booted_base_verity_digest {
+            retained_bases
+                .extra_base_digests
+                .insert(cand_base.to_string());
+        }
+        retained_bases
+            .slot_base_digests
+            .push(("candidate base".to_string(), cand_base.to_string()));
+    }
 
-    // 3. Load verified ZfsFeaturesManifest from any retained base image that
-    //    differs from the currently booted verified /usr.
+    // 3. Load verified ZfsFeaturesManifest from any retained/candidate base
+    //    image that differs from the currently booted verified /usr.
     let mut base_features: BTreeMap<String, ZfsFeaturesManifest> = BTreeMap::new();
     base_features.insert(booted_base_verity_digest.to_string(), booted_feat.clone());
     if !retained_bases.extra_base_digests.is_empty() {
-        let _store_lock = acquire_store_lock(lock_timeout)
-            .context("acquiring store.lock for retained base I9 verification")?;
-        let repo = open_verified_repo_bounded(Path::new(store_repo_path), lock_timeout)?;
-        for digest_str in &retained_bases.extra_base_digests {
-            let feat = read_zfs_features_from_verified_base(&repo, digest_str)?;
-            base_features.insert(digest_str.clone(), feat);
+        match repo_access {
+            RepoAccess::Held(repo) => {
+                for digest_str in &retained_bases.extra_base_digests {
+                    let feat = read_zfs_features_from_verified_base(repo, digest_str)?;
+                    base_features.insert(digest_str.clone(), feat);
+                }
+            }
+            RepoAccess::OpenOnDemand {
+                store_repo_path,
+                lock_timeout,
+            } => {
+                let _store_lock = acquire_store_lock(lock_timeout)
+                    .context("acquiring store.lock for retained base I9 verification")?;
+                let repo = open_verified_repo_bounded(Path::new(store_repo_path), lock_timeout)?;
+                for digest_str in &retained_bases.extra_base_digests {
+                    let feat = read_zfs_features_from_verified_base(&repo, digest_str)?;
+                    base_features.insert(digest_str.clone(), feat);
+                }
+            }
         }
     }
 
-    // 4. Verify complete I9 intersection across booted base, installed rescue,
-    //    and every retained deployment.
+    // 4. Verify complete I9 intersection across booted base, candidate base,
+    //    installed rescue, and every retained deployment.
     let mut required_sets: Vec<(String, &BTreeMap<String, String>)> =
         Vec::with_capacity(2 + retained_bases.slot_base_digests.len());
     required_sets.push((

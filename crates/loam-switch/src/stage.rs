@@ -25,7 +25,12 @@ use loam_core::etc_reconcile::EtcManifest;
 use loam_core::jcs::to_jcs_bytes;
 use loam_core::manifests::{
     BOOT_CONTEXT_SCHEMA, BOOT_VERIFY_SCHEMA, BootContext, BootMode, BootSelection,
-    BootVerifyResult, MOUNT_REGISTRY_SCHEMA, VerifiedMountRecord, VerifiedMountRegistry,
+    BootVerifyResult, VerifiedMountRecord, VerifiedMountRegistry,
+};
+use loam_core::mount_provenance::{
+    MountInfoState, expected_product_mount_path as core_expected_product_mount_path,
+    inspect_mountinfo_for_target, load_verified_mount_registry,
+    verify_registered_mount_provenance as core_verify_registered_mount_provenance,
 };
 use loam_core::seed::{
     SeedManifest, TrustExpectation, sha256_hex, strip_digest_prefix, verify_seed,
@@ -432,20 +437,7 @@ fn load_and_verify_running_generation(
 }
 
 pub(crate) fn load_mount_registry(live_kboot: &str) -> SwitchResult<VerifiedMountRegistry> {
-    let raw = read_confined_root_owned_file_under(
-        Path::new(RUN_LOAM_DIR),
-        Path::new(MOUNTS_REGISTRY_FILE),
-    )
-    .map_err(|e| SwitchError::rejected(format!("reading mounts.json: {e:#}")))?;
-    let reg: VerifiedMountRegistry = serde_json::from_slice(&raw)
-        .map_err(|e| SwitchError::rejected(format!("parsing mounts.json: {e}")))?;
-    if reg.schema != MOUNT_REGISTRY_SCHEMA || reg.kernel_boot_id != live_kboot {
-        return Err(SwitchError::rejected(format!(
-            "mounts.json schema/kernel_boot_id mismatch (schema={}, kboot='{}')",
-            reg.schema, reg.kernel_boot_id
-        )));
-    }
-    Ok(reg)
+    load_verified_mount_registry(live_kboot).map_err(|e| SwitchError::rejected(format!("{e:#}")))
 }
 
 fn save_mount_registry(reg: &VerifiedMountRegistry) -> SwitchResult<()> {
@@ -517,71 +509,20 @@ pub(crate) fn expected_product_mount_path(
     kind: &str,
     verity_digest: &str,
 ) -> SwitchResult<PathBuf> {
-    let hex = strip_digest_prefix(verity_digest, "fsverity-sha256:")
-        .map_err(|e| SwitchError::rejected(format!("invalid {kind} verity digest: {e:#}")))?;
-    let parent_rel = match kind {
-        "apps" => "opt/loam/apps",
-        "config" => "opt/loam/configs",
-        other => {
-            return Err(SwitchError::rejected(format!(
-                "unsupported product kind '{other}'"
-            )));
-        }
-    };
-    Ok(PathBuf::from("/").join(parent_rel).join(hex))
+    core_expected_product_mount_path(kind, verity_digest)
+        .map_err(|e| SwitchError::rejected(format!("{e:#}")))
 }
 
-/// Shared mount-provenance verification (`S6`, `M2-E8f`): verifies that
-/// `target` equals the signed digest-derived path `/opt/loam/{apps,configs}/<hex>`,
-/// appears as a single verified ro `verity=require` overlay in `/proc/self/mountinfo`,
-/// matches `/run/loam/mounts.json`, and retains the exact registered
-/// `STATX_MNT_ID_UNIQUE`.
+/// Shared mount-provenance verification (`S6`, `M2-E8f`, `S8`): delegates to
+/// `loam_core::mount_provenance::verify_registered_mount_provenance`.
 pub(crate) fn verify_registered_mount_provenance(
     kind: &str,
     verity_digest: &str,
     target: &Path,
     registry: &VerifiedMountRegistry,
 ) -> SwitchResult<()> {
-    let expected = expected_product_mount_path(kind, verity_digest)?;
-    if target != expected {
-        return Err(SwitchError::rejected(format!(
-            "{kind} mount target '{}' != signed digest path '{}'",
-            target.display(),
-            expected.display()
-        )));
-    }
-    let target_str = target.to_string_lossy();
-    let mountinfo = fs::read_to_string("/proc/self/mountinfo")
-        .map_err(|e| SwitchError::operational(format!("reading /proc/self/mountinfo: {e}")))?;
-    match inspect_mountinfo_for_target(&mountinfo, target_str.as_ref()) {
-        MountInfoState::VerifiedSingle => {}
-        other => {
-            return Err(SwitchError::rejected(format!(
-                "mount provenance check failed at '{target_str}': {other:?}"
-            )));
-        }
-    }
-    let rec = registry.mounts.get(target_str.as_ref()).ok_or_else(|| {
-        SwitchError::rejected(format!(
-            "unregistered pre-existing mount at '{target_str}' (absent from mounts.json)"
-        ))
-    })?;
-    if rec.kind != kind || rec.erofs_verity_digest != verity_digest {
-        return Err(SwitchError::rejected(format!(
-            "mount registry mismatch at '{target_str}': expected ({kind}, {verity_digest}), found ({}, {})",
-            rec.kind, rec.erofs_verity_digest
-        )));
-    }
-    let live_id = statx_mnt_id_unique(target, true).map_err(|e| {
-        SwitchError::rejected(format!("statx_mnt_id_unique('{target_str}'): {e:#}"))
-    })?;
-    if live_id != rec.mnt_id_unique {
-        return Err(SwitchError::rejected(format!(
-            "substituted mount at '{target_str}': live STATX_MNT_ID_UNIQUE {live_id} != registered {}",
-            rec.mnt_id_unique
-        )));
-    }
-    Ok(())
+    core_verify_registered_mount_provenance(kind, verity_digest, target, registry)
+        .map_err(|e| SwitchError::rejected(format!("{e:#}")))
 }
 
 /// Ensures `/opt/loam/{apps,configs}/<hex>` is mounted with verified composefs
@@ -669,105 +610,6 @@ fn ensure_verified_product_mount(
             "mount provenance check failed at '{target_str}': {reason}"
         ))),
     }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum MountInfoState {
-    Absent,
-    VerifiedSingle,
-    Invalid(String),
-}
-
-/// Inspects `/proc/self/mountinfo` lines for `target`, parsing literal ASCII
-/// space separators (`R2-2`), rejecting stacked mounts (>1 line), nested
-/// descendant mounts strictly beneath `target`, non-overlay fstypes, writable
-/// mounts, missing `verity=require`, or any `upperdir=` option (`M2-E8f`).
-pub(crate) fn inspect_mountinfo_for_target(mountinfo: &str, target: &str) -> MountInfoState {
-    let nested_prefix = format!("{target}/");
-    let mut matched: Vec<&str> = Vec::new();
-    for line in mountinfo.lines() {
-        let fields: Vec<&str> = line.split(' ').collect();
-        if fields.len() < 10 {
-            continue;
-        }
-        let mp = unescape_mountinfo_path(fields[4]);
-        if mp == target {
-            matched.push(line);
-        } else if mp.starts_with(&nested_prefix) {
-            return MountInfoState::Invalid(format!(
-                "nested descendant mount detected at '{mp}' beneath verified product root '{target}'"
-            ));
-        }
-    }
-    if matched.is_empty() {
-        return MountInfoState::Absent;
-    }
-    if matched.len() > 1 {
-        return MountInfoState::Invalid(format!(
-            "stacked mounts detected ({} entries at '{target}')",
-            matched.len()
-        ));
-    }
-    let line = matched[0];
-    let fields: Vec<&str> = line.split(' ').collect();
-    if fields.len() < 10 {
-        return MountInfoState::Invalid("malformed mountinfo line with too few fields".into());
-    }
-    let mount_opts: Vec<&str> = fields[5].split(',').collect();
-    let Some(sep) = fields.iter().skip(6).position(|&f| f == "-").map(|i| i + 6) else {
-        return MountInfoState::Invalid("malformed mountinfo line missing '-'".into());
-    };
-    if fields.len() < sep + 4 {
-        return MountInfoState::Invalid("malformed mountinfo line after '-'".into());
-    }
-    let fstype = fields[sep + 1];
-    let super_opts: Vec<&str> = fields[sep + 3].split(',').collect();
-
-    if fstype != "overlay" {
-        return MountInfoState::Invalid(format!("expected overlay fstype, got '{fstype}'"));
-    }
-    if !mount_opts.contains(&"ro") || !super_opts.contains(&"ro") {
-        return MountInfoState::Invalid(format!(
-            "mount is not read-only (mount_opts={}, super_opts={})",
-            fields[5],
-            fields[sep + 3]
-        ));
-    }
-    if !super_opts.contains(&"verity=require") {
-        return MountInfoState::Invalid(format!(
-            "mount missing verity=require (super_opts={})",
-            fields[sep + 3]
-        ));
-    }
-    if super_opts.iter().any(|o| o.starts_with("upperdir=")) {
-        return MountInfoState::Invalid(format!(
-            "read-only composefs mount has upperdir ({})",
-            fields[sep + 3]
-        ));
-    }
-    MountInfoState::VerifiedSingle
-}
-
-fn unescape_mountinfo_path(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\'
-            && i + 3 < bytes.len()
-            && bytes[i + 1..i + 4]
-                .iter()
-                .all(|b| (b'0'..=b'7').contains(b))
-            && let Ok(code) = u8::from_str_radix(&raw[i + 1..i + 4], 8)
-        {
-            out.push(char::from(code));
-            i += 4;
-            continue;
-        }
-        out.push(char::from(bytes[i]));
-        i += 1;
-    }
-    out
 }
 
 fn authenticate_mount_state_contracts(
@@ -993,56 +835,6 @@ mod tests {
     use super::*;
     use crate::error::SwitchExit;
     use crate::verify_recovery::preflight_check_continuity_propagation;
-
-    #[test]
-    fn mountinfo_checker_accepts_verified_ro_overlay_and_rejects_stacked_rw_or_missing_verity() {
-        let good = "101 29 0:55 / /opt/loam/configs/abcd ro,relatime shared:44 - overlay overlay ro,lowerdir+=/run/loam/store/repo/objects,verity=require\n";
-        assert_eq!(
-            inspect_mountinfo_for_target(good, "/opt/loam/configs/abcd"),
-            MountInfoState::VerifiedSingle
-        );
-        assert_eq!(
-            inspect_mountinfo_for_target(good, "/opt/loam/configs/other"),
-            MountInfoState::Absent
-        );
-
-        // Stacked mount at same mountpoint MUST fail (M2-E8f).
-        let stacked = format!("{good}{good}");
-        assert!(matches!(
-            inspect_mountinfo_for_target(&stacked, "/opt/loam/configs/abcd"),
-            MountInfoState::Invalid(_)
-        ));
-
-        // Missing verity=require MUST fail.
-        let no_verity =
-            "101 29 0:55 / /opt/loam/configs/abcd ro,relatime - overlay overlay ro,lowerdir+=/x\n";
-        assert!(matches!(
-            inspect_mountinfo_for_target(no_verity, "/opt/loam/configs/abcd"),
-            MountInfoState::Invalid(_)
-        ));
-
-        // Writable or upperdir mount MUST fail.
-        let rw = "101 29 0:55 / /opt/loam/configs/abcd rw,relatime - overlay overlay ro,verity=require\n";
-        assert!(matches!(
-            inspect_mountinfo_for_target(rw, "/opt/loam/configs/abcd"),
-            MountInfoState::Invalid(_)
-        ));
-        let upper = "101 29 0:55 / /opt/loam/configs/abcd ro,relatime - overlay overlay ro,verity=require,upperdir=/tmp/u\n";
-        assert!(matches!(
-            inspect_mountinfo_for_target(upper, "/opt/loam/configs/abcd"),
-            MountInfoState::Invalid(_)
-        ));
-
-        // R2-2: Nested descendant mount covering a subtree under a verified product root MUST fail,
-        // even when an earlier field contains Unicode whitespace such as NBSP (`\u{00a0}`)!
-        let nested = format!(
-            "{good}102 101 0:56 /root\u{00a0}dir /opt/loam/configs/abcd/etc ro,relatime - tmpfs tmpfs ro\n"
-        );
-        assert!(matches!(
-            inspect_mountinfo_for_target(&nested, "/opt/loam/configs/abcd"),
-            MountInfoState::Invalid(_)
-        ));
-    }
 
     #[test]
     fn stage_a_propagation_violation_maps_to_trial_boot_required_exit_6() {

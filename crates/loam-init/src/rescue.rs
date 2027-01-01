@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use loam_core::disk::host_id_to_le_bytes;
+use loam_core::disk_ops::{discover_and_stage_bf00_members, import_and_verify_pool_by_guid};
 use loam_core::zfs_compat::{
     ZFS_FEATURES_USR_REL, ZfsFeaturesManifest, parse_zpool_get_all_output,
     verify_pool_feature_compatibility,
@@ -19,7 +20,6 @@ use serde::Serialize;
 use crate::spike0::emit_report;
 use crate::sys;
 use crate::zfs_boot::{load_embedded_boot_identity, load_zfs_boot_modules};
-use crate::zfs_disk::{discover_and_stage_bf00_members, import_and_verify_pool_by_guid};
 
 const M2_FAULT_CAPABILITY_PATH: &str = "/etc/loam/m2/fault-suite-enabled";
 const M3_RESCUE_SMOKE_AUTO_MARKER_PATH: &str = "/etc/loam/m3/rescue-smoke-auto-enable";

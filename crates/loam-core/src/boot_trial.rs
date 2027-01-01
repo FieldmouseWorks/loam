@@ -35,18 +35,33 @@ pub const GC_ROOTS_REL_DIR: &str = "gc-roots";
 pub const BOOT_FAILED_REL_PATH: &str = "var/lib/loam/boot-failed.json";
 pub const BOOT_PAYLOADS_REL_DIR: &str = "var/lib/loam/boot-payloads";
 pub const DISK_LAYOUT_REL_PATH: &str = "var/lib/loam/disk-layout.json";
+pub const DISK_REPLACE_INTENT_REL_PATH: &str = "var/lib/loam/disk-replace-intent.json";
+pub const DISK_REPLACE_INTENT_SCHEMA: u32 = 1;
 
 pub const BOOT_SETTLED_SCHEMA: u32 = 1;
 pub const BOOT_FAILED_SCHEMA: u32 = 1;
 pub const GC_ROOT_PIN_SCHEMA: u32 = 1;
+pub const BOOT_INVENTORY_FORMAT: u32 = 1;
+pub const HEALTH_PROBE_INVENTORY_FORMAT: u32 = 1;
 pub const RESCUE_MANIFEST_FORMAT: u32 = 1;
 pub const RESCUE_SIGNING_DOMAIN: &[u8] = b"loam/rescue/v1\0";
+pub const BUNDLE_STORE_REL_DIR: &str = "store";
 
 /// Acquires level-1 `/run/loam/store.lock` (`M3_SPEC.md` §7.2 global lock order).
 pub fn acquire_store_lock(timeout: Duration) -> Result<BoundedFlock> {
     BoundedFlock::acquire_under(
         Path::new(RUN_LOAM_ROOT),
         Path::new(STORE_LOCK_FILE),
+        timeout,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// Acquires level-2 `/run/loam/stage.lock` (`M3_SPEC.md` §7.2 global lock order).
+pub fn acquire_stage_lock(timeout: Duration) -> Result<BoundedFlock> {
+    BoundedFlock::acquire_under(
+        Path::new(RUN_LOAM_ROOT),
+        Path::new(STAGE_LOCK_FILE),
         timeout,
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
@@ -301,6 +316,39 @@ impl GcRootPin {
     }
 }
 
+/// Durable intent record written before destructive GPT partitioning during
+/// `loam-boot disk-replace` so interrupted replacements after partitioning and
+/// before ZFS attachment can safely resume (`S4`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiskReplaceIntent {
+    pub schema: u32,
+    pub pool_name: String,
+    pub pool_guid: String,
+    pub role: crate::disk::DiskRole,
+    pub old_serial: String,
+    pub new_serial: String,
+}
+
+impl DiskReplaceIntent {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.schema == DISK_REPLACE_INTENT_SCHEMA,
+            "unsupported disk-replace-intent schema {}",
+            self.schema
+        );
+        ensure!(
+            !self.pool_name.is_empty() && !self.pool_guid.is_empty(),
+            "disk-replace-intent pool_name and pool_guid must not be empty"
+        );
+        ensure!(
+            !self.old_serial.is_empty() && !self.new_serial.is_empty(),
+            "disk-replace-intent serials must not be empty"
+        );
+        Ok(())
+    }
+}
+
 /// Network reachability probe spec embedded in authenticated `/etc/loam/boot.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -308,6 +356,89 @@ pub struct NetworkProbeSpec {
     pub tcp_addr: String,
     pub timeout_ms: u64,
     pub require_non_loopback: bool,
+}
+
+impl NetworkProbeSpec {
+    pub fn validate(&self) -> Result<()> {
+        let addr: std::net::SocketAddr = self
+            .tcp_addr
+            .parse()
+            .with_context(|| format!("invalid network_probe.tcp_addr '{}'", self.tcp_addr))?;
+        ensure!(
+            !self.require_non_loopback || !addr.ip().is_loopback(),
+            "network_probe.tcp_addr '{}' cannot be loopback when require_non_loopback=true",
+            self.tcp_addr
+        );
+        ensure!(
+            (100..=60_000).contains(&self.timeout_ms),
+            "network_probe.timeout_ms {} must be in 100..=60000",
+            self.timeout_ms
+        );
+        Ok(())
+    }
+}
+
+/// Authenticated `/etc/loam/boot.json` inventory synthesized by `loam`'s linker
+/// and consumed by `loam-boot trial` (`BootBlocker` units) and `loam-boot settle`
+/// (network reachability probe, `M3_SPEC.md` §2, §6.4).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BootInventory {
+    pub format: u32,
+    pub runners: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_probe: Option<NetworkProbeSpec>,
+}
+
+impl BootInventory {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.format == BOOT_INVENTORY_FORMAT,
+            "unsupported boot.json format {} (expected {BOOT_INVENTORY_FORMAT})",
+            self.format
+        );
+        for unit in &self.runners {
+            ensure!(
+                !unit.trim().is_empty(),
+                "boot.json runner unit name must not be empty"
+            );
+        }
+        if let Some(probe) = &self.network_probe {
+            probe.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Authenticated `/etc/loam/health.d/<name>.json` inventory synthesized by
+/// `loam`'s linker and checked by `loam-boot settle` (`M3_SPEC.md` §6.4).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealthProbeInventory {
+    pub format: u32,
+    pub name: String,
+    pub unit: String,
+    pub socket: String,
+}
+
+impl HealthProbeInventory {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.format == HEALTH_PROBE_INVENTORY_FORMAT,
+            "unsupported health probe format {} (expected {HEALTH_PROBE_INVENTORY_FORMAT})",
+            self.format
+        );
+        ensure!(
+            !self.name.trim().is_empty()
+                && !self.unit.trim().is_empty()
+                && self.socket.starts_with('/'),
+            "invalid health probe entry ({:?}, {:?}, {:?})",
+            self.name,
+            self.unit,
+            self.socket
+        );
+        Ok(())
+    }
 }
 
 /// Unsigned payload of detached `/loam/rescue/rescue-manifest.json` (`M3_SPEC.md` §3.3).

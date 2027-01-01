@@ -173,6 +173,9 @@ fn run_installed_boot_checks(
         enable_i6300esb: true,
         allow_reboot: false,
         select_rescue_menu: false,
+        share_test_dir: None,
+        enable_user_net: false,
+        user_net_guestfwd: None,
         timeout: Duration::from_secs(120),
     })?;
     out.push(evaluate_cold_boot_case(
@@ -195,6 +198,9 @@ fn run_installed_boot_checks(
         enable_i6300esb: true,
         allow_reboot: false,
         select_rescue_menu: false,
+        share_test_dir: None,
+        enable_user_net: false,
+        user_net_guestfwd: None,
         timeout: Duration::from_secs(120),
     })?;
     out.push(evaluate_cold_boot_case(
@@ -217,6 +223,9 @@ fn run_installed_boot_checks(
         enable_i6300esb: false,
         allow_reboot: false,
         select_rescue_menu: true,
+        share_test_dir: None,
+        enable_user_net: false,
+        user_net_guestfwd: None,
         timeout: Duration::from_secs(90),
     })?;
     out.push(evaluate_rescue_case(&rescue_run, expected_pool_guid));

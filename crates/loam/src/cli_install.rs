@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use loam::install::{DEFAULT_M3_DISK_SIZE_MIB, InstallOptions, run_loam_install};
+use loam::m3_e3::run_m3_e3_suite;
 use loam::m3_smoke::run_m3_smoke_suite;
+use loam::m3_step4::run_m3_step4_suite;
 use loam::scratch::MANDATED_SCRATCH_ROOT;
 
 use crate::{emit_error, print_usage};
@@ -185,6 +187,87 @@ pub(crate) fn run_test_m3_smoke(
         }
         Err(err) => {
             emit_error(json_mode, "E_M3_SMOKE", &format!("{err:#}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+pub(crate) fn run_test_m3_step4(
+    manifest_path: &Path,
+    disk_config_path: &Path,
+    lock_path: &Path,
+    scratch_dir: &Path,
+    json_mode: bool,
+) -> ExitCode {
+    match run_m3_step4_suite(manifest_path, disk_config_path, lock_path, scratch_dir) {
+        Ok(report) => {
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&report).expect("json"));
+            } else {
+                println!(
+                    "m3-step4: ok={} cases={}/{} elapsed={:.1}s",
+                    report.ok,
+                    report.cases.iter().filter(|c| c.passed).count(),
+                    report.cases.len(),
+                    report.elapsed_ms / 1000.0
+                );
+                for case in &report.cases {
+                    println!(
+                        "  [{}] {}: {}",
+                        if case.passed { "PASS" } else { "FAIL" },
+                        case.name,
+                        case.detail
+                    );
+                }
+            }
+            if report.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => {
+            emit_error(json_mode, "E_M3_STEP4", &format!("{err:#}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+pub(crate) fn run_test_m3_e3(
+    manifest_path: &Path,
+    disk_config_path: &Path,
+    lock_path: &Path,
+    scratch_dir: &Path,
+    json_mode: bool,
+) -> ExitCode {
+    match run_m3_e3_suite(manifest_path, disk_config_path, lock_path, scratch_dir) {
+        Ok(report) => {
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&report).expect("json"));
+            } else {
+                println!(
+                    "m3-e3: ok={} winning_backend={:?} zvol_e3a={} zvol_e3b={:?} e3c_onl={:?} e3c_deg={:?} e3c_repl={:?} elapsed={:.1}s",
+                    report.ok,
+                    report.winning_backend,
+                    report.zvol_e3a.passed,
+                    report.zvol_e3b.as_ref().map(|r| r.passed),
+                    report.cross_backend_e3c_online.as_ref().map(|r| r.passed),
+                    report.cross_backend_e3c_degraded.as_ref().map(|r| r.passed),
+                    report
+                        .cross_backend_e3c_disk_replace
+                        .as_ref()
+                        .map(|r| r.passed),
+                    report.elapsed_ms / 1000.0
+                );
+            }
+            if report.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => {
+            emit_error(json_mode, "E_M3_E3", &format!("{err:#}"));
             ExitCode::FAILURE
         }
     }

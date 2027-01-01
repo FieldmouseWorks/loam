@@ -39,7 +39,7 @@ fn main() -> ExitCode {
 
 pub(crate) fn print_usage() {
     eprintln!(
-        "usage:\n  loam check <manifest.toml> [--json]\n  loam plan <manifest.toml> [--against <seed.json> --pubkey <ed25519.pub> [--candidate-seed <new-seed.json> [--candidate-attestation <build-attestation.json>]]] [--against-manifest <old.toml>] [--lock <seed.lock>] [--workspace <dir>] [--json]\n  loam build <manifest.toml> --lock <seed.lock> --locked [--out <dir>] [--against <seed.json> --pubkey <ed25519.pub>] [--against-manifest <old.toml>] [--scratch <dir>] [--json]\n  loam build <manifest.toml> --lock <seed.lock> --locked --boot-identity <boot-identity.json> --out <dir> [--scratch <dir>] [--json]\n  loam install <manifest.toml> --disk-config <disk.toml> --lock <seed.lock> --disk-a <raw-a> --disk-b <raw-b> --out-dir <dir> [--disk-size-mib <N>] [--wipe] [--scratch <dir>] [--json]\n  loam fetch-lock <lock.toml> [--cache <dir>] [--json]\n  loam test [manifest.toml] --tier compiler|userspace|spike0|boot|m2-boot|m2|m3-smoke|all [--disk-config <disk.toml>] [--lock <lock.toml>] [--manifest <host.toml>] [--scratch <dir>] [--json]"
+        "usage:\n  loam check <manifest.toml> [--json]\n  loam plan <manifest.toml> [--against <seed.json> --pubkey <ed25519.pub> [--candidate-seed <new-seed.json> [--candidate-attestation <build-attestation.json>]]] [--against-manifest <old.toml>] [--lock <seed.lock>] [--workspace <dir>] [--json]\n  loam build <manifest.toml> --lock <seed.lock> --locked [--out <dir>] [--against <seed.json> --pubkey <ed25519.pub>] [--against-manifest <old.toml>] [--scratch <dir>] [--json]\n  loam build <manifest.toml> --lock <seed.lock> --locked --boot-identity <boot-identity.json> --out <dir> [--scratch <dir>] [--json]\n  loam install <manifest.toml> --disk-config <disk.toml> --lock <seed.lock> --disk-a <raw-a> --disk-b <raw-b> --out-dir <dir> [--disk-size-mib <N>] [--wipe] [--scratch <dir>] [--json]\n  loam fetch-lock <lock.toml> [--cache <dir>] [--json]\n  loam test [manifest.toml] --tier compiler|userspace|spike0|boot|m2-boot|m2|m3-smoke|m3-step4|m3-e3|all [--disk-config <disk.toml>] [--lock <lock.toml>] [--manifest <host.toml>] [--scratch <dir>] [--json]"
     );
 }
 
@@ -454,9 +454,29 @@ fn run_test(args: &[String]) -> ExitCode {
             ),
             Err(code) => code,
         },
+        Some("m3-step4") => match require_lock("m3-step4") {
+            Ok(lock) => cli_install::run_test_m3_step4(
+                &parsed.manifest_path,
+                &parsed.disk_config_path,
+                lock,
+                &parsed.scratch_dir,
+                parsed.json_mode,
+            ),
+            Err(code) => code,
+        },
+        Some("m3-e3") => match require_lock("m3-e3") {
+            Ok(lock) => cli_install::run_test_m3_e3(
+                &parsed.manifest_path,
+                &parsed.disk_config_path,
+                lock,
+                &parsed.scratch_dir,
+                parsed.json_mode,
+            ),
+            Err(code) => code,
+        },
         _ => {
             eprintln!(
-                "unsupported or missing --tier (supported: compiler, userspace, spike0, boot, m2-boot, m2, m3-smoke, all)"
+                "unsupported or missing --tier (supported: compiler, userspace, spike0, boot, m2-boot, m2, m3-smoke, m3-step4, m3-e3, all)"
             );
             ExitCode::from(2)
         }

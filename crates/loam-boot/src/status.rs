@@ -20,9 +20,8 @@ use crate::esp::{
 use crate::i9::{
     VerifiedPoolAndRescue, verify_mounted_esps_rescue_for_i9, verify_pool_i9_base_and_persist,
 };
-use crate::settle::{
-    LOCK_TIMEOUT, TrustAnchor, load_trust_anchor, verify_active_hardware_watchdog,
-};
+use crate::probes::verify_active_hardware_watchdog;
+use crate::settle::{LOCK_TIMEOUT, TrustAnchor, load_trust_anchor};
 
 const MAX_STATUS_RETRIES: usize = 3;
 

@@ -15,10 +15,16 @@ use composefs::fsverity::Sha256HashValue;
 use composefs::repository::{IntegrityPolicy, Repository, VerityState};
 use loam_core::boot_trial::DISK_LAYOUT_REL_PATH;
 use loam_core::disk::{BootIdentity, DiskLayout, StoreBackend, host_id_to_le_bytes};
+use loam_core::disk_ops::{
+    GPT_GUID_EF00_ESP, assemble_mdraid_store, discover_and_stage_bf00_members,
+    discover_block_dev_by_serial, discover_zvol_device, enforce_mounted_dir_root_0700,
+    import_and_verify_pool_by_guid, read_ext4_superblock_uuid, read_fat32_volume_uuid,
+    run_cmd_stdout, scan_gpt_partitions_by_guid,
+};
 use loam_core::durable::{monotonic_now_ns, read_confined_root_owned_file_under};
 use loam_core::manifests::{BootSelection, render_trial_deadline_dropin};
 use loam_core::seed::sha256_hex;
-use rustix::fs::{CWD, FileType, Mode, OFlags, fchmod, fstat, openat};
+use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
 use rustix::mount::{MountFlags, UnmountFlags, mount, mount_remount, unmount};
 
 use crate::boot_mode::{
@@ -32,11 +38,6 @@ use crate::tier3::{
 };
 use crate::tier3_sysroot::{InitrdProbeMode, populate_sysroot_dirs_and_symlinks, prepare_sysroot};
 use crate::watchdog::arm_pinned_watchdog;
-use crate::zfs_disk::{
-    GPT_GUID_EF00_ESP, assemble_mdraid_store, discover_and_stage_bf00_members,
-    discover_zvol_device, import_and_verify_pool_by_guid, read_ext4_superblock_uuid,
-    read_fat32_volume_uuid, run_cmd_stdout, scan_gpt_partitions_by_guid,
-};
 
 const TRUST_BOOT_IDENTITY_PATH: &str = "/etc/loam/trust/boot-identity.json";
 const M2_FAULT_CAPABILITY_PATH: &str = "/etc/loam/m2/fault-suite-enabled";
@@ -49,7 +50,7 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) fn run_installer_rpc() -> Result<()> {
     sys::load_modules_from_order_file(Path::new("/usr/lib/modules/load-order.txt"))?;
     sys::mount_9p_ro_uncached("loam_in", "/mnt/in")?;
-    let store_dev = wait_for_block_dev_by_serial("loam-src-store", Duration::from_secs(15))?;
+    let store_dev = discover_block_dev_by_serial("loam-src-store", Duration::from_secs(15))?;
     let store_dev_str = store_dev.to_string_lossy().into_owned();
     sys::mount_ext4(&store_dev_str, "/mnt/store", true)?;
 
@@ -73,40 +74,6 @@ pub(crate) fn run_installer_rpc() -> Result<()> {
         "installer loam-agent exited with {status}"
     );
     Ok(())
-}
-
-fn wait_for_block_dev_by_serial(serial: &str, timeout: Duration) -> Result<PathBuf> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let mut found = Vec::new();
-        if let Ok(entries) = fs::read_dir("/sys/block") {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if !(name.starts_with("vd") || name.starts_with("nvme") || name.starts_with("sd")) {
-                    continue;
-                }
-                let p = entry.path();
-                let observed = fs::read_to_string(p.join("serial"))
-                    .or_else(|_| fs::read_to_string(p.join("device/serial")))
-                    .ok()
-                    .map(|s| s.trim().to_string());
-                if observed.as_deref() == Some(serial) {
-                    found.push(PathBuf::from("/dev").join(name));
-                }
-            }
-        }
-        if found.len() == 1 && found[0].exists() {
-            return Ok(found.pop().expect("len 1"));
-        }
-        ensure!(
-            found.len() <= 1,
-            "ambiguous block devices matching serial '{serial}': {found:?}"
-        );
-        if Instant::now() >= deadline {
-            bail!("timed out waiting for block device with serial '{serial}'");
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
 }
 
 /// Loads and validates `/etc/loam/trust/boot-identity.json` embedded inside
@@ -536,7 +503,7 @@ fn mount_zfs_store_and_products(
         Some(c"errors=remount-ro"),
     )
     .map_err(|e| InitFailure::simple("mount_store_rw", "mount_error", None, format!("{e:#}")))?;
-    enforce_mounted_store_root_0700(Path::new(STORE_RW_MNT)).map_err(|e| {
+    enforce_mounted_dir_root_0700(Path::new(STORE_RW_MNT)).map_err(|e| {
         InitFailure::simple("mount_store_rw", "store_perm_error", None, format!("{e:#}"))
     })?;
 
@@ -771,41 +738,6 @@ fn verify_root_owned_dir_mode(dir: &Path, expected_mode: u32) -> Result<()> {
         st.st_gid,
         st.st_mode & 0o7777,
         expected_mode
-    );
-    Ok(())
-}
-
-fn enforce_mounted_store_root_0700(dir: &Path) -> Result<()> {
-    let fd = openat(
-        CWD,
-        dir,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .with_context(|| format!("opening mounted store root '{}'", dir.display()))?;
-    let st_before = fstat(fd.as_fd())?;
-    ensure!(
-        FileType::from_raw_mode(st_before.st_mode) == FileType::Directory
-            && st_before.st_uid == 0
-            && st_before.st_gid == 0,
-        "mounted store root '{}' must be a root-owned directory (uid={}, gid={})",
-        dir.display(),
-        st_before.st_uid,
-        st_before.st_gid
-    );
-    fchmod(fd.as_fd(), Mode::from_raw_mode(0o700))
-        .with_context(|| format!("fchmod 0700 on mounted store root '{}'", dir.display()))?;
-    let st_after = fstat(fd.as_fd())?;
-    ensure!(
-        FileType::from_raw_mode(st_after.st_mode) == FileType::Directory
-            && st_after.st_uid == 0
-            && st_after.st_gid == 0
-            && (st_after.st_mode & 0o7777) == 0o700,
-        "mounted store root '{}' failed 0700 verification (uid={}, gid={}, mode=0{:o})",
-        dir.display(),
-        st_after.st_uid,
-        st_after.st_gid,
-        st_after.st_mode & 0o7777
     );
     Ok(())
 }

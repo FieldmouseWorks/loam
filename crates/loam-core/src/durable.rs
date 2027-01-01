@@ -40,10 +40,23 @@ pub enum LockError {
 /// The lock file is intentionally never unlinked on drop so concurrent waiters
 /// always serialize on the same inode.
 pub struct BoundedFlock {
-    _file: File,
+    file: File,
 }
 
 impl BoundedFlock {
+    /// Clones the underlying locked open file description (sharing the exact
+    /// same kernel `flock` lock across child process inheritance, `S9`).
+    pub fn try_clone_file(&self) -> Result<File> {
+        self.file
+            .try_clone()
+            .context("cloning locked BoundedFlock descriptor")
+    }
+
+    /// Returns `(st_dev, st_ino)` of the locked file descriptor.
+    pub fn dev_ino(&self) -> Result<(u64, u64)> {
+        let st = fstat(self.file.as_fd()).context("fstat BoundedFlock descriptor")?;
+        Ok((st.st_dev, st.st_ino))
+    }
     /// Acquires an exclusive lock at `rel_path` strictly beneath `root_dir`,
     /// walking intermediate directories with `O_NOFOLLOW` and creating missing
     /// parent directories (`0700`) if needed.
@@ -129,7 +142,7 @@ impl BoundedFlock {
         let mut sleep_ms = 5u64;
         loop {
             match flock(&file, op) {
-                Ok(()) => return Ok(Self { _file: file }),
+                Ok(()) => return Ok(Self { file }),
                 Err(Errno::WOULDBLOCK | Errno::INTR) => {
                     let elapsed = start.elapsed();
                     if elapsed >= timeout {
@@ -429,7 +442,11 @@ pub fn read_confined_file_checked_bounded(
     Ok(Some(buf))
 }
 
-fn open_confined_regular_file_checked(
+/// Opens a regular file strictly beneath `root_dir` without following symlinks
+/// at any component, pinning the leaf via `O_PATH | O_NOFOLLOW` first (so FIFOs
+/// cannot block and device nodes never fire open handlers) before reopening via
+/// `/proc/self/fd/<fd>` with `O_NONBLOCK | O_NOCTTY` and verifying `(st_dev, st_ino)`.
+pub fn open_confined_regular_file_checked(
     root_dir: &Path,
     rel_path: &Path,
     require_root_owned: bool,
@@ -560,6 +577,72 @@ fn verify_fd_ownership_and_mode(
         "confined path '{label}' must not be group- or world-writable (mode 0{perm:o})"
     );
     Ok(st)
+}
+
+/// Opens an existing directory strictly beneath `root_dir` component-by-component
+/// with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, verifying every traversed directory
+/// (including `root_dir`) is a real directory, non-group/world-writable, and
+/// root-owned when `require_root_owned` is true. Returns `Ok(None)` only when an
+/// intermediate segment or final directory does not exist (`ENOENT`) and
+/// `allow_not_found` is true.
+pub fn open_confined_dir_checked(
+    root_dir: &Path,
+    rel_dir: &Path,
+    require_root_owned: bool,
+    allow_not_found: bool,
+) -> Result<Option<OwnedFd>> {
+    ensure!(
+        !rel_dir.is_absolute(),
+        "relative path '{}' must not be absolute",
+        rel_dir.display()
+    );
+    let mut cur = match openat(
+        CWD,
+        root_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) if allow_not_found => return Ok(None),
+        Err(e) => {
+            return Err(anyhow::Error::new(e)
+                .context(format!("opening confined root '{}'", root_dir.display())));
+        }
+    };
+    verify_fd_ownership_and_mode(
+        cur.as_fd(),
+        &root_dir.display().to_string(),
+        true,
+        require_root_owned,
+    )?;
+
+    for comp in rel_dir.components() {
+        let seg = match comp {
+            std::path::Component::Normal(s) => s
+                .to_str()
+                .with_context(|| format!("non-UTF8 path segment in '{}'", rel_dir.display()))?,
+            std::path::Component::CurDir => continue,
+            _ => bail!("unsafe path component in '{}'", rel_dir.display()),
+        };
+        validate_single_component(seg)?;
+        cur = match openat(
+            cur.as_fd(),
+            seg,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) if allow_not_found => return Ok(None),
+            Err(e) => {
+                return Err(anyhow::Error::new(e).context(format!(
+                    "opening confined subdir '{seg}' under '{}'",
+                    root_dir.display()
+                )));
+            }
+        };
+        verify_fd_ownership_and_mode(cur.as_fd(), seg, true, require_root_owned)?;
+    }
+    Ok(Some(cur))
 }
 
 /// Opens `rel_dir` strictly beneath `root_dir` component-by-component with

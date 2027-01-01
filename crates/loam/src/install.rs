@@ -3,14 +3,16 @@
 //! --boot-identity <boot-identity.json>`, `M3_SPEC.md` §4.2).
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use loam_core::boot_auth::compute_boot_id;
+use loam_core::boot_auth::{compute_boot_id, validate_raw_sha256};
 use loam_core::boot_trial::{
-    RESCUE_MANIFEST_FORMAT, UnsignedRescueManifest, sign_rescue_manifest, verify_rescue_manifest,
+    BUNDLE_STORE_REL_DIR, RESCUE_MANIFEST_FORMAT, UnsignedRescueManifest, sign_rescue_manifest,
+    verify_rescue_manifest,
 };
 use loam_core::cpio::{CpioBuilder, concat_cpio_archives};
 use loam_core::disk::{BootIdentity, DiskConfig, DiskLayout};
@@ -19,6 +21,7 @@ use loam_core::rpc::{AgentPayload, AgentRequest, decode_base64, encode_base64};
 use loam_core::seed::{TrustExpectation, sha256_hex, sign_seed, verify_seed};
 use loam_core::zfs_compat::ZfsFeaturesManifest;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::appliance::{DEFAULT_RPC_TIMEOUT, HEAVY_BUILD_RPC_TIMEOUT, HostCounters, WarmAppliance};
 use crate::build::{assemble_unsigned_seed, extract_probe_app_contract};
@@ -29,7 +32,7 @@ use crate::linker::compile_manifest_file;
 use crate::render::render_config_with_base_inputs;
 use crate::resolver::WarmProductSession;
 use crate::scratch::{
-    confine_scratch_file, confine_scratch_path, ensure_confined_dir,
+    ConfinedTempFile, confine_scratch_file, confine_scratch_path, ensure_confined_dir,
     write_atomic_scratch_file_group, write_new_scratch_file,
 };
 use crate::seed_lock::SeedLock;
@@ -141,30 +144,32 @@ pub fn load_disk_config_file(path: &Path) -> Result<DiskConfig> {
     Ok(cfg)
 }
 
-struct WarmInstallBuildOutput {
-    linked: crate::ir::LinkedHost,
-    rendered: crate::render::RenderedConfig,
-    lock_sha256: String,
-    probe_app: String,
-    app_entry: loam_core::app_ref::AppEntry,
-    products: crate::resolver::ResolvedProducts,
-    closures: PackedClosureFiles,
-    closure_negatives: Option<ClosureNegativesReport>,
-    loam_init_bytes: Vec<u8>,
-    loam_agent_bytes: Vec<u8>,
-    store_disk: PathBuf,
-    sk: [u8; 32],
-    pk: [u8; 32],
+pub(crate) struct WarmInstallBuildOutput {
+    pub linked: crate::ir::LinkedHost,
+    pub rendered: crate::render::RenderedConfig,
+    pub lock_sha256: String,
+    pub probe_app: String,
+    pub app_entry: loam_core::app_ref::AppEntry,
+    pub products: crate::resolver::ResolvedProducts,
+    pub closures: PackedClosureFiles,
+    pub closure_negatives: Option<ClosureNegativesReport>,
+    pub loam_init_bytes: Vec<u8>,
+    pub loam_agent_bytes: Vec<u8>,
+    pub store_disk: PathBuf,
+    pub sk: [u8; 32],
+    pub pk: [u8; 32],
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_warm_build_and_pack_closures(
+pub(crate) fn run_warm_build_and_pack_closures(
     manifest_path: &Path,
     lock_path: &Path,
     scratch_dir: &Path,
     tmpdir: &Path,
     run_dir: &Path,
     run_closure_negatives: bool,
+    export_store_to: Option<&Path>,
+    export_only_apps_and_config: bool,
 ) -> Result<WarmInstallBuildOutput> {
     let linked = compile_manifest_file(manifest_path)
         .map_err(|diags| anyhow::anyhow!("manifest compilation failed: {diags:?}"))?;
@@ -225,6 +230,16 @@ fn run_warm_build_and_pack_closures(
         &products.base.base_erofs_verity_digest,
         &pack_out_dir,
     )?;
+    if let Some(bundle_out) = export_store_to {
+        let mut digests = vec![
+            products.apps.apps_erofs_verity_digest.clone(),
+            products.config.config_erofs_verity_digest.clone(),
+        ];
+        if !export_only_apps_and_config {
+            digests.insert(0, products.base.base_erofs_verity_digest.clone());
+        }
+        export_and_unpack_store_bundle(sess.appliance_mut()?, &pack_out_dir, &digests, bundle_out)?;
+    }
     let loam_init_bytes = read_verified_guest_bin(&sess.loam_init, "loam-init")?;
     let loam_agent_bytes = read_verified_guest_bin(&sess.loam_agent, "loam-agent")?;
     let _ = sess.quiesce_and_commit(&sk)?;
@@ -392,6 +407,8 @@ pub fn run_loam_install(opts: &InstallOptions) -> Result<InstallReport> {
         &tmpdir,
         &run_dir,
         opts.run_closure_negatives,
+        None,
+        false,
     )?;
     ensure!(
         disk_cfg.host == warm.linked.host_name && disk_cfg.target == warm.linked.target,
@@ -623,6 +640,8 @@ pub fn run_build_with_boot_identity(
         &tmpdir,
         &run_dir,
         false,
+        Some(&out_dir),
+        false,
     )?;
     ensure!(
         boot_identity.host == warm.linked.host_name && boot_identity.target == warm.linked.target,
@@ -634,11 +653,16 @@ pub fn run_build_with_boot_identity(
     );
 
     let phase_b = build_signed_phase_b_payloads(&warm, &boot_identity, false)?;
+    let seeds_dir = ensure_confined_dir(&out_dir.join("seeds"))?;
     write_atomic_scratch_file_group(&[
         (&out_dir.join("vmlinuz"), &warm.closures.vmlinuz),
         (&out_dir.join("initrd"), &phase_b.prod_initrd),
         (&out_dir.join("rescue-initrd"), &phase_b.rescue_initrd),
         (&out_dir.join("seed.json"), &phase_b.seed_bytes),
+        (
+            &seeds_dir.join(format!("{}.json", phase_b.seed_sha256)),
+            &phase_b.seed_bytes,
+        ),
         (
             &out_dir.join("rescue-manifest.json"),
             &phase_b.rescue_manifest_bytes,
@@ -661,6 +685,116 @@ pub fn run_build_with_boot_identity(
         out_dir: out_dir.display().to_string(),
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
     })
+}
+
+pub(crate) fn export_and_unpack_store_bundle(
+    appliance: &mut WarmAppliance,
+    pack_out_dir: &Path,
+    erofs_verity_digests: &[String],
+    bundle_out_dir: &Path,
+) -> Result<(usize, usize)> {
+    let tar_name = "store-bundle.tar";
+    let (payload, _, _) = appliance.call_ok(
+        &AgentRequest::ExportStoreBundle {
+            erofs_verity_digests: erofs_verity_digests.to_vec(),
+            dest_tar_name: tar_name.to_string(),
+        },
+        HEAVY_BUILD_RPC_TIMEOUT,
+    )?;
+    let AgentPayload::StoreBundleExported {
+        tar_sha256,
+        images_exported,
+        objects_exported,
+    } = payload
+    else {
+        bail!("unexpected ExportStoreBundle payload: {payload:?}");
+    };
+
+    let tar_path = confine_scratch_file(&pack_out_dir.join(tar_name))?;
+    let mut hasher = Sha256::new();
+    let mut f = File::open(&tar_path)?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = hex::encode(hasher.finalize());
+    ensure!(
+        actual == tar_sha256,
+        "exported store-bundle.tar sha256 mismatch: got {actual}, expected {tar_sha256}"
+    );
+
+    let store_dst = ensure_confined_dir(&bundle_out_dir.join(BUNDLE_STORE_REL_DIR))?;
+    extract_verified_store_tar_confined(&tar_path, &store_dst)?;
+    let _ = fs::remove_file(&tar_path);
+    Ok((images_exported, objects_exported))
+}
+
+/// Extracts `store-bundle.tar` into `store_dst` via descriptor-confined
+/// `O_DIRECTORY | O_NOFOLLOW` parents (`ConfinedTempFile`) and atomic
+/// `renameat`, rejecting symlinks below `store/` and overwriting truncated
+/// pre-existing files (`S1`).
+fn extract_verified_store_tar_confined(tar_path: &Path, store_dst: &Path) -> Result<()> {
+    let mut archive = tar::Archive::new(File::open(tar_path)?);
+    let mut seq = 0u64;
+    for entry_res in archive.entries()? {
+        let mut entry = entry_res?;
+        ensure!(
+            entry.header().entry_type().is_file(),
+            "store-bundle.tar contains non-regular entry"
+        );
+        let rel = entry.path()?.into_owned();
+        let (parent_dir, leaf_name) = validate_store_tar_entry_path(store_dst, &rel)?;
+        seq = seq.saturating_add(1);
+        let tmp_name = format!(".{leaf_name}.tmp.{}.{seq}", std::process::id());
+        let (tmp, mut out) = ConfinedTempFile::create(&parent_dir, tmp_name)?;
+        let copy_res = std::io::copy(&mut entry, &mut out).and_then(|_| out.sync_all());
+        drop(out);
+        if let Err(e) = copy_res {
+            tmp.cleanup();
+            return Err(e).with_context(|| format!("extracting store entry '{}'", rel.display()));
+        }
+        tmp.commit_as(std::ffi::OsStr::new(&leaf_name))
+            .with_context(|| format!("atomically committing store entry '{}'", rel.display()))?;
+    }
+    Ok(())
+}
+
+fn validate_store_tar_entry_path(store_dst: &Path, rel: &Path) -> Result<(PathBuf, String)> {
+    let mut comps = Vec::new();
+    for c in rel.components() {
+        match c {
+            std::path::Component::Normal(s) => {
+                comps.push(
+                    s.to_str()
+                        .with_context(|| format!("non-UTF8 tar path '{}'", rel.display()))?,
+                );
+            }
+            _ => bail!("invalid store-bundle.tar entry path '{}'", rel.display()),
+        }
+    }
+    match comps.as_slice() {
+        ["images", hex] => {
+            validate_raw_sha256(hex, "store-bundle.tar image digest")?;
+            Ok((store_dst.join("images"), (*hex).to_string()))
+        }
+        ["objects", prefix, rest] => {
+            ensure!(
+                prefix.len() == 2 && rest.len() == 62,
+                "invalid store-bundle.tar object path '{}'",
+                rel.display()
+            );
+            validate_raw_sha256(&format!("{prefix}{rest}"), "store-bundle.tar object digest")?;
+            Ok((store_dst.join("objects").join(prefix), (*rest).to_string()))
+        }
+        _ => bail!(
+            "unexpected store-bundle.tar entry path '{}' (expected images/<64-hex> or objects/<2>/<62>)",
+            rel.display()
+        ),
+    }
 }
 
 pub(crate) fn fetch_boot_closures(
@@ -840,4 +974,62 @@ fn prepare_target_disk(path: &Path, size_bytes: u64, wipe: bool) -> Result<PathB
             .with_context(|| format!("removing existing target disk {}", confined.display()))?;
     }
     create_sparse_raw_disk(&confined, size_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn store_tar_extraction_rejects_symlinks_and_overwrites_truncated_objects() {
+        let scratch = Path::new(crate::scratch::MANDATED_SCRATCH_ROOT);
+        if !scratch.is_dir() {
+            return;
+        }
+        let dir = ensure_confined_dir(
+            &scratch
+                .join("tmp")
+                .join(format!("s1-store-extract-{}", std::process::id())),
+        )
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let dir = ensure_confined_dir(&dir).unwrap();
+
+        let obj_hex = "ab".repeat(32);
+        let payload = b"full-verified-object-payload-bytes";
+        let tar_path = dir.join("store-bundle.tar");
+        {
+            let mut builder = tar::Builder::new(File::create(&tar_path).unwrap());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(
+                    &mut header,
+                    format!("objects/{}/{}", &obj_hex[..2], &obj_hex[2..]),
+                    &payload[..],
+                )
+                .unwrap();
+            builder.finish().unwrap();
+        }
+
+        // 1. Pre-existing truncated object MUST be overwritten atomically.
+        let store1 = ensure_confined_dir(&dir.join("store-retry")).unwrap();
+        let obj_dir = ensure_confined_dir(&store1.join("objects").join(&obj_hex[..2])).unwrap();
+        let obj_file = obj_dir.join(&obj_hex[2..]);
+        fs::write(&obj_file, b"trunc").unwrap();
+        extract_verified_store_tar_confined(&tar_path, &store1).unwrap();
+        assert_eq!(fs::read(&obj_file).unwrap(), payload);
+
+        // 2. Pre-existing symlink under store/ MUST be rejected without escaping.
+        let store2 = ensure_confined_dir(&dir.join("store-symlink")).unwrap();
+        let escape_target = ensure_confined_dir(&dir.join("escape-target")).unwrap();
+        symlink(&escape_target, store2.join("objects")).unwrap();
+        assert!(extract_verified_store_tar_confined(&tar_path, &store2).is_err());
+        assert!(fs::read_dir(&escape_target).unwrap().next().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -1,4 +1,5 @@
 use anyhow::Result;
+use loam_core::boot_trial::{HEALTH_PROBE_INVENTORY_FORMAT, HealthProbeInventory};
 use loam_core::jcs::to_jcs_bytes;
 
 use crate::diag::Diagnostic;
@@ -25,11 +26,13 @@ pub fn declare(facts: &HostFacts<'_>) -> Result<Contribution, Vec<Diagnostic>> {
 }
 
 pub fn synthesize_health_probe_json(probe: &HealthProbeSpec) -> Result<String> {
-    let bytes = to_jcs_bytes(&serde_json::json!({
-        "format": 1,
-        "name": probe.name,
-        "unit": probe.unit,
-        "socket": probe.socket,
-    }))?;
+    let inv = HealthProbeInventory {
+        format: HEALTH_PROBE_INVENTORY_FORMAT,
+        name: probe.name.clone(),
+        unit: probe.unit.clone(),
+        socket: probe.socket.clone(),
+    };
+    inv.validate()?;
+    let bytes = to_jcs_bytes(&inv)?;
     Ok(String::from_utf8(bytes)?)
 }

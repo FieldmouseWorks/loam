@@ -211,6 +211,7 @@ pub fn link_contributions(
         vendor_units_index,
         base_packages,
         confirm_seconds: facts.manifest.deploy.confirm_seconds,
+        network_probe: facts.manifest.deploy.network_probe.clone(),
         apps: facts.manifest.apps.clone(),
         resources,
         boot_blockers,
@@ -871,7 +872,10 @@ fn synthesize_extension_files(
         facts
             .source_map
             .span_for("host", Some(boot_inv::OWNER), Some("synthesized boot.json"));
-    match boot_inv::synthesize_boot_json(boot_blockers) {
+    match boot_inv::synthesize_boot_json(
+        boot_blockers,
+        facts.manifest.deploy.network_probe.as_ref(),
+    ) {
         Ok(content) => insert_synthesized_etc(
             resources,
             boot_id,

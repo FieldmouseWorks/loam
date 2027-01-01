@@ -57,6 +57,12 @@ pub struct M3VmOptions {
     pub enable_i6300esb: bool,
     pub allow_reboot: bool,
     pub select_rescue_menu: bool,
+    pub share_test_dir: Option<PathBuf>,
+    pub enable_user_net: bool,
+    /// Optional per-connection QEMU SLIRP `guestfwd=tcp:<guest_addr>-cmd:<script>`
+    /// forwarder (spawned strictly on real guest-originated TCP connections, never
+    /// at QEMU startup, `S13`).
+    pub user_net_guestfwd: Option<(String, PathBuf)>,
     pub timeout: Duration,
 }
 
@@ -71,6 +77,7 @@ pub struct M3VmRunResult {
     pub qmp_connected: bool,
     pub qmp_guest_reset: bool,
     pub qmp_guest_poweroff: bool,
+    pub qmp_watchdog_fired: bool,
     pub qmp_events: Vec<String>,
 }
 
@@ -143,13 +150,34 @@ fn build_m3_qemu_command(opts: &M3VmOptions, run_dir: &Path, qmp_sock: &Path) ->
         &opts.smp.to_string(),
         "-nographic",
         "-nodefaults",
-        "-nic",
-        "none",
         "-serial",
         "stdio",
         "-qmp",
         &format!("unix:{},server=on,wait=off", qmp_sock.display()),
     ]);
+    if opts.enable_user_net || opts.user_net_guestfwd.is_some() {
+        let netdev = match &opts.user_net_guestfwd {
+            Some((guest_addr, cmd_path)) => {
+                let confined_cmd = confine_scratch_file(cmd_path)?;
+                let escaped_cmd = format_qemu_guestfwd_cmd(&confined_cmd)?;
+                format!("user,id=net0,restrict=on,guestfwd=tcp:{guest_addr}-cmd:{escaped_cmd}")
+            }
+            None => "user,id=net0,restrict=on".to_string(),
+        };
+        cmd.args(["-netdev", &netdev, "-device", "virtio-net-pci,netdev=net0"]);
+    } else {
+        cmd.args(["-nic", "none"]);
+    }
+    if let Some(share_dir) = &opts.share_test_dir {
+        let confined_share = ensure_confined_dir(share_dir)?;
+        cmd.arg("-fsdev")
+            .arg(format!(
+                "local,id=loam_test_fs,path={},security_model=none,readonly=on",
+                confined_share.display()
+            ))
+            .arg("-device")
+            .arg("virtio-9p-pci,fsdev=loam_test_fs,mount_tag=loam_test");
+    }
     if !opts.allow_reboot {
         cmd.arg("-no-reboot");
     }
@@ -300,6 +328,8 @@ pub fn run_m3_installed_vm(opts: &M3VmOptions) -> Result<M3VmRunResult> {
     let (qmp_connected, qmp_lines) = qmp_thread.join().unwrap_or((false, Vec::new()));
     let parsed_qmp = parse_qmp_reboot_events(&qmp_lines);
     let serial_stdout = serial_buf.lock().expect("serial mutex").clone();
+    let _ = fs::write(run_dir.join("serial.log"), serial_stdout.as_bytes());
+    let _ = fs::write(run_dir.join("qemu.stderr"), qemu_stderr.as_bytes());
     let reports = extract_all_reports(&serial_stdout);
 
     Ok(M3VmRunResult {
@@ -312,6 +342,7 @@ pub fn run_m3_installed_vm(opts: &M3VmOptions) -> Result<M3VmRunResult> {
         qmp_connected,
         qmp_guest_reset: parsed_qmp.saw_guest_reset,
         qmp_guest_poweroff: parsed_qmp.saw_guest_poweroff,
+        qmp_watchdog_fired: parsed_qmp.saw_watchdog,
         qmp_events: parsed_qmp.events,
     })
 }
@@ -331,4 +362,37 @@ pub fn extract_all_reports(stdout: &str) -> Vec<serde_json::Value> {
         cursor = &after[end + REPORT_END.len()..];
     }
     out
+}
+
+/// Formats a confined helper script path as a single POSIX/GLib-quoted argument
+/// for QEMU `-netdev user,...,guestfwd=tcp:<addr>-cmd:<cmd>` (escaping commas as
+/// `,,` for QEMU's `-netdev` option parser and apostrophes via POSIX single
+/// quotes so spaces/apostrophes never split or break execution, `R3-3`).
+fn format_qemu_guestfwd_cmd(path: &Path) -> Result<String> {
+    let s = path
+        .to_str()
+        .with_context(|| format!("non-UTF8 guestfwd helper path {}", path.display()))?;
+    ensure!(
+        !s.is_empty() && !s.bytes().any(|b| matches!(b, b'\0' | b'\n' | b'\r')),
+        "unsafe control characters in guestfwd helper path {:?}",
+        path
+    );
+    let posix_quoted = format!("'{}'", s.replace('\'', "'\\''"));
+    Ok(posix_quoted.replace(',', ",,"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guestfwd_cmd_formatter_quotes_spaces_apostrophes_and_commas() {
+        let p = Path::new("/data/scratch/loam-m1/dir's, space/guestfwd-peer.sh");
+        let formatted = format_qemu_guestfwd_cmd(p).unwrap();
+        assert_eq!(
+            formatted,
+            "'/data/scratch/loam-m1/dir'\\''s,, space/guestfwd-peer.sh'"
+        );
+        assert!(format_qemu_guestfwd_cmd(Path::new("/tmp/bad\npath")).is_err());
+    }
 }

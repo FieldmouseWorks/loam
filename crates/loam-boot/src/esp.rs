@@ -617,6 +617,51 @@ pub fn query_zpool_health_and_properties(pool_name: &str) -> Result<(String, Str
     Ok((health, props_text))
 }
 
+pub fn run_repair_esp(json_mode: bool) -> Result<()> {
+    let anchor = crate::settle::load_trust_anchor()?;
+    let boot_identity = anchor
+        .boot_identity
+        .as_ref()
+        .context("repair-esp requires trusted /run/loam/trust/boot-identity.json")?;
+    let persist_root = Path::new(
+        anchor
+            .boot_ctx
+            .persist_root
+            .as_deref()
+            .context("repair-esp requires persist_root")?,
+    );
+    let _esp_lock = loam_core::boot_trial::acquire_esp_lock(crate::settle::LOCK_TIMEOUT)?;
+    let raw = read_confined_root_owned_file_under(
+        persist_root,
+        Path::new(loam_core::boot_auth::AUTHORIZED_REL_PATH),
+    )?;
+    let auth = AuthorizedDeployments::from_verified_bytes(&raw)?;
+    let layout = load_disk_layout(persist_root)?;
+    let exp = build_canonical_esp_expectation(
+        persist_root,
+        &auth,
+        boot_identity,
+        &anchor.pubkey,
+        &anchor.expectation,
+    )?;
+    let clear_next = auth.trial.is_none();
+    let synced = repair_mounted_esps(persist_root, &layout, &exp, clear_next)?;
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "synced_esps": synced,
+                "grub_cfg_sha256": exp.grub_cfg_sha256,
+                "cleared_next_entry": clear_next,
+            })
+        );
+    } else {
+        println!("repaired ESPs: {}", synced.join(", "));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
