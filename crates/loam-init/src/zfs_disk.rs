@@ -70,7 +70,7 @@ where
             }
             MemberDiscoveryState::NotFound => {
                 if Instant::now() >= deadline {
-                    return Ok(found);
+                    return Ok(Vec::new());
                 }
             }
         }
@@ -723,6 +723,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(degraded, vec![PathBuf::from("/dev/vda3")]);
+
+        // Foreign-only BF00 disks reaching timeout MUST return empty so callers
+        // fail closed instead of entering a second import loop without grace.
+        let foreign_timeout = wait_for_identified_members(
+            Duration::from_millis(40),
+            Duration::from_millis(20),
+            Duration::from_millis(10),
+            || {
+                Ok((
+                    MemberDiscoveryState::NotFound,
+                    vec![PathBuf::from("/dev/vdc3")],
+                ))
+            },
+        )
+        .unwrap();
+        assert!(foreign_timeout.is_empty());
     }
 
     #[test]

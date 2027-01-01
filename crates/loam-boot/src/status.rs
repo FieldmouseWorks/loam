@@ -97,16 +97,6 @@ fn audit_persist_status(
     errors: &mut Vec<String>,
 ) -> PersistStatusAudit {
     let mut out = PersistStatusAudit::default();
-    let Some(id) = anchor.boot_identity.as_ref() else {
-        if let Ok(raw) =
-            read_confined_root_owned_file_under(persist_root, Path::new(AUTHORIZED_REL_PATH))
-            && let Ok(auth) = AuthorizedDeployments::from_verified_bytes(&raw)
-        {
-            out.active_boot_id = Some(auth.active_boot_id);
-            out.authorized_revision = Some(auth.revision);
-        }
-        return out;
-    };
 
     for _attempt in 0..MAX_STATUS_RETRIES {
         out = PersistStatusAudit::default();
@@ -129,6 +119,10 @@ fn audit_persist_status(
             );
         out.active_boot_id = Some(auth.active_boot_id.clone());
         out.authorized_revision = Some(rev0);
+
+        let Some(id) = anchor.boot_identity.as_ref() else {
+            return out;
+        };
 
         let verified_i9 = match verify_pool_i9_base_and_persist(
             persist_root,
@@ -187,12 +181,16 @@ fn audit_persist_status(
             &mut attempt_errors,
         );
 
-        if let Ok(raw_after) =
-            read_confined_root_owned_file_under(persist_root, Path::new(AUTHORIZED_REL_PATH))
-            && let Ok(auth_after) = AuthorizedDeployments::from_verified_bytes(&raw_after)
-            && auth_after.revision != rev0
+        match read_confined_root_owned_file_under(persist_root, Path::new(AUTHORIZED_REL_PATH))
+            .and_then(|raw| AuthorizedDeployments::from_verified_bytes(&raw))
         {
-            continue;
+            Ok(auth_after) if auth_after.revision != rev0 => continue,
+            Ok(_) => {}
+            Err(e) => {
+                attempt_errors.push(format!(
+                    "post-audit authorized.json verification failed: {e:#}"
+                ));
+            }
         }
 
         errors.extend(attempt_errors);
