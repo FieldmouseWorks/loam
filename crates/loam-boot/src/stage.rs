@@ -8,7 +8,6 @@
 //! briefly acquires `switch.lock -> authorized.lock` to commit `staged_boots`,
 //! removes the GC pin, and converges mounted ESPs while still holding `esp.lock`.
 
-use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
@@ -28,7 +27,8 @@ use loam_core::durable::{
 use loam_core::seed::{AuthPolicy, sha256_hex, strip_digest_prefix, verify_seed};
 
 use crate::bundle::{
-    bundle_has_image, bundle_store_dir, ingest_verified_bundle_image, verify_bundle_image_closure,
+    MAX_BUNDLE_SEED_BYTES, bundle_has_image, bundle_store_dir, ingest_verified_bundle_image,
+    read_confined_bundle_file_bounded, verify_bundle_image_closure,
     verify_existing_repo_image_closure,
 };
 use crate::esp::{
@@ -182,8 +182,14 @@ fn authenticate_stage_candidate(
     String,
     String,
 )> {
-    let seed_bytes = fs::read(bundle_dir.join("seed.json"))
-        .with_context(|| format!("reading {}/seed.json", bundle_dir.display()))?;
+    let seed_bytes = read_confined_bundle_file_bounded(
+        bundle_dir,
+        Path::new("seed.json"),
+        MAX_BUNDLE_SEED_BYTES,
+        false,
+    )
+    .with_context(|| format!("reading confined {}/seed.json", bundle_dir.display()))?
+    .with_context(|| format!("missing {}/seed.json", bundle_dir.display()))?;
     let cand_seed_sha256 = sha256_hex(&seed_bytes);
     let auth_policy = AuthPolicy {
         format: 1,

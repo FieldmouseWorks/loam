@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use loam_core::boot_auth::compute_boot_id;
+use loam_core::boot_auth::{compute_boot_id, validate_raw_sha256};
 use loam_core::boot_trial::{
     BUNDLE_STORE_REL_DIR, RESCUE_MANIFEST_FORMAT, UnsignedRescueManifest, sign_rescue_manifest,
     verify_rescue_manifest,
@@ -32,7 +32,7 @@ use crate::linker::compile_manifest_file;
 use crate::render::render_config_with_base_inputs;
 use crate::resolver::WarmProductSession;
 use crate::scratch::{
-    confine_scratch_file, confine_scratch_path, ensure_confined_dir,
+    ConfinedTempFile, confine_scratch_file, confine_scratch_path, ensure_confined_dir,
     write_atomic_scratch_file_group, write_new_scratch_file,
 };
 use crate::seed_lock::SeedLock;
@@ -728,7 +728,18 @@ pub(crate) fn export_and_unpack_store_bundle(
     );
 
     let store_dst = ensure_confined_dir(&bundle_out_dir.join(BUNDLE_STORE_REL_DIR))?;
-    let mut archive = tar::Archive::new(File::open(&tar_path)?);
+    extract_verified_store_tar_confined(&tar_path, &store_dst)?;
+    let _ = fs::remove_file(&tar_path);
+    Ok((images_exported, objects_exported))
+}
+
+/// Extracts `store-bundle.tar` into `store_dst` via descriptor-confined
+/// `O_DIRECTORY | O_NOFOLLOW` parents (`ConfinedTempFile`) and atomic
+/// `renameat`, rejecting symlinks below `store/` and overwriting truncated
+/// pre-existing files (`S1`).
+fn extract_verified_store_tar_confined(tar_path: &Path, store_dst: &Path) -> Result<()> {
+    let mut archive = tar::Archive::new(File::open(tar_path)?);
+    let mut seq = 0u64;
     for entry_res in archive.entries()? {
         let mut entry = entry_res?;
         ensure!(
@@ -736,23 +747,54 @@ pub(crate) fn export_and_unpack_store_bundle(
             "store-bundle.tar contains non-regular entry"
         );
         let rel = entry.path()?.into_owned();
-        let rel_str = rel.to_string_lossy();
-        ensure!(
-            (rel_str.starts_with("images/") || rel_str.starts_with("objects/"))
-                && !rel_str.contains(".."),
-            "invalid store-bundle.tar entry path '{rel_str}'"
-        );
-        let dst = store_dst.join(&rel);
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
+        let (parent_dir, leaf_name) = validate_store_tar_entry_path(store_dst, &rel)?;
+        seq = seq.saturating_add(1);
+        let tmp_name = format!(".{leaf_name}.tmp.{}.{seq}", std::process::id());
+        let (tmp, mut out) = ConfinedTempFile::create(&parent_dir, tmp_name)?;
+        let copy_res = std::io::copy(&mut entry, &mut out).and_then(|_| out.sync_all());
+        drop(out);
+        if let Err(e) = copy_res {
+            tmp.cleanup();
+            return Err(e).with_context(|| format!("extracting store entry '{}'", rel.display()));
         }
-        if !dst.exists() {
-            let mut out = File::create(&dst)?;
-            std::io::copy(&mut entry, &mut out)?;
+        tmp.commit_as(std::ffi::OsStr::new(&leaf_name))
+            .with_context(|| format!("atomically committing store entry '{}'", rel.display()))?;
+    }
+    Ok(())
+}
+
+fn validate_store_tar_entry_path(store_dst: &Path, rel: &Path) -> Result<(PathBuf, String)> {
+    let mut comps = Vec::new();
+    for c in rel.components() {
+        match c {
+            std::path::Component::Normal(s) => {
+                comps.push(
+                    s.to_str()
+                        .with_context(|| format!("non-UTF8 tar path '{}'", rel.display()))?,
+                );
+            }
+            _ => bail!("invalid store-bundle.tar entry path '{}'", rel.display()),
         }
     }
-    let _ = fs::remove_file(&tar_path);
-    Ok((images_exported, objects_exported))
+    match comps.as_slice() {
+        ["images", hex] => {
+            validate_raw_sha256(hex, "store-bundle.tar image digest")?;
+            Ok((store_dst.join("images"), (*hex).to_string()))
+        }
+        ["objects", prefix, rest] => {
+            ensure!(
+                prefix.len() == 2 && rest.len() == 62,
+                "invalid store-bundle.tar object path '{}'",
+                rel.display()
+            );
+            validate_raw_sha256(&format!("{prefix}{rest}"), "store-bundle.tar object digest")?;
+            Ok((store_dst.join("objects").join(prefix), (*rest).to_string()))
+        }
+        _ => bail!(
+            "unexpected store-bundle.tar entry path '{}' (expected images/<64-hex> or objects/<2>/<62>)",
+            rel.display()
+        ),
+    }
 }
 
 pub(crate) fn fetch_boot_closures(
@@ -932,4 +974,62 @@ fn prepare_target_disk(path: &Path, size_bytes: u64, wipe: bool) -> Result<PathB
             .with_context(|| format!("removing existing target disk {}", confined.display()))?;
     }
     create_sparse_raw_disk(&confined, size_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn store_tar_extraction_rejects_symlinks_and_overwrites_truncated_objects() {
+        let scratch = Path::new(crate::scratch::MANDATED_SCRATCH_ROOT);
+        if !scratch.is_dir() {
+            return;
+        }
+        let dir = ensure_confined_dir(
+            &scratch
+                .join("tmp")
+                .join(format!("s1-store-extract-{}", std::process::id())),
+        )
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let dir = ensure_confined_dir(&dir).unwrap();
+
+        let obj_hex = "ab".repeat(32);
+        let payload = b"full-verified-object-payload-bytes";
+        let tar_path = dir.join("store-bundle.tar");
+        {
+            let mut builder = tar::Builder::new(File::create(&tar_path).unwrap());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(
+                    &mut header,
+                    format!("objects/{}/{}", &obj_hex[..2], &obj_hex[2..]),
+                    &payload[..],
+                )
+                .unwrap();
+            builder.finish().unwrap();
+        }
+
+        // 1. Pre-existing truncated object MUST be overwritten atomically.
+        let store1 = ensure_confined_dir(&dir.join("store-retry")).unwrap();
+        let obj_dir = ensure_confined_dir(&store1.join("objects").join(&obj_hex[..2])).unwrap();
+        let obj_file = obj_dir.join(&obj_hex[2..]);
+        fs::write(&obj_file, b"trunc").unwrap();
+        extract_verified_store_tar_confined(&tar_path, &store1).unwrap();
+        assert_eq!(fs::read(&obj_file).unwrap(), payload);
+
+        // 2. Pre-existing symlink under store/ MUST be rejected without escaping.
+        let store2 = ensure_confined_dir(&dir.join("store-symlink")).unwrap();
+        let escape_target = ensure_confined_dir(&dir.join("escape-target")).unwrap();
+        symlink(&escape_target, store2.join("objects")).unwrap();
+        assert!(extract_verified_store_tar_confined(&tar_path, &store2).is_err());
+        assert!(fs::read_dir(&escape_target).unwrap().next().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

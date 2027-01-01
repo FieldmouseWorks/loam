@@ -1,16 +1,15 @@
-//! Integration test proving `loam-boot internal-gc-worker` blocks cleanly
-//! under an external `LOCK_EX` on the composefs repository directory and is
-//! killed with zero deletions on timeout (`M3_SPEC.md` §7.2).
+//! Integration test exercising the REAL production `run_supervised_gc_worker_bin`
+//! supervisor against the compiled `loam-boot internal-gc-worker` binary under
+//! external `LOCK_EX` contention (`M3_SPEC.md` §7.2, `S9`, `S14`).
 
 use std::fs::{self, File};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use composefs::fsverity::{Algorithm, Sha256HashValue};
 use composefs::repository::{Repository, RepositoryConfig};
+use loam_boot::gc::run_supervised_gc_worker_bin;
+use loam_core::durable::BoundedFlock;
 use rustix::fs::{CWD, FlockOperation, Mode, OFlags, flock, openat};
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -27,8 +26,8 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 #[test]
-fn internal_gc_worker_blocks_on_external_lock_ex_and_aborts_with_zero_deletions() {
-    let root = temp_dir("gc-lock-ex");
+fn supervised_gc_worker_times_out_on_external_lock_ex_with_zero_deletions() {
+    let root = temp_dir("gc-lock-ex-sup");
     let repo_dir = root.join("repo");
     fs::create_dir_all(&repo_dir).unwrap();
 
@@ -41,6 +40,11 @@ fn internal_gc_worker_blocks_on_external_lock_ex_and_aborts_with_zero_deletions(
     let orphan_obj = repo.ensure_object(&vec![0x99u8; 8192]).unwrap();
     drop(repo);
 
+    // Acquire a real BoundedFlock store.lock (inherited by worker on fd 0 per S9).
+    let store_lock =
+        BoundedFlock::acquire_under(&root, Path::new("store.lock"), Duration::from_secs(2))
+            .unwrap();
+
     // Hold external LOCK_EX on repo_dir so internal-gc-worker blocks inside open_path.
     let dir_fd = openat(
         CWD,
@@ -52,39 +56,32 @@ fn internal_gc_worker_blocks_on_external_lock_ex_and_aborts_with_zero_deletions(
     let held_lock = File::from(dir_fd);
     flock(&held_lock, FlockOperation::NonBlockingLockExclusive).unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_loam-boot");
-    let mut child = Command::new(bin)
-        .arg("internal-gc-worker")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let req = serde_json::json!({
-        "repo_path": repo_dir.display().to_string(),
-        "pinned_digests": [],
-    });
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(req.to_string().as_bytes())
-        .unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_loam-boot"));
+    let start = Instant::now();
+    let err = run_supervised_gc_worker_bin(
+        bin,
+        &root,
+        &repo_dir,
+        &[],
+        &store_lock,
+        Duration::from_millis(500),
+    )
+    .unwrap_err();
+    let elapsed = start.elapsed();
 
-    // Must remain blocked while external LOCK_EX is held.
-    let deadline = Instant::now() + Duration::from_millis(500);
-    while Instant::now() < deadline {
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "internal-gc-worker unexpectedly exited while LOCK_EX was held"
-        );
-        thread::sleep(Duration::from_millis(25));
-    }
+    assert!(
+        format!("{err:#}").contains("E_GC_TIMEOUT"),
+        "expected E_GC_TIMEOUT, got: {err:#}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(450) && elapsed < Duration::from_secs(5),
+        "unexpected timeout duration: {elapsed:?}"
+    );
 
-    // Kill as parent supervisor does on timeout; verify zero deletions.
-    child.kill().unwrap();
-    let _ = child.wait();
+    // Release external repo lock and confirm store_lock was cleanly retained
+    // and orphan object was untouched (zero deletions).
     drop(held_lock);
+    drop(store_lock);
 
     let repo_after = Repository::<Sha256HashValue>::open_path(CWD, &repo_dir).unwrap();
     assert!(repo_after.open_object(&orphan_obj).is_ok());

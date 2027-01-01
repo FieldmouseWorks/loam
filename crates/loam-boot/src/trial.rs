@@ -38,7 +38,10 @@ use crate::i9::{
     open_verified_repo_bounded, verify_mounted_esps_rescue_for_i9,
     verify_pool_i9_for_candidate_with_repo,
 };
-use crate::probes::{check_boot_blockers_inactive, read_authenticated_boot_inventory};
+use crate::probes::{
+    check_boot_blockers_inactive, read_authenticated_boot_inventory_from,
+    verify_current_product_mounts,
+};
 use crate::settle::{LOCK_TIMEOUT, TrustAnchor, load_trust_anchor};
 
 #[derive(Debug, Clone)]
@@ -215,7 +218,9 @@ fn run_trial_prechecks(
     }
 
     if !opts.force {
-        let boot_inv = read_authenticated_boot_inventory()?;
+        let verified_mounts =
+            verify_current_product_mounts(anchor, auth_snapshot.min_policy_epoch, None)?;
+        let boot_inv = read_authenticated_boot_inventory_from(&verified_mounts.config_mount)?;
         check_boot_blockers_inactive(&boot_inv)?;
     }
 

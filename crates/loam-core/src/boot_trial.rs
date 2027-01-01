@@ -35,6 +35,8 @@ pub const GC_ROOTS_REL_DIR: &str = "gc-roots";
 pub const BOOT_FAILED_REL_PATH: &str = "var/lib/loam/boot-failed.json";
 pub const BOOT_PAYLOADS_REL_DIR: &str = "var/lib/loam/boot-payloads";
 pub const DISK_LAYOUT_REL_PATH: &str = "var/lib/loam/disk-layout.json";
+pub const DISK_REPLACE_INTENT_REL_PATH: &str = "var/lib/loam/disk-replace-intent.json";
+pub const DISK_REPLACE_INTENT_SCHEMA: u32 = 1;
 
 pub const BOOT_SETTLED_SCHEMA: u32 = 1;
 pub const BOOT_FAILED_SCHEMA: u32 = 1;
@@ -310,6 +312,39 @@ impl GcRootPin {
         for d in &self.erofs_digests {
             validate_raw_sha256(d, "gc_root_pin.erofs_digest")?;
         }
+        Ok(())
+    }
+}
+
+/// Durable intent record written before destructive GPT partitioning during
+/// `loam-boot disk-replace` so interrupted replacements after partitioning and
+/// before ZFS attachment can safely resume (`S4`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiskReplaceIntent {
+    pub schema: u32,
+    pub pool_name: String,
+    pub pool_guid: String,
+    pub role: crate::disk::DiskRole,
+    pub old_serial: String,
+    pub new_serial: String,
+}
+
+impl DiskReplaceIntent {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.schema == DISK_REPLACE_INTENT_SCHEMA,
+            "unsupported disk-replace-intent schema {}",
+            self.schema
+        );
+        ensure!(
+            !self.pool_name.is_empty() && !self.pool_guid.is_empty(),
+            "disk-replace-intent pool_name and pool_guid must not be empty"
+        );
+        ensure!(
+            !self.old_serial.is_empty() && !self.new_serial.is_empty(),
+            "disk-replace-intent serials must not be empty"
+        );
         Ok(())
     }
 }

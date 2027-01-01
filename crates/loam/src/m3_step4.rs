@@ -27,7 +27,12 @@
 //!      reconciliation (`trial == None`) and `E_BOOT_PREVIOUSLY_FAILED` on replay.
 
 use std::fs;
+use std::io::ErrorKind;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -189,7 +194,7 @@ fn build_step4_candidate_bundles(
         fixtures_dir,
         &base_manifest_src,
         "hello-from-m3-trial-b",
-        None,
+        Some("10.0.2.100:18080"),
     )?;
     let manifest_c_path = write_variant_manifest(
         &suite_dir.join("manifests"),
@@ -197,7 +202,7 @@ fn build_step4_candidate_bundles(
         fixtures_dir,
         &base_manifest_src,
         "hello-from-m3-trial-c",
-        Some("10.0.2.100:18080"),
+        Some("10.0.2.100:18081"),
     )?;
 
     let bundle_same_a = build_test_candidate_bundle(
@@ -257,7 +262,7 @@ fn write_variant_manifest(
     );
     if let Some(addr) = network_probe_addr {
         updated.push_str(&format!(
-            "\n[deploy.network_probe]\ntcp_addr = \"{addr}\"\ntimeout_ms = 1000\nrequire_non_loopback = true\n"
+            "\n[deploy.network_probe]\ntcp_addr = \"{addr}\"\ntimeout_ms = 3000\nrequire_non_loopback = true\n"
         ));
     }
     write_new_scratch_file(&dir.join(filename), updated.as_bytes())
@@ -350,7 +355,34 @@ fn run_case_trial_promote_and_gc(
     let script = render_promote_and_gc_script(boot_id_a, bundle_b);
     write_new_scratch_file(&share_dir.join("run.sh"), script.as_bytes())?;
 
-    let run = run_m3_installed_vm(&M3VmOptions {
+    // Start an offline loopback peer forwarded into the guest via QEMU SLIRP
+    // `guestfwd=tcp:10.0.2.100:18080-tcp:127.0.0.1:<port>` so Candidate B
+    // proves a real reachable non-loopback network probe succeeds during settle (S13).
+    let listener =
+        TcpListener::bind("127.0.0.1:0").context("binding offline host network probe peer")?;
+    listener
+        .set_nonblocking(true)
+        .context("setting nonblocking mode on host network probe peer")?;
+    let host_port = listener.local_addr()?.port();
+    let stop_peer = Arc::new(AtomicBool::new(false));
+    let accepted_conns = Arc::new(AtomicUsize::new(0));
+    let stop_flag = Arc::clone(&stop_peer);
+    let accepted_counter = Arc::clone(&accepted_conns);
+    let peer_thread = thread::spawn(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((_stream, _addr)) => {
+                    accepted_counter.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let run_res = run_m3_installed_vm(&M3VmOptions {
         firmware: FirmwareMode::SeaBios,
         disks: disks.to_vec(),
         run_dir: suite_dir.join("vm-promote"),
@@ -361,15 +393,20 @@ fn run_case_trial_promote_and_gc(
         allow_reboot: true,
         select_rescue_menu: false,
         share_test_dir: Some(share_dir),
-        enable_user_net: false,
-        user_net_guestfwd: None,
+        enable_user_net: true,
+        user_net_guestfwd: Some(("10.0.2.100:18080".to_string(), host_port)),
         timeout: Duration::from_secs(240),
-    })?;
+    });
+    stop_peer.store(true, Ordering::Relaxed);
+    let _ = peer_thread.join();
+    let run = run_res?;
+    let peer_hits = accepted_conns.load(Ordering::Relaxed);
 
     Ok(evaluate_promote_and_gc_run(
         &run,
         boot_id_a,
         &bundle_b.boot_id,
+        peer_hits,
     ))
 }
 
@@ -428,6 +465,7 @@ fn evaluate_promote_and_gc_run(
     run: &crate::m3_qemu::M3VmRunResult,
     boot_id_a: &str,
     boot_id_b: &str,
+    peer_hits: usize,
 ) -> M3Step4Case {
     let boot1 = run
         .reports
@@ -461,11 +499,12 @@ fn evaluate_promote_and_gc_run(
                 .unwrap_or(0)
                 >= 1
     });
+    let peer_ok = peer_hits >= 1;
     M3Step4Case {
         name: "trial_stage_esp_divergence_repair_promote_gc_seabios".into(),
-        passed: clean_cycle && boot1.is_some() && boot2_ok,
+        passed: clean_cycle && boot1.is_some() && boot2_ok && peer_ok,
         detail: format!(
-            "clean_cycle={clean_cycle}(to={} rc={:?} rst={} pwr={} wdt={}) boot1={} boot2_ok={boot2_ok} boot2={boot2:?}",
+            "clean_cycle={clean_cycle}(to={} rc={:?} rst={} pwr={} wdt={}) peer_hits={peer_hits} boot1={} boot2_ok={boot2_ok} boot2={boot2:?}",
             run.timed_out,
             run.exit_code,
             run.qmp_guest_reset,
@@ -617,6 +656,11 @@ systemctl --no-block poweroff || poweroff -f
             && r.pointer("/boot_failed/entries/0/boot_id")
                 .and_then(|v| v.as_str())
                 == Some(bundle_c.boot_id.as_str())
+            && r.pointer("/boot_failed/entries/0/reason")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| {
+                    s.contains("network reachability probe failed connecting to 10.0.2.100:18081")
+                })
     });
 
     Ok(M3Step4Case {

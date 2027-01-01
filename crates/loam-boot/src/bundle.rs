@@ -12,9 +12,9 @@
 //! `FsVerityHasher::<Sha256HashValue>` BEFORE any destructive target write.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -23,11 +23,14 @@ use composefs::fsverity::{FsVerityHashValue, FsVerityHasher, Sha256HashValue};
 use composefs::repository::Repository;
 use loam_core::boot_auth::validate_raw_sha256;
 use loam_core::boot_trial::BUNDLE_STORE_REL_DIR;
+use loam_core::durable::open_confined_dir_under;
 use loam_core::seed::strip_digest_prefix;
 use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat, readlinkat};
 
 /// Upper bound (256 MiB) for an individual EROFS metadata image in a bundle.
 const MAX_EROFS_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
+/// Upper bound (16 MiB) for a Seed JSON file inside an offline bundle.
+pub const MAX_BUNDLE_SEED_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct VerifiedBundleImage {
@@ -57,74 +60,135 @@ pub fn verify_file_fsverity_streaming(
     Ok(total)
 }
 
-/// Opens a regular file strictly beneath `store_dir/objects/<2>/<62>` without
-/// following symlinks (`O_NOFOLLOW`), returning the open `File`.
-pub fn open_confined_bundle_object(store_dir: &Path, obj_hex: &str) -> Result<File> {
-    validate_raw_sha256(obj_hex, "bundle object digest")?;
-    let objects_dir = openat(
-        CWD,
-        store_dir.join("objects"),
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+/// Pins `leaf` inside `parent_fd` with `O_PATH | O_NOFOLLOW` first (so FIFOs
+/// cannot block and device nodes never fire open handlers), verifies it is a
+/// regular file, reopens via `/proc/self/fd/<fd>` with `O_RDONLY | O_NONBLOCK`,
+/// and verifies `(st_dev, st_ino)` matches (`S15`).
+fn open_pinned_regular_in_dir(
+    parent_fd: BorrowedFd<'_>,
+    leaf: &str,
+    label: &str,
+) -> std::result::Result<File, rustix::io::Errno> {
+    let opath_fd = openat(
+        parent_fd,
+        leaf,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
-    )
-    .with_context(|| format!("opening {}/objects", store_dir.display()))?;
-    let prefix_fd = openat(
-        objects_dir.as_fd(),
-        &obj_hex[..2],
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .with_context(|| format!("opening {}/objects/{}", store_dir.display(), &obj_hex[..2]))?;
+    )?;
+    let opath_st = fstat(opath_fd.as_fd())?;
+    let ftype = FileType::from_raw_mode(opath_st.st_mode);
+    if ftype == FileType::Symlink {
+        return Err(rustix::io::Errno::LOOP);
+    }
+    if ftype != FileType::RegularFile {
+        return Err(rustix::io::Errno::INVAL);
+    }
+    let proc_path = format!("/proc/self/fd/{}", opath_fd.as_raw_fd());
     let file_fd = openat(
-        prefix_fd.as_fd(),
-        &obj_hex[2..],
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        CWD,
+        &proc_path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
         Mode::empty(),
-    )
-    .with_context(|| {
-        format!(
-            "opening bundle backing object {}/objects/{}/{}",
-            store_dir.display(),
-            &obj_hex[..2],
-            &obj_hex[2..]
-        )
-    })?;
-    let st = fstat(file_fd.as_fd())?;
-    ensure!(
-        FileType::from_raw_mode(st.st_mode) == FileType::RegularFile,
-        "bundle backing object {obj_hex} is not a regular file"
-    );
+    )?;
+    let reopened_st = fstat(file_fd.as_fd())?;
+    if FileType::from_raw_mode(reopened_st.st_mode) != FileType::RegularFile
+        || reopened_st.st_dev != opath_st.st_dev
+        || reopened_st.st_ino != opath_st.st_ino
+    {
+        let _ = label;
+        return Err(rustix::io::Errno::INVAL);
+    }
+    drop(opath_fd);
     Ok(File::from(file_fd))
 }
 
-/// Opens an EROFS image at `store_dir/images/<digest_hex>`, supporting either:
+/// Reads a bounded regular file strictly beneath `bundle_dir` without following
+/// symlinks at any directory or file component and without blocking on FIFOs (`S15`).
+pub fn read_confined_bundle_file_bounded(
+    bundle_dir: &Path,
+    rel_path: &Path,
+    max_bytes: u64,
+    allow_not_found: bool,
+) -> Result<Option<Vec<u8>>> {
+    ensure!(
+        !rel_path.is_absolute(),
+        "bundle relative path '{}' must not be absolute",
+        rel_path.display()
+    );
+    let leaf = rel_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .with_context(|| format!("invalid bundle filename '{}'", rel_path.display()))?;
+    let parent_rel = rel_path.parent().unwrap_or_else(|| Path::new(""));
+    let parent_fd = match open_confined_dir_under(bundle_dir, parent_rel, false, 0) {
+        Ok(fd) => fd,
+        Err(e)
+            if allow_not_found
+                && e.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    let display = bundle_dir.join(rel_path).display().to_string();
+    let file = match open_pinned_regular_in_dir(parent_fd.as_fd(), leaf, &display) {
+        Ok(f) => f,
+        Err(rustix::io::Errno::NOENT) if allow_not_found => return Ok(None),
+        Err(e) => {
+            return Err(anyhow::Error::new(e)
+                .context(format!("opening confined bundle regular file '{display}'")));
+        }
+    };
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .with_context(|| format!("reading confined bundle file '{display}'"))?;
+    ensure!(
+        (buf.len() as u64) <= max_bytes,
+        "confined bundle file '{display}' exceeds {max_bytes} byte limit"
+    );
+    Ok(Some(buf))
+}
+
+/// Opens a regular file strictly beneath `store_dir/objects/<2>/<62>` without
+/// following symlinks (`O_DIRECTORY | O_NOFOLLOW`) and without blocking on
+/// FIFOs (`O_PATH | O_NOFOLLOW` -> `fstat` -> reopen `/proc/self/fd`).
+pub fn open_confined_bundle_object(store_dir: &Path, obj_hex: &str) -> Result<File> {
+    validate_raw_sha256(obj_hex, "bundle object digest")?;
+    let prefix_dir_rel = Path::new("objects").join(&obj_hex[..2]);
+    let prefix_fd =
+        open_confined_dir_under(store_dir, &prefix_dir_rel, false, 0).with_context(|| {
+            format!(
+                "opening {}/{}",
+                store_dir.display(),
+                prefix_dir_rel.display()
+            )
+        })?;
+    let label = format!(
+        "{}/objects/{}/{}",
+        store_dir.display(),
+        &obj_hex[..2],
+        &obj_hex[2..]
+    );
+    open_pinned_regular_in_dir(prefix_fd.as_fd(), &obj_hex[2..], &label)
+        .map_err(anyhow::Error::new)
+        .with_context(|| format!("opening confined bundle backing object '{label}'"))
+}
+
+/// Opens an EROFS image at `store_dir/images/<digest_hex>`, pinning every
+/// directory component with `O_DIRECTORY | O_NOFOLLOW`, rejecting FIFOs/non-regular
+/// files, and supporting ONLY:
 /// 1. A regular file directly at `images/<digest_hex>`, OR
 /// 2. A confined relative symlink strictly targeting `../objects/<2>/<62>`
 ///    where `<2><62> == <digest_hex>` (matching a standard `composefs` repo).
 pub fn open_confined_bundle_image(store_dir: &Path, digest_hex: &str) -> Result<File> {
     validate_raw_sha256(digest_hex, "bundle image digest")?;
-    let images_dir = openat(
-        CWD,
-        store_dir.join("images"),
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .with_context(|| format!("opening {}/images", store_dir.display()))?;
+    let images_dir = open_confined_dir_under(store_dir, Path::new("images"), false, 0)
+        .with_context(|| format!("opening {}/images without symlinks", store_dir.display()))?;
+    let label = format!("{}/images/{digest_hex}", store_dir.display());
 
-    match openat(
-        images_dir.as_fd(),
-        digest_hex,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => {
-            let st = fstat(fd.as_fd())?;
-            ensure!(
-                FileType::from_raw_mode(st.st_mode) == FileType::RegularFile,
-                "bundle image {digest_hex} is not a regular file"
-            );
-            Ok(File::from(fd))
-        }
+    match open_pinned_regular_in_dir(images_dir.as_fd(), digest_hex, &label) {
+        Ok(file) => Ok(file),
         Err(rustix::io::Errno::LOOP) => {
             // Symlink at images/<digest_hex>: allow ONLY exact `../objects/<2>/<62>`.
             let target = readlinkat(images_dir.as_fd(), digest_hex, Vec::new())
@@ -138,24 +202,30 @@ pub fn open_confined_bundle_image(store_dir: &Path, digest_hex: &str) -> Result<
             );
             open_confined_bundle_object(store_dir, digest_hex)
         }
-        Err(e) => Err(anyhow::Error::new(e)).with_context(|| {
-            format!(
-                "opening bundle image {}/images/{digest_hex}",
-                store_dir.display()
-            )
-        }),
+        Err(e) => Err(anyhow::Error::new(e))
+            .with_context(|| format!("opening confined bundle image '{label}'")),
     }
 }
 
-/// Returns `true` if `<bundle>/store/images/<hex>` exists (either regular file
-/// or symlink).
+/// Returns `true` if `<bundle>/store/images/<hex>` exists (confined without
+/// following symlinks along `store/images`).
 pub fn bundle_has_image(bundle_dir: &Path, verity_digest: &str) -> Result<bool> {
     let hex = strip_digest_prefix(verity_digest, "fsverity-sha256:")?;
-    let p = bundle_dir
-        .join(BUNDLE_STORE_REL_DIR)
-        .join("images")
-        .join(hex);
-    Ok(fs::symlink_metadata(&p).is_ok())
+    let Ok(images_fd) = open_confined_dir_under(
+        bundle_dir,
+        &Path::new(BUNDLE_STORE_REL_DIR).join("images"),
+        false,
+        0,
+    ) else {
+        return Ok(false);
+    };
+    Ok(openat(
+        images_fd.as_fd(),
+        hex,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .is_ok())
 }
 
 /// Verifies an EROFS image AND every referenced external backing object inside
@@ -321,17 +391,18 @@ pub(crate) fn verify_existing_repo_image_closure_inner(
 }
 
 /// Locates a Seed JSON file inside `<bundle>` by exact `seed_sha256`
-/// (checking `<bundle>/seeds/<seed_sha256>.json` first, then `<bundle>/seed.json`).
+/// (checking `<bundle>/seeds/<seed_sha256>.json` first, then `<bundle>/seed.json`),
+/// strictly via confined bounded regular-file opens (`O_DIRECTORY | O_NOFOLLOW`
+/// + FIFO-safe `O_PATH | O_NOFOLLOW`, `S15`).
 pub fn read_bundle_seed_bytes(bundle_dir: &Path, expected_seed_sha256: &str) -> Result<Vec<u8>> {
     validate_raw_sha256(expected_seed_sha256, "bundle seed_sha256")?;
-    let candidates = [
-        bundle_dir
-            .join("seeds")
-            .join(format!("{expected_seed_sha256}.json")),
-        bundle_dir.join("seed.json"),
+    let rels = [
+        Path::new("seeds").join(format!("{expected_seed_sha256}.json")),
+        PathBuf::from("seed.json"),
     ];
-    for p in candidates {
-        if let Ok(bytes) = fs::read(&p)
+    for rel in rels {
+        if let Ok(Some(bytes)) =
+            read_confined_bundle_file_bounded(bundle_dir, &rel, MAX_BUNDLE_SEED_BYTES, true)
             && loam_core::seed::sha256_hex(&bytes) == expected_seed_sha256
         {
             return Ok(bytes);
@@ -343,16 +414,18 @@ pub fn read_bundle_seed_bytes(bundle_dir: &Path, expected_seed_sha256: &str) -> 
     )
 }
 
-/// Returns the path to `<bundle>/store`, ensuring it is a directory.
+/// Returns the path to `<bundle>/store`, ensuring neither `<bundle>` nor
+/// `<bundle>/store` is a symlink (`O_DIRECTORY | O_NOFOLLOW`, `S15`).
 pub fn bundle_store_dir(bundle_dir: &Path) -> Result<PathBuf> {
-    let store = bundle_dir.join(BUNDLE_STORE_REL_DIR);
-    ensure!(
-        store.is_dir(),
-        "bundle '{}' missing '{}' directory",
-        bundle_dir.display(),
-        BUNDLE_STORE_REL_DIR
-    );
-    Ok(store)
+    let _fd = open_confined_dir_under(bundle_dir, Path::new(BUNDLE_STORE_REL_DIR), false, 0)
+        .with_context(|| {
+            format!(
+                "bundle '{}' missing or symlinked '{}' directory",
+                bundle_dir.display(),
+                BUNDLE_STORE_REL_DIR
+            )
+        })?;
+    Ok(bundle_dir.join(BUNDLE_STORE_REL_DIR))
 }
 
 #[cfg(test)]
@@ -364,6 +437,7 @@ mod tests {
     use composefs::tree::{FileSystem, Inode, LeafContent, RegularFile, Stat};
     use std::collections::BTreeMap;
     use std::ffi::OsStr;
+    use std::fs;
     use std::os::unix::fs::symlink;
 
     fn test_dir(tag: &str) -> PathBuf {
@@ -493,6 +567,31 @@ mod tests {
         )
         .unwrap();
         verify_bundle_image_closure(&store, &digest_prefixed).unwrap();
+
+        // S15: Symlinked `objects/` directory MUST be rejected.
+        let sym_root = root.join("sym-store");
+        fs::create_dir_all(sym_root.join("images")).unwrap();
+        symlink(store.join("objects"), sym_root.join("objects")).unwrap();
+        assert!(open_confined_bundle_object(&sym_root, &obj_hex).is_err());
+
+        // S15: FIFO at seed.json or object leaf MUST fail immediately without hanging.
+        let fifo_bundle = root.join("fifo-bundle");
+        fs::create_dir_all(&fifo_bundle).unwrap();
+        let fifo_path = fifo_bundle.join("seed.json");
+        let st = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert!(
+            read_confined_bundle_file_bounded(
+                &fifo_bundle,
+                Path::new("seed.json"),
+                MAX_BUNDLE_SEED_BYTES,
+                false,
+            )
+            .is_err()
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

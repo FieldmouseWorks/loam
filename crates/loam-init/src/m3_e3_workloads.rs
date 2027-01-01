@@ -143,7 +143,16 @@ pub(crate) fn run_workload_b(
     min_cold_reads: u64,
 ) -> WorkloadBStats {
     let mut stats = WorkloadBStats::default();
-    let cold_paths = collect_cold_read_targets();
+    let cold_paths = match collect_cold_read_targets() {
+        Ok(paths) => paths,
+        Err(e) => {
+            stats.io_errors += 1;
+            stats.errors.push(format!(
+                "collecting cold-read targets across products: {e:#}"
+            ));
+            return stats;
+        }
+    };
     let stop_cold = Arc::new(AtomicBool::new(false));
     let cold_passes = Arc::new(AtomicU64::new(0));
     let cold_io_errs = Arc::new(AtomicU64::new(0));
@@ -254,13 +263,20 @@ fn spawn_cold_read_thread(
             {
                 break;
             }
+            if cold_paths.is_empty() {
+                cold_io_errs.fetch_add(1, Ordering::Relaxed);
+                break;
+            }
             let mut pass_ok = true;
             for p in &cold_paths {
                 match File::open(p) {
                     Ok(mut f) => {
                         // Drop ONLY this file's page-cache pages (never ZFS ARC!)
-                        // so each pass performs genuine cold fs-verity reads.
-                        let _ = fadvise(f.as_fd(), 0, None, Advice::DontNeed);
+                        // and fail the pass if cache eviction itself fails (`S11`).
+                        if fadvise(f.as_fd(), 0, None, Advice::DontNeed).is_err() {
+                            pass_ok = false;
+                            break;
+                        }
                         loop {
                             match f.read(&mut buf) {
                                 Ok(0) => break,
@@ -397,40 +413,7 @@ fn wait_and_collect_oomd_results(stats: &mut WorkloadCStats) {
     .trim()
     .to_string();
 
-    if let Ok(journal) = cmd_stdout(
-        "/usr/bin/journalctl",
-        &["-u", "systemd-oomd.service", "-o", "json", "--no-pager"],
-    ) {
-        let mut oomd_msgs = Vec::new();
-        for line in journal.lines() {
-            if let Some(msg) = serde_json::from_str::<serde_json::Value>(line)
-                .ok()
-                .and_then(|v| {
-                    v.get("MESSAGE")
-                        .and_then(|m| m.as_str())
-                        .map(str::to_string)
-                })
-            {
-                let is_kill_event =
-                    msg.contains("Killed ") || msg.contains("for killing due to memory pressure");
-                if is_kill_event
-                    && (msg.contains("loam-e3-oom-hog.service")
-                        || msg.contains("loam-e3-oom.slice"))
-                {
-                    stats.oomd_journal_attributed = true;
-                }
-                oomd_msgs.push(msg);
-            }
-        }
-        if !stats.oomd_journal_attributed {
-            let tail: Vec<String> = oomd_msgs.into_iter().rev().take(6).collect();
-            let raw_psi = fs::read_to_string(&pressure_path).unwrap_or_default();
-            stats.errors.push(format!(
-                "systemd-oomd tail: {tail:?} psi({pressure_path})={}",
-                raw_psi.replace('\n', " | ")
-            ));
-        }
-    }
+    check_oomd_journal_attribution(stats, &slice_cg, &pressure_path);
 
     stats.m1_probe_active = Command::new("/usr/bin/systemctl")
         .args(["is-active", "--quiet", "m1-probe.service"])
@@ -440,6 +423,68 @@ fn wait_and_collect_oomd_results(stats: &mut WorkloadCStats) {
         .args(["is-active", "--quiet", "systemd-journald.service"])
         .status()
         .is_ok_and(|s| s.success());
+}
+
+fn check_oomd_journal_attribution(stats: &mut WorkloadCStats, slice_cg: &str, pressure_path: &str) {
+    let hog_cg = format!("{slice_cg}/loam-e3-oom-hog.service");
+    let mut oomd_selected_hog = false;
+    let mut oomd_msgs = Vec::new();
+    if let Ok(journal) = cmd_stdout(
+        "/usr/bin/journalctl",
+        &[
+            "-b",
+            "-u",
+            "systemd-oomd.service",
+            "-o",
+            "json",
+            "--no-pager",
+        ],
+    ) {
+        let marked_prefix = format!("Marked {hog_cg} for killing due to memory pressure");
+        let killed_prefix = format!("Killed {hog_cg} ");
+        for line in journal.lines() {
+            if let Some(msg) = parse_journal_message(line) {
+                if msg.contains(&marked_prefix) || msg.contains(&killed_prefix) {
+                    oomd_selected_hog = true;
+                }
+                oomd_msgs.push(msg);
+            }
+        }
+    }
+
+    let mut unit_oomd_kill_completed = false;
+    let mut unit_msgs = Vec::new();
+    if let Ok(journal) = cmd_stdout(
+        "/usr/bin/journalctl",
+        &[
+            "-b",
+            "-u",
+            "loam-e3-oom-hog.service",
+            "-o",
+            "json",
+            "--no-pager",
+        ],
+    ) {
+        for line in journal.lines() {
+            if let Some(msg) = parse_journal_message(line) {
+                if msg.contains("loam-e3-oom-hog.service: systemd-oomd killed ") {
+                    unit_oomd_kill_completed = true;
+                }
+                unit_msgs.push(msg);
+            }
+        }
+    }
+
+    stats.oomd_journal_attributed = oomd_selected_hog && unit_oomd_kill_completed;
+    if !stats.oomd_journal_attributed {
+        let oomd_tail: Vec<String> = oomd_msgs.into_iter().rev().take(6).collect();
+        let unit_tail: Vec<String> = unit_msgs.into_iter().rev().take(6).collect();
+        let raw_psi = fs::read_to_string(pressure_path).unwrap_or_default();
+        stats.errors.push(format!(
+            "systemd-oomd attribution incomplete (selected_hog={oomd_selected_hog}, unit_kill_completed={unit_oomd_kill_completed}, hog_cg={hog_cg}): oomd={oomd_tail:?} unit={unit_tail:?} psi={}",
+            raw_psi.replace('\n', " | ")
+        ));
+    }
 }
 
 pub(crate) fn run_workload_d(end_time: Instant, min_probes: u64) -> (u64, u64) {
@@ -507,15 +552,44 @@ fn run_gc_sweep(errors: &mut Vec<String>) -> bool {
     }
 }
 
-fn collect_cold_read_targets() -> Vec<PathBuf> {
-    let mut targets = Vec::new();
-    for dir in ["/usr/bin", "/opt/loam"] {
-        collect_regular_files_bounded(Path::new(dir), &mut targets, 48);
-    }
-    targets
+fn parse_journal_message(line: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(line)
+        .ok()
+        .and_then(|v| {
+            v.get("MESSAGE")
+                .and_then(|m| m.as_str())
+                .map(str::to_string)
+        })
 }
 
-fn collect_regular_files_bounded(dir: &Path, out: &mut Vec<PathBuf>, limit: usize) {
+/// Collects non-empty cold-read targets from ALL THREE verified product roots
+/// (`base` `/usr/bin`, current `apps` mount, and current `config` mount) with
+/// separate per-root limits (`S11`).
+fn collect_cold_read_targets() -> Result<Vec<PathBuf>> {
+    let apps_root = fs::read_link("/run/loam/current/apps")
+        .context("resolving /run/loam/current/apps for cold reads")?;
+    let config_root = fs::read_link("/run/loam/current/config")
+        .context("resolving /run/loam/current/config for cold reads")?;
+
+    let mut targets = Vec::new();
+    for (label, root, min_size, limit) in [
+        ("base", PathBuf::from("/usr/bin"), 16 * 1024u64, 24usize),
+        ("apps", apps_root, 1u64, 16usize),
+        ("config", config_root, 1u64, 16usize),
+    ] {
+        let mut root_files = Vec::new();
+        collect_regular_files_bounded(&root, &mut root_files, min_size, limit);
+        ensure!(
+            !root_files.is_empty(),
+            "cold-read target collection found 0 regular files under {label} root '{}'",
+            root.display()
+        );
+        targets.extend(root_files);
+    }
+    Ok(targets)
+}
+
+fn collect_regular_files_bounded(dir: &Path, out: &mut Vec<PathBuf>, min_size: u64, limit: usize) {
     if out.len() >= limit {
         return;
     }
@@ -528,10 +602,10 @@ fn collect_regular_files_bounded(dir: &Path, out: &mut Vec<PathBuf>, limit: usiz
         }
         let p = entry.path();
         if let Ok(meta) = fs::symlink_metadata(&p) {
-            if meta.file_type().is_file() && meta.len() >= 16 * 1024 {
+            if meta.file_type().is_file() && meta.len() >= min_size {
                 out.push(p);
             } else if meta.file_type().is_dir() {
-                collect_regular_files_bounded(&p, out, limit);
+                collect_regular_files_bounded(&p, out, min_size, limit);
             }
         }
     }

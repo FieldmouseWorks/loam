@@ -34,6 +34,24 @@ pub(crate) fn stage_m3_smoke_probe(
     fs::write("/run/loam/expected-message.txt", message)?;
     fs::write("/run/loam/probe-exec.txt", runtime_exec)?;
 
+    // Strictly inside suite-gated test initrds: install an ephemeral udev rule
+    // that configures any attached offline QEMU virtio-net-pci interface
+    // (10.0.2.15/24 + default via 10.0.2.2) before loam-boot-settle runs so
+    // Step 4/Step 5 network reachability probes exercise real TCP routing (S13).
+    // No-op when QEMU runs with `-nic none`.
+    let net_script = Path::new("/run/loam/m3-test-net-up.sh");
+    fs::write(
+        net_script,
+        "#!/usr/bin/bash\nset -e\nDEV=\"$1\"\n[ -n \"$DEV\" ] && [ \"$DEV\" != \"lo\" ] || exit 0\n/usr/bin/ip link set \"$DEV\" up\n/usr/bin/ip addr replace 10.0.2.15/24 dev \"$DEV\"\n/usr/bin/ip route replace default via 10.0.2.2 dev \"$DEV\"\n",
+    )?;
+    fs::set_permissions(net_script, fs::Permissions::from_mode(0o755))?;
+    let udev_rules_dir = Path::new("/run/udev/rules.d");
+    fs::create_dir_all(udev_rules_dir)?;
+    fs::write(
+        udev_rules_dir.join("99-loam-m3-test-net.rules"),
+        "SUBSYSTEM==\"net\", ACTION==\"add\", KERNEL!=\"lo\", RUN+=\"/usr/bin/bash /run/loam/m3-test-net-up.sh $name\"\n",
+    )?;
+
     let unit_text = format!(
         "[Unit]\n\
          Description=Loam M3 Cold-Boot & Wipe-On-Boot Verification Probe\n\

@@ -12,24 +12,12 @@
 //! - `internal-trial-timeout`
 //! - `internal-gc-worker`
 
-mod bundle;
-mod disk_replace;
-mod esp;
-mod gc;
-mod i7;
-mod i9;
-mod probes;
-mod rescue_rebuild;
-mod settle;
-mod stage;
-mod status;
-mod trial;
-
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Result, bail};
+use loam_boot::{disk_replace, esp, gc, rescue_rebuild, settle, stage, status, trial};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -52,9 +40,9 @@ fn main() -> ExitCode {
         "trial" => dispatch_trial(&args[1..], json_mode),
         "settle" => settle::run_settle(json_mode),
         "internal-trial-timeout" => settle::run_internal_trial_timeout(),
-        "repair-esp" => settle::run_repair_esp(json_mode),
+        "repair-esp" => esp::run_repair_esp(json_mode),
         "gc" => dispatch_gc(&args[1..], json_mode),
-        "internal-gc-worker" => gc::run_internal_gc_worker(),
+        "internal-gc-worker" => dispatch_internal_gc_worker(&args[1..]),
         "disk-replace" => dispatch_disk_replace(&args[1..], json_mode),
         "rescue-rebuild-store" => dispatch_rescue_rebuild(&args[1..], json_mode),
         _ => {
@@ -172,6 +160,57 @@ fn dispatch_gc(args: &[String], json_mode: bool) -> Result<()> {
         i += 1;
     }
     gc::run_gc(timeout_secs, json_mode)
+}
+
+fn dispatch_internal_gc_worker(args: &[String]) -> Result<()> {
+    let mut request_file: Option<PathBuf> = None;
+    let mut supervisor_pid: Option<u32> = None;
+    let mut store_lock_dev: Option<u64> = None;
+    let mut store_lock_ino: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--request-file" => {
+                request_file = Some(PathBuf::from(next_arg(args, &mut i, "--request-file")?));
+            }
+            "--supervisor-pid" => {
+                let raw = next_arg(args, &mut i, "--supervisor-pid")?;
+                supervisor_pid = Some(
+                    raw.parse()
+                        .map_err(|_| anyhow::anyhow!("invalid --supervisor-pid '{raw}'"))?,
+                );
+            }
+            "--store-lock-dev" => {
+                let raw = next_arg(args, &mut i, "--store-lock-dev")?;
+                store_lock_dev = Some(
+                    raw.parse()
+                        .map_err(|_| anyhow::anyhow!("invalid --store-lock-dev '{raw}'"))?,
+                );
+            }
+            "--store-lock-ino" => {
+                let raw = next_arg(args, &mut i, "--store-lock-ino")?;
+                store_lock_ino = Some(
+                    raw.parse()
+                        .map_err(|_| anyhow::anyhow!("invalid --store-lock-ino '{raw}'"))?,
+                );
+            }
+            other => bail!("unexpected argument for internal-gc-worker: {other}"),
+        }
+        i += 1;
+    }
+    gc::run_internal_gc_worker(&gc::InternalGcWorkerArgs {
+        request_file: request_file
+            .ok_or_else(|| anyhow::anyhow!("--request-file is required for internal-gc-worker"))?,
+        supervisor_pid: supervisor_pid.ok_or_else(|| {
+            anyhow::anyhow!("--supervisor-pid is required for internal-gc-worker")
+        })?,
+        store_lock_dev: store_lock_dev.ok_or_else(|| {
+            anyhow::anyhow!("--store-lock-dev is required for internal-gc-worker")
+        })?,
+        store_lock_ino: store_lock_ino.ok_or_else(|| {
+            anyhow::anyhow!("--store-lock-ino is required for internal-gc-worker")
+        })?,
+    })
 }
 
 fn dispatch_disk_replace(args: &[String], json_mode: bool) -> Result<()> {

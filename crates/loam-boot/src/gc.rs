@@ -11,17 +11,20 @@
 //!    `open_digest` + `objects_for_image` + `open_object` pre-verification,
 //!    `Repository::gc(&additional_roots)`, `repo.sync()`, and close) inside a
 //!    single bounded supervised subprocess (`loam-boot internal-gc-worker`)
-//!    with hard wall-clock timeout (`120s` default) so any external rogue
-//!    `LOCK_SH` or `LOCK_EX` aborts cleanly with ZERO deletions.
-//! 3. After verified sweep succeeds, prunes unreferenced
-//!    `/persist/var/lib/loam/boot-payloads/boots/<hex>/` directories absent
-//!    from fresh `authorized.json`.
+//!    that:
+//!    - inherits the EXACT same `store.lock` open file description on fd 0 (`S9`),
+//!    - arms `PR_SET_PDEATHSIG(SIGKILL)` + `getppid()` check immediately (`S9`),
+//!    - is hard-killed (`SIGKILL`) on wall-clock timeout (`120s` default -> `E_GC_TIMEOUT`, 0 deletions).
+//! 3. After verified sweep succeeds, prunes unreferenced validated 64-hex
+//!    `/persist/var/lib/loam/boot-payloads/boots/<hex>/` directories via
+//!    confined `O_DIRECTORY | O_NOFOLLOW` descriptors (`S10`).
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::io::{self, Read, Write};
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::fd::{AsFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -36,10 +39,16 @@ use loam_core::boot_trial::{
     BOOT_PAYLOADS_REL_DIR, GC_ROOTS_REL_DIR, GcRootPin, RUN_LOAM_ROOT, acquire_esp_lock,
     acquire_shared_switch_lock, acquire_stage_lock, acquire_store_lock,
 };
-use loam_core::durable::{BoundedFlock, read_confined_root_owned_file_under, statx_mnt_id_unique};
+use loam_core::durable::{
+    BoundedFlock, open_confined_dir_checked, random_tx_id, read_confined_root_owned_file_under,
+    statx_mnt_id_unique, write_atomic_durable_under,
+};
 use loam_core::manifests::{MOUNT_REGISTRY_SCHEMA, VerifiedMountRegistry};
 use loam_core::seed::{AuthPolicy, TrustExpectation, strip_digest_prefix, verify_seed};
-use rustix::fs::CWD;
+use rustix::fs::{
+    AtFlags, CWD, Dir, FileType, Mode, OFlags, fstat, fsync, openat, statat, unlinkat,
+};
+use rustix::process::{Signal, getppid, set_parent_process_death_signal};
 use serde::{Deserialize, Serialize};
 
 use crate::settle::{LOCK_TIMEOUT, load_trust_anchor};
@@ -63,6 +72,14 @@ pub struct GcWorkerResult {
     pub objects_bytes: u64,
     pub images_pruned: u64,
     pub streams_pruned: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct InternalGcWorkerArgs {
+    pub request_file: PathBuf,
+    pub supervisor_pid: u32,
+    pub store_lock_dev: u64,
+    pub store_lock_ino: u64,
 }
 
 pub fn run_gc(timeout_secs: u64, json_mode: bool) -> Result<()> {
@@ -105,20 +122,24 @@ pub fn run_gc(timeout_secs: u64, json_mode: bool) -> Result<()> {
             &anchor.pubkey,
             &anchor.expectation,
         )?
-        // authorized.lock -> switch.lock -> stage.lock released immediately here!
     };
 
     // Step 2: Execute the ENTIRE repository phase inside a bounded supervised
-    // subprocess while holding ONLY store.lock (`M3_SPEC.md` §7.2).
-    let worker_res = run_supervised_gc_worker(
+    // subprocess that inherits the exact same store.lock fd on stdin and sets
+    // PR_SET_PDEATHSIG(SIGKILL) (`M3_SPEC.md` §7.2, `S9`).
+    let exe = std::env::current_exe().context("resolving current loam-boot executable")?;
+    let worker_res = run_supervised_gc_worker_bin(
+        &exe,
+        Path::new(RUN_LOAM_ROOT),
         Path::new(store_rw_repo),
         &pinned_digests,
+        &store_lock,
         Duration::from_secs(timeout_secs),
     )?;
     drop(store_lock);
 
-    // Step 3: Prune unreferenced durable boot-payloads directories under
-    // esp.lock (3) -> authorized.lock (5) using fresh authorized.json.
+    // Step 3: Prune unreferenced validated 64-hex durable boot-payloads dirs
+    // under esp.lock (3) -> authorized.lock (5) via confined descriptors (`S10`).
     let pruned_payload_dirs = prune_unreferenced_boot_payloads(persist_root)?;
 
     if json_mode {
@@ -151,17 +172,41 @@ pub fn run_gc(timeout_secs: u64, json_mode: bool) -> Result<()> {
 }
 
 /// Internal supervised worker entrypoint (`loam-boot internal-gc-worker`).
-/// Reads `GcWorkerRequest` JSON from stdin, opens `repo_path`, enforces
-/// `require_verity()` + `Explicit(VerityState::Enabled)`, verifies EVERY pinned
-/// image & backing object BEFORE calling `Repository::gc(&additional_roots)`,
-/// calls `repo.sync()`, and prints `GcWorkerResult` JSON to stdout.
-pub fn run_internal_gc_worker() -> Result<()> {
-    let mut input = String::new();
-    io::stdin()
-        .read_to_string(&mut input)
-        .context("reading GcWorkerRequest from stdin")?;
+/// Arms `PR_SET_PDEATHSIG(SIGKILL)`, verifies `getppid() == supervisor_pid`,
+/// verifies fd 0 matches the supervisor's inherited `store.lock` `(dev, ino)`
+/// and keeps that open file description alive across the entire sweep (`S9`).
+pub fn run_internal_gc_worker(args: &InternalGcWorkerArgs) -> Result<()> {
+    // 1. Ensure immediate kernel SIGKILL if supervisor dies, and close the
+    //    fork->prctl race by checking live ppid immediately afterward (`S9`).
+    set_parent_process_death_signal(Some(Signal::KILL))
+        .context("setting PR_SET_PDEATHSIG(SIGKILL) in GC worker")?;
+    let observed_ppid = getppid().map(|p| p.as_raw_nonzero().get() as u32);
+    ensure!(
+        observed_ppid == Some(args.supervisor_pid),
+        "GC worker supervisor {} already exited (observed ppid={observed_ppid:?})",
+        args.supervisor_pid
+    );
+
+    // 2. Pin & verify fd 0 IS the exact inherited store.lock open file description,
+    //    keeping it alive across the entire repository sweep!
+    let inherited_lock_stdin = io::stdin();
+    let lock_st = fstat(inherited_lock_stdin.as_fd())
+        .context("fstat inherited store.lock descriptor on fd 0")?;
+    ensure!(
+        FileType::from_raw_mode(lock_st.st_mode) == FileType::RegularFile
+            && lock_st.st_dev == args.store_lock_dev
+            && lock_st.st_ino == args.store_lock_ino,
+        "GC worker fd 0 ({}:{}) does not match supervisor store.lock ({}:{})",
+        lock_st.st_dev,
+        lock_st.st_ino,
+        args.store_lock_dev,
+        args.store_lock_ino
+    );
+
+    let req_bytes = fs::read(&args.request_file)
+        .with_context(|| format!("reading GC worker request {}", args.request_file.display()))?;
     let req: GcWorkerRequest =
-        serde_json::from_str(&input).context("parsing GcWorkerRequest JSON")?;
+        serde_json::from_slice(&req_bytes).context("parsing GcWorkerRequest JSON")?;
     let res = execute_gc_repo_phase(Path::new(&req.repo_path), &req.pinned_digests, false)?;
     println!("{}", serde_json::to_string(&res)?);
     Ok(())
@@ -181,8 +226,6 @@ fn execute_gc_repo_phase(
             .context("GC aborted: failed setting Explicit(VerityState::Enabled)")?;
     }
 
-    // Verify EVERY pinned root image AND EVERY referenced backing object
-    // BEFORE calling Repository::gc -> ZERO deletions on any missing/corrupt root!
     let mut verified_objects = BTreeSet::new();
     for hex in pinned_digests {
         validate_raw_sha256(hex, "gc pinned digest")?;
@@ -222,46 +265,62 @@ fn execute_gc_repo_phase(
     })
 }
 
-fn run_supervised_gc_worker(
-    repo_path: &Path,
-    pinned_digests: &[String],
-    timeout: Duration,
-) -> Result<GcWorkerResult> {
-    let exe = std::env::current_exe().context("resolving current loam-boot executable")?;
-    run_supervised_gc_worker_bin(
-        &exe,
-        "internal-gc-worker",
-        repo_path,
-        pinned_digests,
-        timeout,
-    )
+struct TempReqGuard(PathBuf);
+impl Drop for TempReqGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
-fn run_supervised_gc_worker_bin(
+/// Production GC worker supervisor: passes the parent's exact `store_lock`
+/// open file description to child fd 0 (`S9`) and enforces the hard wall-clock
+/// timeout via `SIGKILL` (`M3_SPEC.md` §7.2). Exposed for real-binary
+/// lock-contention integration tests (`S14`).
+pub fn run_supervised_gc_worker_bin(
     bin: &Path,
-    subcommand: &str,
+    request_dir: &Path,
     repo_path: &Path,
     pinned_digests: &[String],
+    store_lock: &BoundedFlock,
     timeout: Duration,
 ) -> Result<GcWorkerResult> {
-    let req_json = serde_json::to_vec(&GcWorkerRequest {
+    let req_bytes = serde_json::to_vec(&GcWorkerRequest {
         repo_path: repo_path.display().to_string(),
         pinned_digests: pinned_digests.to_vec(),
     })?;
+    let token = random_tx_id()?;
+    let req_name = format!("gc-worker-req-{}.json", &token[..16]);
+    write_atomic_durable_under(request_dir, Path::new(&req_name), &req_bytes, 0o600)?;
+    let req_path = request_dir.join(&req_name);
+    let _req_guard = TempReqGuard(req_path.clone());
 
-    let mut child = Command::new(bin)
-        .arg(subcommand)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+    let (lock_dev, lock_ino) = store_lock.dev_ino()?;
+    let lock_dup: File = store_lock.try_clone_file()?;
+    let parent_pid = std::process::id();
+
+    let mut cmd = Command::new(bin);
+    cmd.args([
+        "internal-gc-worker",
+        "--request-file",
+        req_path.to_string_lossy().as_ref(),
+        "--supervisor-pid",
+        &parent_pid.to_string(),
+        "--store-lock-dev",
+        &lock_dev.to_string(),
+        "--store-lock-ino",
+        &lock_ino.to_string(),
+    ])
+    .stdin(Stdio::from(lock_dup))
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    let child = cmd
         .spawn()
         .with_context(|| format!("spawning supervised GC worker {}", bin.display()))?;
+    supervise_gc_child(child, timeout)
+}
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(&req_json)
-            .context("writing GcWorkerRequest to worker stdin")?;
-    }
+fn supervise_gc_child(mut child: Child, timeout: Duration) -> Result<GcWorkerResult> {
     let mut stdout_pipe = child.stdout.take().context("missing worker stdout")?;
     let mut stderr_pipe = child.stderr.take().context("missing worker stderr")?;
     let stdout_thread = thread::spawn(move || {
@@ -286,8 +345,8 @@ fn run_supervised_gc_worker_bin(
             let _ = stdout_thread.join();
             let _ = stderr_thread.join();
             bail!(
-                "E_GC_TIMEOUT: supervised composefs GC timed out after {}s (external repository lock contention); aborted with zero deletions",
-                timeout.as_secs()
+                "E_GC_TIMEOUT: supervised composefs GC timed out after {}ms (external repository lock contention); aborted with zero deletions",
+                timeout.as_millis()
             );
         }
         thread::sleep(Duration::from_millis(25));
@@ -316,7 +375,6 @@ fn collect_all_pinned_digests(
     let mut pinned = BTreeSet::new();
     pinned.insert(strip_digest_prefix(booted_base_verity_digest, "fsverity-sha256:")?.to_string());
 
-    // 1. All authorized Seeds (`deployments[*] ∪ staged_boots[*] ∪ trial`).
     let auth_raw =
         read_confined_root_owned_file_under(persist_root, Path::new(AUTHORIZED_REL_PATH))?;
     let authorized = AuthorizedDeployments::from_verified_bytes(&auth_raw)?;
@@ -346,7 +404,6 @@ fn collect_all_pinned_digests(
         }
     }
 
-    // 2. All active `/run/loam/gc-roots/*.json` pins (fail closed on any malformed file!).
     let gc_roots_dir = run_loam_root.join(GC_ROOTS_REL_DIR);
     if gc_roots_dir.exists() {
         ensure!(
@@ -357,7 +414,6 @@ fn collect_all_pinned_digests(
         for entry in fs::read_dir(&gc_roots_dir)? {
             let entry = entry?;
             let fname = entry.file_name().to_string_lossy().into_owned();
-            // Skip hidden atomic-write temp files only if none exist (we hold store.lock!).
             ensure!(
                 fname.ends_with(".json"),
                 "GC aborted: unexpected non-json entry '{}' in {}",
@@ -377,7 +433,6 @@ fn collect_all_pinned_digests(
         }
     }
 
-    // 3. All active verified mounts in `/run/loam/mounts.json` validated via STATX_MNT_ID_UNIQUE.
     let mounts_raw =
         read_confined_root_owned_file_under(run_loam_root, Path::new(MOUNTS_REGISTRY_FILE))
             .context("GC aborted: reading /run/loam/mounts.json")?;
@@ -424,27 +479,99 @@ fn prune_unreferenced_boot_payloads(persist_root: &Path) -> Result<Vec<String>> 
     {
         live_boot_hexes.insert(strip_digest_prefix(bid, "sha256:")?.to_string());
     }
+    prune_unreferenced_boot_payloads_confined(persist_root, &live_boot_hexes, true)
+}
 
-    let boots_dir = persist_root.join(BOOT_PAYLOADS_REL_DIR).join("boots");
-    if !boots_dir.is_dir() {
+/// Strictly descriptor-confined boot-payload pruner (`S10`): walks
+/// `var/lib/loam/boot-payloads/boots` via `O_DIRECTORY | O_NOFOLLOW` +
+/// ownership/mode checks, NEVER follows symlinks, and restricts deletion
+/// strictly to unreferenced validated 64-char lowercase hex boot-ID directories.
+fn prune_unreferenced_boot_payloads_confined(
+    persist_root: &Path,
+    live_boot_hexes: &BTreeSet<String>,
+    require_root_owned: bool,
+) -> Result<Vec<String>> {
+    let boots_rel = Path::new(BOOT_PAYLOADS_REL_DIR).join("boots");
+    let Some(boots_fd) =
+        open_confined_dir_checked(persist_root, &boots_rel, require_root_owned, true)?
+    else {
         return Ok(Vec::new());
-    }
-    let mut pruned = Vec::new();
-    for entry in fs::read_dir(&boots_dir)? {
-        let entry = entry?;
+    };
+
+    let mut candidates = Vec::new();
+    let mut dir_iter = Dir::read_from(&boots_fd).context("iterating confined boots/ directory")?;
+    for entry_res in &mut dir_iter {
+        let entry = entry_res.context("reading boots/ directory entry")?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !live_boot_hexes.contains(&name) && entry.file_type()?.is_dir() {
-            fs::remove_dir_all(entry.path()).with_context(|| {
-                format!(
-                    "pruning unreferenced boot payload dir {}",
-                    entry.path().display()
-                )
-            })?;
-            pruned.push(name);
+        if name == "." || name == ".." {
+            continue;
         }
+        // S10: ONLY validated 64-hex boot-ID names are eligible for pruning!
+        if validate_raw_sha256(&name, "boot payload dir").is_err() {
+            continue;
+        }
+        if !live_boot_hexes.contains(&name) {
+            candidates.push(name);
+        }
+    }
+    drop(dir_iter);
+
+    let mut pruned = Vec::new();
+    for hex_name in candidates {
+        let st = statat(
+            boots_fd.as_fd(),
+            hex_name.as_str(),
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .with_context(|| format!("lstat boots/{hex_name}"))?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+            continue;
+        }
+        let child_fd: OwnedFd = openat(
+            boots_fd.as_fd(),
+            hex_name.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .with_context(|| format!("opening unreferenced boot payload dir boots/{hex_name}"))?;
+        remove_confined_flat_payload_dir_contents(&child_fd, &hex_name)?;
+        drop(child_fd);
+        unlinkat(boots_fd.as_fd(), hex_name.as_str(), AtFlags::REMOVEDIR)
+            .with_context(|| format!("rmdir boots/{hex_name}"))?;
+        pruned.push(hex_name);
+    }
+    if !pruned.is_empty() {
+        fsync(boots_fd.as_fd()).context("fsync boots/ after payload pruning")?;
     }
     pruned.sort();
     Ok(pruned)
+}
+
+fn remove_confined_flat_payload_dir_contents(dir_fd: &OwnedFd, label: &str) -> Result<()> {
+    let mut leaves = Vec::new();
+    let mut dir_iter = Dir::read_from(dir_fd)
+        .with_context(|| format!("iterating unreferenced boot dir {label}"))?;
+    for entry_res in &mut dir_iter {
+        let entry = entry_res?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "." || name == ".." {
+            continue;
+        }
+        leaves.push(name);
+    }
+    drop(dir_iter);
+
+    for leaf in leaves {
+        let st = statat(dir_fd.as_fd(), leaf.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+            .with_context(|| format!("lstat {label}/{leaf}"))?;
+        ensure!(
+            FileType::from_raw_mode(st.st_mode) == FileType::RegularFile,
+            "refusing to delete non-regular entry '{label}/{leaf}' during boot payload pruning"
+        );
+        unlinkat(dir_fd.as_fd(), leaf.as_str(), AtFlags::empty())
+            .with_context(|| format!("unlinking {label}/{leaf}"))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -454,11 +581,10 @@ mod tests {
     use composefs::fsverity::{Algorithm, compute_verity};
     use composefs::repository::RepositoryConfig;
     use composefs::tree::{FileSystem, Inode, LeafContent, RegularFile, Stat};
-    use rustix::fs::{FlockOperation, Mode, OFlags, flock, openat};
+    use rustix::fs::{FlockOperation, flock};
     use std::collections::BTreeMap;
     use std::ffi::OsStr;
-    use std::fs::File;
-    use std::path::PathBuf;
+    use std::os::unix::fs::symlink;
 
     fn test_dir(tag: &str) -> PathBuf {
         let base = if Path::new("/data/scratch/loam-m1").is_dir() {
@@ -527,7 +653,6 @@ mod tests {
         let orphan_img_id = repo.write_image(None, &orphan_erofs).unwrap();
         drop(repo);
 
-        // 1. Missing pinned root MUST abort with ZERO deletions.
         let bogus_root = "f".repeat(64);
         assert!(
             execute_gc_repo_phase(&repo_dir, &[pinned_img_id.to_hex(), bogus_root], true).is_err()
@@ -536,9 +661,8 @@ mod tests {
         assert!(repo_check.open_object(&orphan_obj_id).is_ok());
         drop(repo_check);
 
-        // 2. Valid GC removes orphan image + orphan-only object, keeping pinned + shared intact.
         let res = execute_gc_repo_phase(&repo_dir, &[pinned_img_id.to_hex()], true).unwrap();
-        assert!(res.objects_removed >= 2); // orphan image object + orphan_only object
+        assert!(res.objects_removed >= 2);
         assert_eq!(res.images_pruned, 1);
 
         let repo_after = Repository::<Sha256HashValue>::open_path(CWD, &repo_dir).unwrap();
@@ -549,7 +673,6 @@ mod tests {
         assert!(repo_after.open_object(&orphan_obj_id).is_err());
         drop(repo_after);
 
-        // 3. Delete a pinned backing object -> GC MUST abort with error!
         let obj_hex = pinned_obj_id.to_hex();
         fs::remove_file(
             repo_dir
@@ -565,8 +688,17 @@ mod tests {
     }
 
     #[test]
-    fn gc_worker_times_out_cleanly_under_external_lock_sh_without_deletions() {
-        let root = test_dir("lock-sh");
+    #[ignore = "invoked as supervised subprocess helper by gc_supervisor_times_out_under_external_lock_sh"]
+    fn gc_lock_sh_worker_helper() {
+        let repo_str = std::env::var("LOAM_TEST_GC_LOCK_SH_REPO").expect("repo env");
+        set_parent_process_death_signal(Some(Signal::KILL)).unwrap();
+        let res = execute_gc_repo_phase(Path::new(&repo_str), &[], true).unwrap();
+        println!("{}", serde_json::to_string(&res).unwrap());
+    }
+
+    #[test]
+    fn gc_supervisor_times_out_and_kills_worker_under_external_lock_sh_with_zero_deletions() {
+        let root = test_dir("lock-sh-sup");
         let repo_dir = root.join("repo");
         fs::create_dir_all(&repo_dir).unwrap();
         let (repo, _) = Repository::<Sha256HashValue>::init_path(
@@ -578,8 +710,7 @@ mod tests {
         let orphan_obj = repo.ensure_object(&vec![0x77u8; 8192]).unwrap();
         drop(repo);
 
-        // Hold external LOCK_SH on repo_dir -> open_path succeeds, then
-        // Repository::gc() blocks on flock(LOCK_EX) with ZERO deletions!
+        // Hold external LOCK_SH -> open_path succeeds, Repository::gc blocks on LOCK_EX!
         let fd = openat(
             CWD,
             &repo_dir,
@@ -590,26 +721,75 @@ mod tests {
         let held = File::from(fd);
         flock(&held, FlockOperation::NonBlockingLockShared).unwrap();
 
-        let (tx, rx) = std::sync::mpsc::channel();
-        let repo_for_thread = repo_dir.clone();
-        let handle = thread::spawn(move || {
-            let _ = tx.send(execute_gc_repo_phase(&repo_for_thread, &[], true));
-        });
-        // Must remain blocked while external LOCK_SH is held.
+        // Spawn helper subprocess through the REAL production supervise_gc_child timeout loop!
+        let exe = std::env::current_exe().unwrap();
+        let child = Command::new(&exe)
+            .args([
+                "--exact",
+                "gc::tests::gc_lock_sh_worker_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("LOAM_TEST_GC_LOCK_SH_REPO", &repo_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+
+        let err = supervise_gc_child(child, Duration::from_millis(500)).unwrap_err();
         assert!(
-            rx.recv_timeout(Duration::from_millis(250)).is_err(),
-            "Repository::gc must block while external LOCK_SH is held"
+            format!("{err:#}").contains("E_GC_TIMEOUT"),
+            "expected E_GC_TIMEOUT, got: {err:#}"
         );
-        // Orphan object MUST still exist while blocked (zero deletions before LOCK_EX).
+        assert!(
+            !Path::new(&format!("/proc/{child_pid}")).exists(),
+            "supervised GC worker pid {child_pid} must be terminated and reaped on timeout"
+        );
+
+        drop(held);
         let check_repo = Repository::<Sha256HashValue>::open_path(CWD, &repo_dir).unwrap();
         assert!(check_repo.open_object(&orphan_obj).is_ok());
         drop(check_repo);
+        let _ = fs::remove_dir_all(&root);
+    }
 
-        // Releasing external LOCK_SH lets GC complete cleanly.
-        drop(held);
-        let res = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
-        assert_eq!(res.objects_removed, 1);
-        let _ = handle.join();
+    #[test]
+    fn boot_payload_pruning_rejects_symlinks_and_preserves_non_hex_and_live_dirs() {
+        let root = test_dir("prune-s10");
+        let persist = root.join("persist");
+        let boots = persist.join(BOOT_PAYLOADS_REL_DIR).join("boots");
+        let live_hex = "a".repeat(64);
+        let stale_hex = "b".repeat(64);
+        fs::create_dir_all(boots.join(&live_hex)).unwrap();
+        fs::create_dir_all(boots.join(&stale_hex)).unwrap();
+        fs::create_dir_all(boots.join("not-a-boot-id")).unwrap();
+        fs::write(boots.join(&live_hex).join("vmlinuz"), b"live").unwrap();
+        fs::write(boots.join(&stale_hex).join("vmlinuz"), b"stale").unwrap();
+        fs::write(boots.join("not-a-boot-id").join("keep.txt"), b"keep").unwrap();
+
+        let live = BTreeSet::from([live_hex.clone()]);
+        let pruned = prune_unreferenced_boot_payloads_confined(&persist, &live, false).unwrap();
+        assert_eq!(pruned, vec![stale_hex.clone()]);
+        assert!(boots.join(&live_hex).is_dir());
+        assert!(!boots.join(&stale_hex).exists());
+        assert!(boots.join("not-a-boot-id").join("keep.txt").is_file());
+
+        // Redirected symlinked boots/ directory MUST fail without deleting target contents!
+        let persist_sym = root.join("persist-sym");
+        let outside = root.join("outside-data");
+        fs::create_dir_all(outside.join(&stale_hex)).unwrap();
+        fs::write(outside.join(&stale_hex).join("important"), b"data").unwrap();
+        fs::create_dir_all(persist_sym.join(BOOT_PAYLOADS_REL_DIR)).unwrap();
+        symlink(
+            &outside,
+            persist_sym.join(BOOT_PAYLOADS_REL_DIR).join("boots"),
+        )
+        .unwrap();
+        assert!(prune_unreferenced_boot_payloads_confined(&persist_sym, &live, false).is_err());
+        assert!(outside.join(&stale_hex).join("important").is_file());
+
         let _ = fs::remove_dir_all(&root);
     }
 }

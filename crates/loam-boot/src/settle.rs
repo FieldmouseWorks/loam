@@ -2,10 +2,7 @@
 //! flows for `loam-boot` (`M3_SPEC.md` §6.3, §6.4).
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::os::fd::AsFd;
 use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -16,20 +13,15 @@ use loam_core::boot_trial::{
     BOOT_FAILED_REL_PATH, BOOT_SETTLED_FILE, BOOT_SETTLED_SCHEMA, BootFailedEntry, BootFailedLog,
     BootSettledMarker, RUN_LOAM_ROOT, acquire_esp_lock, acquire_shared_switch_lock,
 };
-use loam_core::disk::{BootIdentity, host_id_to_le_bytes};
+use loam_core::disk::BootIdentity;
 use loam_core::durable::{
     BoundedFlock, kernel_boot_id, monotonic_now_ns, read_confined_file_checked,
     read_confined_root_owned_file_under, write_atomic_durable_under,
     write_atomic_durable_under_with_pre_rename_check,
 };
 use loam_core::jcs::to_jcs_bytes;
-use loam_core::manifests::{
-    ActiveWatchdogContext, BOOT_CONTEXT_SCHEMA, BOOT_VERIFY_SCHEMA, BootContext, BootMode,
-    BootSelection, BootVerifyResult, resolve_watchdog_sysfs_dir,
-};
+use loam_core::manifests::{BOOT_CONTEXT_SCHEMA, BootContext, BootMode, BootSelection};
 use loam_core::seed::{AuthPolicy, TrustExpectation, verify_seed};
-use loam_core::systemd::parse_systemd_timespan_usec;
-use rustix::fs::{FileType, Mode, OFlags, fstat, major, minor, openat};
 
 use crate::esp::{
     NextEntryExpectation, audit_mounted_esps, build_canonical_esp_expectation,
@@ -40,12 +32,12 @@ use crate::i9::{
     VerifiedPoolAndRescue, verify_mounted_esps_rescue_for_i9, verify_pool_i9_base_and_persist,
 };
 use crate::probes::{
-    read_authenticated_boot_inventory_for_seed, verify_critical_health_probes,
-    verify_network_reachability,
+    read_authenticated_boot_inventory_from, verify_active_hardware_watchdog,
+    verify_boot_verify_passed, verify_critical_health_probes_in, verify_current_product_mounts,
+    verify_hostid_matches, verify_network_reachability,
 };
 
 const TRUST_DIR: &str = "/run/loam/trust";
-const BOOT_VERIFY_RESULT_FILE: &str = "boot-verify-result.json";
 pub(crate) const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) struct TrustAnchor {
@@ -100,133 +92,74 @@ pub(crate) fn load_trust_anchor() -> Result<TrustAnchor> {
     })
 }
 
-fn verify_boot_verify_passed(anchor: &TrustAnchor) -> Result<()> {
-    let raw = read_confined_root_owned_file_under(
-        Path::new(RUN_LOAM_ROOT),
-        Path::new(BOOT_VERIFY_RESULT_FILE),
-    )
-    .context("reading /run/loam/boot-verify-result.json")?;
-    let res: BootVerifyResult =
-        serde_json::from_slice(&raw).context("parsing boot-verify-result.json")?;
-    ensure!(
-        res.schema == BOOT_VERIFY_SCHEMA
-            && res.ok
-            && res.kernel_boot_id == anchor.live_kboot
-            && res.boot_id == anchor.boot_ctx.boot_id
-            && res.booted_seed_sha256 == anchor.boot_ctx.booted_seed_sha256,
-        "boot-verify-result.json did not pass for active boot (ok={}, err={:?})",
-        res.ok,
-        res.error
-    );
-    Ok(())
+/// Distinguishes pre-commit settlement errors (which MUST fail the pending
+/// trial and reboot to the previous default) from post-commit errors AFTER
+/// promotion is durably committed in `authorized.json` (which MUST propagate
+/// without rebooting or masking the error, `S6`).
+enum SettleError {
+    PreCommit(anyhow::Error),
+    PostCommit(anyhow::Error),
 }
 
-/// Verifies the identity-pinned hardware watchdog is active, `nowayout=1`,
-/// held open by PID 1 at exact `(major, minor)`, and matches systemd's
-/// `RuntimeWatchdogUSec` (`M3_SPEC.md` §5.1, §6.4).
-pub fn verify_active_hardware_watchdog(w: &ActiveWatchdogContext) -> Result<()> {
-    let sys_root = Path::new("/sys/class/watchdog");
-    let resolved = resolve_watchdog_sysfs_dir(sys_root, &w.identity)
-        .context("re-resolving identity-pinned hardware watchdog in sysfs")?;
-    ensure!(
-        resolved.dev_path == w.dev_path && resolved.major == w.major && resolved.minor == w.minor,
-        "resolved watchdog {:?} ({}:{}) != boot-context {:?} ({}:{})",
-        resolved.dev_path,
-        resolved.major,
-        resolved.minor,
-        w.dev_path,
-        w.major,
-        w.minor
-    );
-
-    let dev_sys_dir = sys_root.join(&resolved.sysfs_name);
-    let state = fs::read_to_string(dev_sys_dir.join("state"))
-        .with_context(|| format!("reading {}/state", dev_sys_dir.display()))?;
-    ensure!(
-        state.trim() == "active",
-        "watchdog {} state is '{}', expected 'active'",
-        resolved.dev_path,
-        state.trim()
-    );
-    let nowayout = fs::read_to_string(dev_sys_dir.join("nowayout"))
-        .with_context(|| format!("reading {}/nowayout", dev_sys_dir.display()))?;
-    ensure!(
-        nowayout.trim() == "1",
-        "watchdog {} nowayout is '{}', expected '1'",
-        resolved.dev_path,
-        nowayout.trim()
-    );
-
-    ensure!(
-        pid1_holds_char_device(w.major, w.minor)?,
-        "PID 1 does not hold an open character-device fd for {} ({}:{})",
-        w.dev_path,
-        w.major,
-        w.minor
-    );
-
-    let out = Command::new("/usr/bin/systemctl")
-        .args(["show", "--property=RuntimeWatchdogUSec", "--value"])
-        .output()
-        .context("querying systemd RuntimeWatchdogUSec")?;
-    ensure!(
-        out.status.success(),
-        "systemctl show RuntimeWatchdogUSec failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let val_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let actual_usec = if let Ok(raw) = val_str.parse::<u64>() {
-        raw
-    } else {
-        parse_systemd_timespan_usec(&val_str)
-            .with_context(|| format!("parsing RuntimeWatchdogUSec '{val_str}'"))?
-    };
-    let expected_usec = u64::from(w.runtime_timeout_secs) * 1_000_000;
-    ensure!(
-        actual_usec == expected_usec,
-        "systemd RuntimeWatchdogUSec {actual_usec} != expected {expected_usec} ('{val_str}')"
-    );
-    Ok(())
-}
-
-fn pid1_holds_char_device(expected_major: u32, expected_minor: u32) -> Result<bool> {
-    let fd_dir = Path::new("/proc/1/fd");
-    let entries = fs::read_dir(fd_dir).context("reading /proc/1/fd")?;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        // Follow the /proc/1/fd/<N> magic link with stat (not lstat) to verify
-        // the underlying open file is the exact character device (major, minor).
-        let Ok(fd) = openat(
-            rustix::fs::CWD,
-            &p,
-            OFlags::PATH | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) else {
-            continue;
-        };
-        let Ok(st) = fstat(fd.as_fd()) else {
-            continue;
-        };
-        if FileType::from_raw_mode(st.st_mode) == FileType::CharacterDevice
-            && major(st.st_rdev) == expected_major
-            && minor(st.st_rdev) == expected_minor
-        {
-            return Ok(true);
-        }
+impl From<anyhow::Error> for SettleError {
+    fn from(err: anyhow::Error) -> Self {
+        Self::PreCommit(err)
     }
-    Ok(false)
 }
 
-fn verify_hostid_matches(boot_identity: &BootIdentity) -> Result<()> {
-    let expected = host_id_to_le_bytes(&boot_identity.host_id)?;
-    let actual = fs::read("/etc/hostid").context("reading /etc/hostid")?;
-    ensure!(
-        actual.as_slice() == expected.as_slice(),
-        "/etc/hostid bytes {:?} != expected {:?}",
-        actual,
-        expected
-    );
-    Ok(())
+#[derive(Debug, PartialEq, Eq)]
+enum PendingTrialResolution {
+    PendingForThisBoot,
+    AlreadyPromotedNoNewTrial {
+        revision: u64,
+    },
+    AlreadyPromotedNewerTrialArmed {
+        revision: u64,
+        newer_trial_id: String,
+    },
+    Unexpected(String),
+}
+
+fn classify_pending_trial_state(
+    auth: &AuthorizedDeployments,
+    booted_boot_id: &str,
+    booted_seed_sha256: &str,
+    consumed_tid: &str,
+    live_kboot: &str,
+) -> PendingTrialResolution {
+    if let Some(trial) = &auth.trial {
+        if trial.trial_id == consumed_tid {
+            if trial.boot_id == booted_boot_id
+                && trial.seed_sha256 == booted_seed_sha256
+                && trial.kernel_boot_id.as_deref() == Some(live_kboot)
+            {
+                return PendingTrialResolution::PendingForThisBoot;
+            }
+            return PendingTrialResolution::Unexpected(format!(
+                "matching trial_id '{consumed_tid}' has mismatched context (boot_id={}, seed={}, kboot={:?})",
+                trial.boot_id, trial.seed_sha256, trial.kernel_boot_id
+            ));
+        }
+        if auth.active_boot_id == booted_boot_id {
+            return PendingTrialResolution::AlreadyPromotedNewerTrialArmed {
+                revision: auth.revision,
+                newer_trial_id: trial.trial_id.clone(),
+            };
+        }
+        return PendingTrialResolution::Unexpected(format!(
+            "authorized.json tracks unrelated trial '{}' while active_boot_id is '{}'",
+            trial.trial_id, auth.active_boot_id
+        ));
+    }
+    if auth.active_boot_id == booted_boot_id {
+        return PendingTrialResolution::AlreadyPromotedNoNewTrial {
+            revision: auth.revision,
+        };
+    }
+    PendingTrialResolution::Unexpected(format!(
+        "authorized.json has no trial record and active_boot_id '{}' != booted '{booted_boot_id}'",
+        auth.active_boot_id
+    ))
 }
 
 pub fn run_settle(json_mode: bool) -> Result<()> {
@@ -250,14 +183,16 @@ pub fn run_settle(json_mode: bool) -> Result<()> {
 
     match run_settle_m3(&anchor, json_mode) {
         Ok(()) => Ok(()),
-        Err(err) if anchor.boot_ctx.boot_selection == BootSelection::PendingTrial => {
+        Err(SettleError::PreCommit(err))
+            if anchor.boot_ctx.boot_selection == BootSelection::PendingTrial =>
+        {
             fail_pending_trial_and_reboot(&anchor, &err, json_mode)
         }
-        Err(err) => Err(err),
+        Err(SettleError::PreCommit(err)) | Err(SettleError::PostCommit(err)) => Err(err),
     }
 }
 
-fn run_settle_m3(anchor: &TrustAnchor, json_mode: bool) -> Result<()> {
+fn run_settle_m3(anchor: &TrustAnchor, json_mode: bool) -> std::result::Result<(), SettleError> {
     verify_boot_verify_passed(anchor)?;
     let boot_identity = anchor
         .boot_identity
@@ -298,7 +233,7 @@ fn run_settle_m3(anchor: &TrustAnchor, json_mode: bool) -> Result<()> {
             anchor,
             boot_identity,
             persist_root,
-            auth_snapshot.revision,
+            &auth_snapshot,
             &verified_i9,
             json_mode,
         ),
@@ -306,15 +241,16 @@ fn run_settle_m3(anchor: &TrustAnchor, json_mode: bool) -> Result<()> {
         | BootSelection::FallbackPrevious
         | BootSelection::FallbackPinned => {
             reconcile_non_trial_boot(anchor, boot_identity, persist_root, &verified_i9, json_mode)
+                .map_err(SettleError::PreCommit)
         }
         BootSelection::DirectSeed => Ok(()),
     }
 }
 
-/// Handles `M3_SPEC.md` §6.4 step 4: when PendingTrial verification fails
-/// BEFORE deadline, transitions `trial.phase = Failed { reason }` under
-/// `authorized.lock`, records `boot-failed.json` idempotently, clears ESP
-/// `next_entry`, and immediately reboots into the previous confirmed default.
+/// Handles `M3_SPEC.md` §6.4 step 4 strictly for pre-commit PendingTrial
+/// failures: under `esp.lock -> switch.lock -> authorized.lock`, verifies the
+/// exact consumed trial for this boot is STILL active before marking Failed,
+/// recording `boot-failed.json`, clearing ESP `next_entry`, and rebooting (`S6`/`S7`).
 fn fail_pending_trial_and_reboot(
     anchor: &TrustAnchor,
     failure: &anyhow::Error,
@@ -322,66 +258,69 @@ fn fail_pending_trial_and_reboot(
 ) -> Result<()> {
     let reason = format!("trial_settle_failed: {failure:#}");
     let Some(consumed_tid) = anchor.boot_ctx.consumed_trial_id.as_deref() else {
-        force_reboot_now();
+        return Err(anyhow::anyhow!(
+            "cannot fail pending trial without consumed_trial_id: {reason}"
+        ));
     };
     let Some(persist_str) = anchor.boot_ctx.persist_root.as_deref() else {
-        force_reboot_now();
+        return Err(anyhow::anyhow!(
+            "cannot fail pending trial without persist_root: {reason}"
+        ));
     };
     let persist_root = Path::new(persist_str);
     let timeout = Duration::from_secs(5);
 
-    if let Ok(_esp) = acquire_esp_lock(timeout) {
-        let already_promoted = if let (Ok(_sw), Ok(_al)) = (
-            acquire_shared_switch_lock(timeout),
-            BoundedFlock::acquire_under(persist_root, Path::new(AUTHORIZED_LOCK_REL_PATH), timeout),
+    let _esp = acquire_esp_lock(timeout)?;
+    let should_fail_and_reboot = {
+        let _sw = acquire_shared_switch_lock(timeout)?;
+        let _al =
+            BoundedFlock::acquire_under(persist_root, Path::new(AUTHORIZED_LOCK_REL_PATH), timeout)
+                .map_err(|e| anyhow::anyhow!("acquiring authorized.lock for trial failure: {e}"))?;
+        let raw =
+            read_confined_root_owned_file_under(persist_root, Path::new(AUTHORIZED_REL_PATH))?;
+        let mut auth = AuthorizedDeployments::from_verified_bytes(&raw)?;
+        match classify_pending_trial_state(
+            &auth,
+            &anchor.boot_ctx.boot_id,
+            &anchor.boot_ctx.booted_seed_sha256,
+            consumed_tid,
+            &anchor.live_kboot,
         ) {
-            if let Ok(raw) =
-                read_confined_root_owned_file_under(persist_root, Path::new(AUTHORIZED_REL_PATH))
-                && let Ok(mut auth) = AuthorizedDeployments::from_verified_bytes(&raw)
-            {
-                if auth.trial.is_none() && auth.active_boot_id == anchor.boot_ctx.boot_id {
-                    true
-                } else {
-                    if auth.trial.as_ref().is_some_and(|t| {
-                        t.trial_id == consumed_tid
-                            && t.kernel_boot_id.as_deref() == Some(anchor.live_kboot.as_str())
-                    }) && auth.fail_trial(consumed_tid, reason.clone()).is_ok()
-                        && let Ok(bytes) = auth.to_canonical_bytes()
-                    {
-                        let _ = write_atomic_durable_under(
-                            persist_root,
-                            Path::new(AUTHORIZED_REL_PATH),
-                            &bytes,
-                            0o644,
-                        );
-                    }
-                    false
-                }
-            } else {
-                false
+            PendingTrialResolution::PendingForThisBoot => {
+                auth.fail_trial(consumed_tid, reason.clone())?;
+                write_atomic_durable_under(
+                    persist_root,
+                    Path::new(AUTHORIZED_REL_PATH),
+                    &auth.to_canonical_bytes()?,
+                    0o644,
+                )?;
+                true
             }
-        } else {
-            false
-        };
-
-        if already_promoted {
-            return Ok(());
+            PendingTrialResolution::AlreadyPromotedNoNewTrial { .. }
+            | PendingTrialResolution::AlreadyPromotedNewerTrialArmed { .. }
+            | PendingTrialResolution::Unexpected(_) => false,
         }
+    };
 
-        let _ = record_boot_failed_idempotent(
-            persist_root,
-            BootFailedEntry {
-                trial_id: consumed_tid.to_string(),
-                boot_id: anchor.boot_ctx.boot_id.clone(),
-                seed_sha256: anchor.boot_ctx.booted_seed_sha256.clone(),
-                kernel_boot_id: Some(anchor.live_kboot.clone()),
-                reason: reason.clone(),
-                pstore: None,
-            },
-        );
-        if let Ok(layout) = load_disk_layout(persist_root) {
-            let _ = clear_next_entry_on_mounted_esps(&layout);
-        }
+    if !should_fail_and_reboot {
+        return Err(anyhow::anyhow!(
+            "trial {consumed_tid} is not the active pending trial; skipping failure reboot: {reason}"
+        ));
+    }
+
+    let _ = record_boot_failed_idempotent(
+        persist_root,
+        BootFailedEntry {
+            trial_id: consumed_tid.to_string(),
+            boot_id: anchor.boot_ctx.boot_id.clone(),
+            seed_sha256: anchor.boot_ctx.booted_seed_sha256.clone(),
+            kernel_boot_id: Some(anchor.live_kboot.clone()),
+            reason: reason.clone(),
+            pstore: None,
+        },
+    );
+    if let Ok(layout) = load_disk_layout(persist_root) {
+        let _ = clear_next_entry_on_mounted_esps(&layout);
     }
 
     if json_mode {
@@ -403,14 +342,94 @@ fn fail_pending_trial_and_reboot(
     force_reboot_now();
 }
 
+fn complete_already_promoted_session(
+    anchor: &TrustAnchor,
+    boot_identity: &BootIdentity,
+    persist_root: &Path,
+    consumed_tid: &str,
+    resolution: PendingTrialResolution,
+    json_mode: bool,
+) -> std::result::Result<(), SettleError> {
+    match resolution {
+        PendingTrialResolution::AlreadyPromotedNewerTrialArmed {
+            revision,
+            newer_trial_id,
+        } => {
+            publish_boot_settled_marker(anchor, consumed_tid, revision)
+                .map_err(SettleError::PostCommit)?;
+            stop_trial_watchdog_timer();
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "action": "already_promoted_newer_trial_armed",
+                        "boot_id": anchor.boot_ctx.boot_id,
+                        "trial_id": consumed_tid,
+                        "newer_trial_id": newer_trial_id,
+                        "authorized_revision": revision,
+                    })
+                );
+            }
+            Ok(())
+        }
+        PendingTrialResolution::AlreadyPromotedNoNewTrial { revision } => {
+            let _esp_lock = acquire_esp_lock(LOCK_TIMEOUT).map_err(SettleError::PostCommit)?;
+            let layout = load_disk_layout(persist_root).map_err(SettleError::PostCommit)?;
+            let fresh_raw =
+                read_confined_root_owned_file_under(persist_root, Path::new(AUTHORIZED_REL_PATH))
+                    .map_err(SettleError::PostCommit)?;
+            let fresh_auth = AuthorizedDeployments::from_verified_bytes(&fresh_raw)
+                .map_err(SettleError::PostCommit)?;
+            if fresh_auth.trial.is_some() {
+                publish_boot_settled_marker(anchor, consumed_tid, fresh_auth.revision)
+                    .map_err(SettleError::PostCommit)?;
+                stop_trial_watchdog_timer();
+                return Ok(());
+            }
+            publish_boot_settled_marker(anchor, consumed_tid, revision)
+                .map_err(SettleError::PostCommit)?;
+            let exp = build_canonical_esp_expectation(
+                persist_root,
+                &fresh_auth,
+                boot_identity,
+                &anchor.pubkey,
+                &anchor.expectation,
+            )
+            .map_err(SettleError::PostCommit)?;
+            let synced_esps = repair_mounted_esps(persist_root, &layout, &exp, true)
+                .map_err(SettleError::PostCommit)?;
+            stop_trial_watchdog_timer();
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "action": "completed_post_commit_promotion",
+                        "boot_id": anchor.boot_ctx.boot_id,
+                        "trial_id": consumed_tid,
+                        "authorized_revision": fresh_auth.revision,
+                        "synced_esps": synced_esps,
+                    })
+                );
+            }
+            Ok(())
+        }
+        PendingTrialResolution::Unexpected(reason) => Err(SettleError::PostCommit(
+            anyhow::anyhow!("refusing to settle or fail inconsistent PendingTrial state: {reason}"),
+        )),
+        PendingTrialResolution::PendingForThisBoot => Ok(()),
+    }
+}
+
 fn settle_pending_trial(
     anchor: &TrustAnchor,
     boot_identity: &BootIdentity,
     persist_root: &Path,
-    checked_revision: u64,
+    auth_snapshot: &AuthorizedDeployments,
     verified_i9: &VerifiedPoolAndRescue,
     json_mode: bool,
-) -> Result<()> {
+) -> std::result::Result<(), SettleError> {
     let consumed_tid = anchor
         .boot_ctx
         .consumed_trial_id
@@ -421,22 +440,42 @@ fn settle_pending_trial(
         .trial_deadline_mono_ns
         .context("PendingTrial boot-context missing trial_deadline_mono_ns")?;
 
-    // Verify offline network reachability probe (when declared in boot.json)
-    // and critical health probes strictly outside transaction locks (`M3_SPEC.md` §6.4).
-    let expected_seed = Some(anchor.boot_ctx.booted_seed_sha256.as_str());
-    let boot_inv = read_authenticated_boot_inventory_for_seed(expected_seed)?;
+    let state = classify_pending_trial_state(
+        auth_snapshot,
+        &anchor.boot_ctx.boot_id,
+        &anchor.boot_ctx.booted_seed_sha256,
+        consumed_tid,
+        &anchor.live_kboot,
+    );
+    if state != PendingTrialResolution::PendingForThisBoot {
+        return complete_already_promoted_session(
+            anchor,
+            boot_identity,
+            persist_root,
+            consumed_tid,
+            state,
+            json_mode,
+        );
+    }
+
+    let checked_revision = auth_snapshot.revision;
+    let verified_mounts = verify_current_product_mounts(
+        anchor,
+        auth_snapshot.min_policy_epoch,
+        Some(&anchor.boot_ctx.booted_seed_sha256),
+    )?;
+    let boot_inv = read_authenticated_boot_inventory_from(&verified_mounts.config_mount)?;
     let network_peer = verify_network_reachability(&boot_inv)?;
     let pre_probe_now_ns = monotonic_now_ns()?;
     let health_budget = Duration::from_nanos(deadline_ns.saturating_sub(pre_probe_now_ns))
         .saturating_sub(Duration::from_secs(2))
         .min(Duration::from_secs(15));
-    let verified_health_probes = verify_critical_health_probes(expected_seed, health_budget)?;
+    let verified_health_probes =
+        verify_critical_health_probes_in(&verified_mounts.config_mount, health_budget)?;
 
     let now_ns = monotonic_now_ns()?;
     let remaining = Duration::from_nanos(deadline_ns.saturating_sub(now_ns)).min(LOCK_TIMEOUT);
     let _esp_lock = acquire_esp_lock(remaining)?;
-    // Verify installed rescue manifest & payloads on EVERY mounted ESP under
-    // esp.lock BEFORE committing trial promotion (`M3_SPEC.md` §3.3, §6.4).
     let layout = load_disk_layout(persist_root)?;
     verify_mounted_esps_rescue_for_i9(
         &layout,
@@ -444,10 +483,47 @@ fn settle_pending_trial(
         &verified_i9.rescue_manifest_bytes,
     )?;
 
-    let _sw_lock = acquire_shared_switch_lock(remaining)?;
-    let _auth_lock =
-        BoundedFlock::acquire_under(persist_root, Path::new(AUTHORIZED_LOCK_REL_PATH), remaining)
-            .map_err(|e| anyhow::anyhow!("acquiring authorized.lock: {e}"))?;
+    let authorized = commit_trial_promotion_locked(
+        anchor,
+        persist_root,
+        checked_revision,
+        consumed_tid,
+        deadline_ns,
+        remaining,
+    )?;
+
+    // === PROMOTION COMMITTED DURABLY; ALL SUBSEQUENT ERRORS ARE POST-COMMIT (S6) ===
+    finalize_promoted_trial(
+        anchor,
+        boot_identity,
+        persist_root,
+        &layout,
+        &authorized,
+        consumed_tid,
+        &verified_i9.pool_health,
+        network_peer,
+        verified_health_probes,
+        _esp_lock,
+        json_mode,
+    )
+    .map_err(SettleError::PostCommit)
+}
+
+fn commit_trial_promotion_locked(
+    anchor: &TrustAnchor,
+    persist_root: &Path,
+    checked_revision: u64,
+    consumed_tid: &str,
+    deadline_ns: u64,
+    lock_budget: Duration,
+) -> Result<AuthorizedDeployments> {
+    let _sw_lock = acquire_shared_switch_lock(lock_budget)?;
+    let _auth_lock = BoundedFlock::acquire_under(
+        persist_root,
+        Path::new(AUTHORIZED_LOCK_REL_PATH),
+        lock_budget,
+    )
+    .map_err(|e| anyhow::anyhow!("acquiring authorized.lock: {e}"))?;
 
     let raw = read_confined_root_owned_file_under(persist_root, Path::new(AUTHORIZED_REL_PATH))?;
     let mut authorized = AuthorizedDeployments::from_verified_bytes(&raw)?;
@@ -487,22 +563,33 @@ fn settle_pending_trial(
             Ok(())
         },
     )?;
+    Ok(authorized)
+}
 
-    let settled_revision = authorized.revision;
-    drop(_auth_lock);
-    drop(_sw_lock);
-
-    publish_boot_settled_marker(anchor, consumed_tid, settled_revision)?;
-
+#[allow(clippy::too_many_arguments)]
+fn finalize_promoted_trial(
+    anchor: &TrustAnchor,
+    boot_identity: &BootIdentity,
+    persist_root: &Path,
+    layout: &loam_core::disk::DiskLayout,
+    authorized: &AuthorizedDeployments,
+    consumed_tid: &str,
+    pool_health: &str,
+    network_peer: Option<String>,
+    verified_health_probes: Vec<String>,
+    esp_lock: BoundedFlock,
+    json_mode: bool,
+) -> Result<()> {
+    publish_boot_settled_marker(anchor, consumed_tid, authorized.revision)?;
     let exp = build_canonical_esp_expectation(
         persist_root,
-        &authorized,
+        authorized,
         boot_identity,
         &anchor.pubkey,
         &anchor.expectation,
     )?;
-    let synced_esps = repair_mounted_esps(persist_root, &layout, &exp, true)?;
-    drop(_esp_lock);
+    let synced_esps = repair_mounted_esps(persist_root, layout, &exp, true)?;
+    drop(esp_lock);
     stop_trial_watchdog_timer();
 
     if json_mode {
@@ -513,8 +600,8 @@ fn settle_pending_trial(
                 "action": "promoted_trial",
                 "boot_id": anchor.boot_ctx.boot_id,
                 "trial_id": consumed_tid,
-                "authorized_revision": settled_revision,
-                "pool_health": verified_i9.pool_health,
+                "authorized_revision": authorized.revision,
+                "pool_health": pool_health,
                 "network_probe_peer": network_peer,
                 "health_probes": verified_health_probes,
                 "synced_esps": synced_esps,
@@ -695,8 +782,19 @@ pub fn run_internal_trial_timeout() -> Result<()> {
         force_reboot_now();
     };
 
-    // Settler already won the commit point before timeout fired.
-    if auth.trial.is_none() && auth.active_boot_id == anchor.boot_ctx.boot_id {
+    // Settler already won the commit point before timeout fired (even if a
+    // newer trial has since been armed in the same session, `S7`).
+    if matches!(
+        classify_pending_trial_state(
+            &auth,
+            &anchor.boot_ctx.boot_id,
+            &anchor.boot_ctx.booted_seed_sha256,
+            consumed_tid,
+            &anchor.live_kboot,
+        ),
+        PendingTrialResolution::AlreadyPromotedNoNewTrial { .. }
+            | PendingTrialResolution::AlreadyPromotedNewerTrialArmed { .. }
+    ) {
         return Ok(());
     }
 
@@ -728,48 +826,6 @@ pub fn run_internal_trial_timeout() -> Result<()> {
         let _ = clear_next_entry_on_mounted_esps(&layout);
     }
     force_reboot_now();
-}
-
-pub fn run_repair_esp(json_mode: bool) -> Result<()> {
-    let anchor = load_trust_anchor()?;
-    let boot_identity = anchor
-        .boot_identity
-        .as_ref()
-        .context("repair-esp requires trusted /run/loam/trust/boot-identity.json")?;
-    let persist_root = Path::new(
-        anchor
-            .boot_ctx
-            .persist_root
-            .as_deref()
-            .context("repair-esp requires persist_root")?,
-    );
-    let _esp_lock = acquire_esp_lock(LOCK_TIMEOUT)?;
-    let raw = read_confined_root_owned_file_under(persist_root, Path::new(AUTHORIZED_REL_PATH))?;
-    let auth = AuthorizedDeployments::from_verified_bytes(&raw)?;
-    let layout = load_disk_layout(persist_root)?;
-    let exp = build_canonical_esp_expectation(
-        persist_root,
-        &auth,
-        boot_identity,
-        &anchor.pubkey,
-        &anchor.expectation,
-    )?;
-    let clear_next = auth.trial.is_none();
-    let synced = repair_mounted_esps(persist_root, &layout, &exp, clear_next)?;
-    if json_mode {
-        println!(
-            "{}",
-            serde_json::json!({
-                "ok": true,
-                "synced_esps": synced,
-                "grub_cfg_sha256": exp.grub_cfg_sha256,
-                "cleared_next_entry": clear_next,
-            })
-        );
-    } else {
-        println!("repaired ESPs: {}", synced.join(", "));
-    }
-    Ok(())
 }
 
 fn collect_all_authorized_seed_epochs(
@@ -819,4 +875,75 @@ fn record_boot_failed_idempotent(persist_root: &Path, entry: BootFailedEntry) ->
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loam_core::boot_auth::StagedBootEntry;
+
+    #[test]
+    fn pending_trial_classifier_protects_already_promoted_session_and_newer_armed_trial() {
+        let a = format!("sha256:{}", "a".repeat(64));
+        let b = format!("sha256:{}", "b".repeat(64));
+        let c = format!("sha256:{}", "c".repeat(64));
+        let sa = "1".repeat(64);
+        let sb = "2".repeat(64);
+        let sc = "3".repeat(64);
+        let kboot = "01234567-89ab-cdef-0123-456789abcdef";
+        let t1 = "11111111111111111111111111111111";
+        let t2 = "22222222222222222222222222222222";
+
+        let mut auth = AuthorizedDeployments::new_initial("m1-lab", "x86_64-linux-gnu", &a, &sa);
+        auth.stage_boot(
+            b.clone(),
+            StagedBootEntry {
+                seed_sha256: sb.clone(),
+                kernel_sha256: format!("sha256:{sb}"),
+                initrd_sha256: format!("sha256:{sb}"),
+                microcode_sha256: None,
+                staged_at_revision: 2,
+            },
+        )
+        .unwrap();
+        auth.begin_trial_arming(t1.into(), b.clone(), sb.clone())
+            .unwrap();
+        let rev_arm = auth.revision;
+        auth.promote_trial_to_armed(t1, rev_arm).unwrap();
+        auth.resolve_boot(&b, None, kboot).unwrap();
+
+        assert_eq!(
+            classify_pending_trial_state(&auth, &b, &sb, t1, kboot),
+            PendingTrialResolution::PendingForThisBoot
+        );
+
+        let epochs = BTreeMap::from([(sa.clone(), 1u64), (sb.clone(), 1u64)]);
+        auth.commit_trial_promotion(t1, kboot, &epochs).unwrap();
+        assert!(matches!(
+            classify_pending_trial_state(&auth, &b, &sb, t1, kboot),
+            PendingTrialResolution::AlreadyPromotedNoNewTrial { .. }
+        ));
+
+        auth.stage_boot(
+            c.clone(),
+            StagedBootEntry {
+                seed_sha256: sc.clone(),
+                kernel_sha256: format!("sha256:{sc}"),
+                initrd_sha256: format!("sha256:{sc}"),
+                microcode_sha256: None,
+                staged_at_revision: auth.revision + 1,
+            },
+        )
+        .unwrap();
+        auth.begin_trial_arming(t2.into(), c, sc).unwrap();
+        let rev2 = auth.revision;
+        auth.promote_trial_to_armed(t2, rev2).unwrap();
+        assert_eq!(
+            classify_pending_trial_state(&auth, &b, &sb, t1, kboot),
+            PendingTrialResolution::AlreadyPromotedNewerTrialArmed {
+                revision: auth.revision,
+                newer_trial_id: t2.into(),
+            }
+        );
+    }
 }

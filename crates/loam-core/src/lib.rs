@@ -13,6 +13,7 @@ pub mod grub_cfg;
 pub mod grubenv;
 pub mod jcs;
 pub mod manifests;
+pub mod mount_provenance;
 pub mod rpc;
 pub mod seed;
 pub mod state_contract;

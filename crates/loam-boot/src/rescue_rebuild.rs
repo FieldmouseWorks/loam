@@ -36,7 +36,7 @@ use loam_core::durable::{
 };
 use loam_core::grubenv::{GrubEnv, write_grubenv_atomic};
 use loam_core::jcs::to_jcs_bytes;
-use loam_core::seed::{AuthPolicy, SeedManifest, TrustExpectation, verify_seed};
+use loam_core::seed::{AuthPolicy, SeedManifest, TrustExpectation, sha256_hex, verify_seed};
 use loam_core::zfs_compat::{
     ZFS_FEATURES_USR_REL, ZfsFeaturesManifest, parse_zpool_get_all_output,
     verify_pool_feature_compatibility,
@@ -265,6 +265,23 @@ fn import_and_verify_rescue_pool_and_i9(
     Ok(())
 }
 
+fn restore_verified_seed_files_to_persist(
+    persist_root: &Path,
+    verified_closure: &VerifiedRescueClosure,
+) -> Result<()> {
+    for (seed_sha, seed_bytes) in &verified_closure.seed_bytes {
+        let seed_rel = Path::new(SEEDS_REL_DIR).join(format!("{seed_sha}.json"));
+        let needs_write = match read_confined_file_checked(persist_root, &seed_rel, true, true) {
+            Ok(Some(existing)) => sha256_hex(&existing) != *seed_sha,
+            Ok(None) | Err(_) => true,
+        };
+        if needs_write {
+            write_atomic_durable_under(persist_root, &seed_rel, seed_bytes, 0o444)?;
+        }
+    }
+    Ok(())
+}
+
 fn reconcile_rescue_persist_state(
     persist_root: &Path,
     boot_identity: &BootIdentity,
@@ -274,56 +291,58 @@ fn reconcile_rescue_persist_state(
     pubkey: &[u8; 32],
     expectation: &TrustExpectation,
 ) -> Result<(Option<String>, usize)> {
+    // S5: Restore missing/corrupt verified Seed JSON files BEFORE rendering
+    // canonical ESP expectations so build_canonical_esp_expectation never fails
+    // on a missing retained Seed.
+    restore_verified_seed_files_to_persist(persist_root, verified_closure)?;
+
     let mut reconciled_trial_id = None;
     let mut cleared_staged_count = 0usize;
-    if reconcile_abandoned_trial
-        && (authorized.trial.is_some() || !authorized.staged_boots.is_empty())
-    {
-        if let Some(trial) = authorized.trial.clone() {
-            if !matches!(trial.phase, TrialPhase::Failed { .. }) {
-                authorized.fail_trial(
-                    &trial.trial_id,
-                    "abandoned_trial_reconciled_in_rescue".to_string(),
+    if reconcile_abandoned_trial {
+        if authorized.trial.is_some() || !authorized.staged_boots.is_empty() {
+            if let Some(trial) = authorized.trial.clone() {
+                if !matches!(trial.phase, TrialPhase::Failed { .. }) {
+                    authorized.fail_trial(
+                        &trial.trial_id,
+                        "abandoned_trial_reconciled_in_rescue".to_string(),
+                    )?;
+                }
+                record_rescue_boot_failed(
+                    persist_root,
+                    BootFailedEntry {
+                        trial_id: trial.trial_id.clone(),
+                        boot_id: trial.boot_id,
+                        seed_sha256: trial.seed_sha256,
+                        kernel_boot_id: trial.kernel_boot_id,
+                        reason: "abandoned_trial_reconciled_in_rescue".to_string(),
+                        pstore: None,
+                    },
                 )?;
+                authorized.clear_failed_trial(&trial.trial_id)?;
+                reconciled_trial_id = Some(trial.trial_id);
             }
-            record_rescue_boot_failed(
+            cleared_staged_count = authorized.staged_boots.len();
+            if cleared_staged_count > 0 {
+                authorized.staged_boots.clear();
+                authorized.revision = authorized
+                    .revision
+                    .checked_add(1)
+                    .context("authorized.json revision overflow")?;
+                authorized.validate()?;
+            }
+            write_atomic_durable_under(
                 persist_root,
-                BootFailedEntry {
-                    trial_id: trial.trial_id.clone(),
-                    boot_id: trial.boot_id,
-                    seed_sha256: trial.seed_sha256,
-                    kernel_boot_id: trial.kernel_boot_id,
-                    reason: "abandoned_trial_reconciled_in_rescue".to_string(),
-                    pstore: None,
-                },
+                Path::new(AUTHORIZED_REL_PATH),
+                &authorized.to_canonical_bytes()?,
+                0o644,
             )?;
-            authorized.clear_failed_trial(&trial.trial_id)?;
-            reconciled_trial_id = Some(trial.trial_id);
         }
-        cleared_staged_count = authorized.staged_boots.len();
-        if cleared_staged_count > 0 {
-            authorized.staged_boots.clear();
-            authorized.revision = authorized
-                .revision
-                .checked_add(1)
-                .context("authorized.json revision overflow")?;
-            authorized.validate()?;
-        }
-        write_atomic_durable_under(
-            persist_root,
-            Path::new(AUTHORIZED_REL_PATH),
-            &authorized.to_canonical_bytes()?,
-            0o644,
-        )?;
+        // S5: Always run ESP cleanup on every `--reconcile-abandoned-trial`
+        // invocation BEFORE formatting the store so retries after an
+        // interrupted ESP cleanup never skip clearing stale grubenv/grub.cfg.
         sync_esps_from_rescue(persist_root, boot_identity, authorized, pubkey, expectation)?;
     }
 
-    for (seed_sha, seed_bytes) in &verified_closure.seed_bytes {
-        let seed_rel = Path::new(SEEDS_REL_DIR).join(format!("{seed_sha}.json"));
-        if !persist_root.join(&seed_rel).is_file() {
-            write_atomic_durable_under(persist_root, &seed_rel, seed_bytes, 0o444)?;
-        }
-    }
     Ok((reconciled_trial_id, cleared_staged_count))
 }
 
@@ -825,6 +844,37 @@ mod tests {
         assert!(
             preverify_rescue_bundle_closure(&bundle, &auth, &full_bindings, &pk, &exp).is_err()
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rescue_seed_restoration_repairs_missing_and_corrupt_persisted_seeds() {
+        let root = test_dir("seed-restore");
+        let persist = root.join("persist");
+        fs::create_dir_all(persist.join(SEEDS_REL_DIR)).unwrap();
+
+        let (sk, _) = generate_ed25519_keypair().unwrap();
+        let obj = vec![0x55u8; 4096];
+        let (_, erofs_hex, _) = make_single_obj_erofs(&obj);
+        let (_, s1_bytes, s1_sha) = make_test_seed(&sk, &erofs_hex, 'a', "m1-lab");
+
+        let mut closure = VerifiedRescueClosure {
+            seed_bytes: BTreeMap::new(),
+            images: Vec::new(),
+        };
+        closure.seed_bytes.insert(s1_sha.clone(), s1_bytes.clone());
+
+        let target = persist.join(SEEDS_REL_DIR).join(format!("{s1_sha}.json"));
+        // Corrupt existing seed -> must be repaired before ESP rendering.
+        fs::write(&target, b"corrupt-truncated").unwrap();
+        restore_verified_seed_files_to_persist(&persist, &closure).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), s1_bytes);
+
+        // Missing seed -> must be restored.
+        fs::remove_file(&target).unwrap();
+        restore_verified_seed_files_to_persist(&persist, &closure).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), s1_bytes);
 
         let _ = fs::remove_dir_all(&root);
     }
