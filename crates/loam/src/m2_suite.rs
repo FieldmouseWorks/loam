@@ -132,7 +132,7 @@ pub(crate) fn run_m2_guest_with_timeout<T: for<'de> Deserialize<'de>>(
     run_qemu_and_parse_json(cmd, timeout)
 }
 
-fn create_short_exclusive_qmp_dir(tmpdir: &Path) -> Result<PathBuf> {
+pub(crate) fn create_short_exclusive_qmp_dir(tmpdir: &Path) -> Result<PathBuf> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
     for _ in 0..64 {
@@ -194,7 +194,9 @@ pub(crate) fn run_m2_reboot_trigger_guest(
         buf
     });
     let qmp_sock_for_thread = qmp_sock.clone();
-    let qmp_thread = thread::spawn(move || collect_qmp_lines(&qmp_sock_for_thread));
+    let qmp_read_timeout = timeout + Duration::from_secs(10);
+    let qmp_thread =
+        thread::spawn(move || collect_qmp_lines(&qmp_sock_for_thread, qmp_read_timeout));
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -233,7 +235,7 @@ pub(crate) fn run_m2_reboot_trigger_guest(
     })
 }
 
-fn collect_qmp_lines(sock_path: &Path) -> (bool, Vec<String>) {
+pub(crate) fn collect_qmp_lines(sock_path: &Path, read_timeout: Duration) -> (bool, Vec<String>) {
     let connect_deadline = Instant::now() + Duration::from_secs(5);
     let stream = loop {
         match UnixStream::connect(sock_path) {
@@ -244,7 +246,7 @@ fn collect_qmp_lines(sock_path: &Path) -> (bool, Vec<String>) {
             Err(_) => return (false, Vec::new()),
         }
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(95)));
+    let _ = stream.set_read_timeout(Some(read_timeout));
     let Ok(mut writer) = stream.try_clone() else {
         return (false, Vec::new());
     };

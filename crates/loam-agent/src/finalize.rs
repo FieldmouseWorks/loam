@@ -6,6 +6,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail, ensure};
 use loam_core::jcs::to_jcs_bytes;
+use loam_core::manifests::STATIC_TRUSTED_BASE_UNITS;
 use loam_core::rpc::AgentFinalizeSummary;
 use loam_core::seed::sha256_hex;
 use loam_core::systemd::resolve_modules_dep_order;
@@ -197,9 +198,10 @@ fn verify_vendor_systemd_and_zfs_features(
         "finalized zfs-features.json identity mismatch"
     );
 
-    // Assert zero Arch package ships our trusted base binaries (M2_SPEC.md §4.1).
+    // Assert zero Arch/vendor package ships our trusted base binaries or units (M2_SPEC §4.1, M3_SPEC §3.2).
     for reserved_bin in [
         "usr/bin/loam-switch",
+        "usr/bin/loam-boot",
         "usr/lib/systemd/system-generators/loam-generator",
     ] {
         ensure!(
@@ -208,6 +210,16 @@ fn verify_vendor_systemd_and_zfs_features(
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound
             ),
             "Arch base unexpectedly shipped reserved binary '{reserved_bin}'"
+        );
+    }
+    for reserved_unit in STATIC_TRUSTED_BASE_UNITS {
+        let rel = format!("usr/lib/systemd/system/{reserved_unit}");
+        ensure!(
+            matches!(
+                fs::symlink_metadata(base_root.join(&rel)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            ),
+            "Arch base unexpectedly shipped reserved trusted base unit '{rel}'"
         );
     }
 

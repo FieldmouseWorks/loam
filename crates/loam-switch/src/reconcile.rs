@@ -697,8 +697,14 @@ fn verify_target_stage_b(
     let allowed_transient = tx_state.allowed_transient_units();
     scan_systemd_override_dirs(&ScanOptions {
         fs_root: Path::new("/"),
+        boot_selection: boot_ctx.boot_selection,
         boot_critical_masks: &boot_ctx.boot_critical_masks,
         trusted_initrd_probe: boot_ctx.trusted_initrd_probe.as_ref(),
+        watchdog_system_conf_sha256: boot_ctx
+            .watchdog
+            .as_ref()
+            .map(|w| w.system_conf_sha256.as_str()),
+        trial_deadline_dropin_sha256: boot_ctx.trial_deadline_dropin_sha256.as_deref(),
         allowed_transient_units: &allowed_transient,
         require_root_owned: true,
     })
@@ -713,6 +719,8 @@ fn verify_target_stage_b(
             apps_entries: &to_gen.seed.products.apps.entries,
             apps_mount_root: &to_gen.apps_mount,
             runtime_apps_prefix: &apps_prefix,
+            boot_selection: boot_ctx.boot_selection,
+            expect_trial_deadline_dropin: boot_ctx.trial_deadline_dropin_sha256.is_some(),
             boot_critical_masks: &boot_ctx.boot_critical_masks,
             trusted_initrd_probe: boot_ctx.trusted_initrd_probe.as_ref(),
             recovery_instance_tag: &tx_state.tx_id,

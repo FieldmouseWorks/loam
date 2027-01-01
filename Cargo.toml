@@ -8,6 +8,7 @@ members = [
     "crates/m1-probe-svc",
     "crates/loam-generator",
     "crates/loam-switch",
+    "crates/loam-boot",
 ]
 
 [workspace.package]

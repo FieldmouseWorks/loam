@@ -31,6 +31,8 @@ use crate::compose::{
     normalize_dir_modes_0755, normalize_epoch0_tree,
 };
 use crate::finalize::copy_tree;
+use crate::install::{handle_install_finalize, handle_install_prepare};
+use crate::pack_initrd::{handle_check_closure_negatives, handle_pack_boot_closures};
 use crate::tier2::{
     AbiNegativeHelperReq, AbiNegativeHelperResp, AppRefEscapeHelperReq, AppRefEscapeHelperResp,
     BuildAppsHelperReq, BuildAppsHelperResp, Tier2VerifyHelperReq, Tier2VerifyHelperResp,
@@ -232,7 +234,82 @@ fn dispatch_request(
             files_b64,
         } => Ok(handle_format_persist_disk(state, size_mib, &files_b64)?),
         AgentRequest::QuiesceAndShutdown => Ok(handle_quiesce(state)?),
+        other => dispatch_m3_request(state, other),
     }
+}
+
+fn dispatch_m3_request(
+    state: &mut DaemonState,
+    req: AgentRequest,
+) -> std::result::Result<AgentPayload, TypedRpcError> {
+    match req {
+        AgentRequest::PackBootClosures {
+            base_erofs_verity_digest,
+            expected_kernel_release,
+            include_rescue_9p,
+        } => {
+            let repo = state.require_repo()?;
+            Ok(handle_pack_boot_closures(
+                repo,
+                &state.in_dir,
+                &base_erofs_verity_digest,
+                &expected_kernel_release,
+                include_rescue_9p,
+            )?)
+        }
+        AgentRequest::CheckClosureNegatives {
+            base_erofs_verity_digest,
+            expected_kernel_release,
+        } => {
+            let repo = state.require_repo()?;
+            Ok(handle_check_closure_negatives(
+                repo,
+                &base_erofs_verity_digest,
+                &expected_kernel_release,
+            )?)
+        }
+        AgentRequest::InstallTwoDiskPrepare {
+            disk_config_json,
+            base_erofs_verity_digest: _,
+            expected_kernel_release: _,
+            wipe,
+        } => Ok(handle_install_prepare(&disk_config_json, wipe)?),
+        AgentRequest::InstallTwoDiskFinalize {
+            boot_identity_json,
+            disk_layout_json,
+            seed_json_b64,
+            seed_sha256,
+            rescue_manifest_json_b64,
+            vmlinuz_sha256,
+            prod_initrd_sha256,
+            rescue_initrd_sha256,
+            machine_id,
+        } => {
+            let source_repo = open_readonly_source_repo()?;
+            Ok(handle_install_finalize(
+                &state.in_dir,
+                &source_repo,
+                &boot_identity_json,
+                &disk_layout_json,
+                &seed_json_b64,
+                &seed_sha256,
+                &rescue_manifest_json_b64,
+                &vmlinuz_sha256,
+                &prod_initrd_sha256,
+                &rescue_initrd_sha256,
+                &machine_id,
+            )?)
+        }
+        _ => unreachable!("non-M3 requests dispatched by dispatch_request"),
+    }
+}
+
+fn open_readonly_source_repo() -> Result<Repository<Sha256HashValue>> {
+    let mut repo = Repository::<Sha256HashValue>::open_path(CWD, STORE_REPO)
+        .context("opening read-only source composefs repository at /mnt/store/repo")?;
+    repo.require_verity()?;
+    repo.set_integrity_policy(IntegrityPolicy::Explicit(VerityState::Enabled))?;
+    Ok(repo)
 }
 
 fn handle_init_or_open_store(

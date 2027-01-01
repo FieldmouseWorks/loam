@@ -1,6 +1,7 @@
 pub mod app_ref;
 pub mod boot_auth;
 pub mod boot_trial;
+pub mod cpio;
 pub mod disk;
 pub mod durable;
 pub mod etc_reconcile;

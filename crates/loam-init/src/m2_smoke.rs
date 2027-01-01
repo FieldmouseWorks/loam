@@ -12,6 +12,151 @@ use loam_core::manifests::TrustedInitrdProbe;
 use loam_core::seed::sha256_hex;
 
 use crate::boot_mode::ResolvedBootAuth;
+use crate::tier3::MountedProducts;
+
+const M2_BOOT_PROBE_SCRIPT: &str = r#"#!/usr/bin/bash
+set -euo pipefail
+KREL="$(uname -r)"
+PID1_COMM="$(cat /proc/1/comm 2>/dev/null || echo unknown)"
+STEP="init"
+emit_fail() {
+  local bv=""
+  if [ -r /run/loam/boot-verify-result.json ]; then
+    bv=" bv=$(tr -d '\n' </run/loam/boot-verify-result.json)"
+  fi
+  local msg="failed at step ${STEP}${bv}"
+  msg="${msg//\"/\'}"
+  msg="${msg//\\/\/}"
+  printf '\nLOAM_REPORT_BEGIN\n{"ok":false,"mode":"m2-boot-probe","kernel_release":"%s","pid1_comm":"%s","failed_step":"%s","error":"%s"}\nLOAM_REPORT_END\n' \
+    "$KREL" "$PID1_COMM" "$STEP" "$msg"
+}
+trap 'if [ $? -ne 0 ]; then emit_fail; fi' EXIT
+
+STEP="check_current_symlink"
+[ -L /run/loam/current ]
+CUR_TARGET="$(readlink /run/loam/current)"
+[ "$CUR_TARGET" = "/run/loam/generations/${LOAM_BOOTED_SEED}" ]
+[ "$(readlink /run/loam/current/apps)" = "/opt/loam/apps/${LOAM_APPS_DIGEST}" ]
+[ "$(readlink /run/loam/current/config)" = "/opt/loam/configs/${LOAM_CONFIG_DIGEST}" ]
+[ -s /run/loam/current/seed.json ]
+
+STEP="check_trust_ro"
+TRUST_OPTS="$(awk '$2 == "/run/loam/trust" { print $4; exit }' /proc/mounts)"
+[[ ",$TRUST_OPTS," == *",ro,"* ]]
+if touch /run/loam/trust/should-fail 2>/dev/null; then
+  exit 1
+fi
+[ -s /run/loam/trust/pubkey.ed25519 ]
+[ -s /run/loam/trust/expect.json ]
+[ -s /run/loam/trust/boot-context.json ]
+
+STEP="check_mounts_registry"
+[ -s /run/loam/mounts.json ]
+grep -Fq '"/usr"' /run/loam/mounts.json
+grep -Fq '"mnt_id_unique":' /run/loam/mounts.json
+
+STEP="check_persist_rw"
+PERSIST_LINE="$(awk '$2 == "/persist" { print $3 " " $4; exit }' /proc/mounts)"
+[[ "$PERSIST_LINE" == ext4\ * ]]
+[[ ",${PERSIST_LINE#* }," == *",rw,"* ]]
+[ -s /persist/var/lib/loam/deployments/authorized.json ]
+
+STEP="check_pre_pid1_masks"
+[ "$(systemctl show -p LoadState --value systemd-sysusers.service)" = "masked" ]
+[ "$(systemctl show -p LoadState --value systemd-firstboot.service)" = "masked" ]
+
+STEP="check_boot_verify_and_generator"
+[ -z "$(ls -A /etc/systemd/system)" ]
+systemctl is-active --quiet loam-boot-verify.service
+[ -s /run/loam/boot-verify-result.json ]
+BOOT_VERIFY_JSON="$(cat /run/loam/boot-verify-result.json)"
+[ "$(systemctl show -p FragmentPath --value "$LOAM_PROBE_UNIT")" = "/run/systemd/generator/${LOAM_PROBE_UNIT}" ]
+[ -s /run/loam/etc-state/managed-etc.json ]
+[ -L /etc/loam/boot.json ]
+[ "$(readlink /etc/loam/boot.json)" = "/run/loam/current/config/boot.json" ]
+
+STEP="check_pam_user_manager"
+IFS=$'\t' read -r E1_UID_EXP E1_GID_EXP E1_HOME_EXP < /run/loam/e1-account.tsv
+[ -n "$E1_UID_EXP" ] && [ -n "$E1_GID_EXP" ] && [ -n "$E1_HOME_EXP" ]
+systemctl start "user@${E1_UID_EXP}.service"
+systemctl is-active --quiet "user@${E1_UID_EXP}.service"
+[ -S "/run/user/${E1_UID_EXP}/systemd/private" ]
+setpriv --reuid="$E1_UID_EXP" --regid="$E1_GID_EXP" --clear-groups -- \
+  env HOME="$E1_HOME_EXP" XDG_RUNTIME_DIR="/run/user/${E1_UID_EXP}" \
+  systemd-run --user --wait true
+
+STEP="check_probe_service"
+LOAM_PROBE_EXEC="$(cat /run/loam/probe-exec.txt)"
+for _ in $(seq 1 40); do
+  if systemctl is-active --quiet "$LOAM_PROBE_UNIT" && [ -S "$LOAM_PROBE_SOCKET" ]; then
+    break
+  fi
+  sleep 0.1
+done
+systemctl is-active --quiet "$LOAM_PROBE_UNIT"
+PROBE_MSG_JSON="$("$LOAM_PROBE_EXEC" --query "$LOAM_PROBE_SOCKET" --expect-message-file /run/loam/expected-message.txt)"
+BOOT_CTX_JSON="$(cat /run/loam/trust/boot-context.json)"
+AUTH_JSON="$(cat /persist/var/lib/loam/deployments/authorized.json)"
+MOUNTS_JSON="$(cat /run/loam/mounts.json)"
+
+trap - EXIT
+printf '\nLOAM_REPORT_BEGIN\n{"ok":true,"mode":"m2-boot-probe","kernel_release":"%s","pid1_comm":"%s","current_target":"%s","trust_ro":true,"persist_rw":true,"sysusers_masked":true,"pam_user_manager_ok":true,"probe_message":%s,"boot_context":%s,"boot_verify":%s,"authorized":%s,"mounts":%s}\nLOAM_REPORT_END\n' \
+  "$KREL" "$PID1_COMM" "$CUR_TARGET" "$PROBE_MSG_JSON" "$BOOT_CTX_JSON" "$BOOT_VERIFY_JSON" "$AUTH_JSON" "$MOUNTS_JSON"
+"#;
+
+pub(crate) fn stage_m2_boot_probe(
+    auth: &ResolvedBootAuth,
+    mounted: &MountedProducts,
+    unit_name_probe: &str,
+    socket: &str,
+    message: &str,
+    runtime_exec: &str,
+    run_unit_dir: &Path,
+) -> Result<TrustedInitrdProbe> {
+    let probe_dst = Path::new("/run/loam/m2-boot-probe.sh");
+    fs::write(probe_dst, M2_BOOT_PROBE_SCRIPT)?;
+    fs::set_permissions(probe_dst, fs::Permissions::from_mode(0o755))?;
+    fs::write("/run/loam/expected-message.txt", message)?;
+    fs::write("/run/loam/probe-exec.txt", runtime_exec)?;
+
+    let probe_unit = format!(
+        "[Unit]\n\
+         Description=Loam M2 Boot Auth & Generator Verification Probe\n\
+         After=multi-user.target loam-boot-verify.service {unit_name_probe}\n\
+         SuccessAction=poweroff-immediate\n\
+         FailureAction=poweroff-immediate\n\
+         \n\
+         [Service]\n\
+         Type=oneshot\n\
+         Environment=LOAM_PROBE_UNIT={unit_name_probe}\n\
+         Environment=LOAM_PROBE_SOCKET={socket}\n\
+         Environment=LOAM_BOOTED_SEED={}\n\
+         Environment=LOAM_APPS_DIGEST={}\n\
+         Environment=LOAM_CONFIG_DIGEST={}\n\
+         ExecStart=/run/loam/m2-boot-probe.sh\n\
+         StandardOutput=tty\n\
+         StandardError=tty\n\
+         TTYPath=/dev/ttyS0\n\
+         \n\
+         [Install]\n\
+         WantedBy=multi-user.target\n",
+        auth.seed_sha256, mounted.apps_hex, mounted.config_hex
+    );
+    let unit_name = "loam-m2-boot-probe.service".to_string();
+    let unit_sha256 = sha256_hex(probe_unit.as_bytes());
+    let wants_dir = run_unit_dir.join("multi-user.target.wants");
+    fs::create_dir_all(&wants_dir)?;
+    let unit_path = run_unit_dir.join(&unit_name);
+    fs::write(&unit_path, &probe_unit)?;
+    fs::set_permissions(&unit_path, fs::Permissions::from_mode(0o644))?;
+    symlink(format!("../{unit_name}"), wants_dir.join(&unit_name))?;
+    Ok(TrustedInitrdProbe {
+        unit_name,
+        unit_sha256,
+        ordered_after_service: unit_name_probe.to_string(),
+        wanted_by_basic: false,
+    })
+}
 
 const M2_SWITCH_SMOKE_SCRIPT: &str = r#"#!/usr/bin/bash
 set -euo pipefail

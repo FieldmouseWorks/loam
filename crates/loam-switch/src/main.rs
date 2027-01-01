@@ -18,6 +18,7 @@ mod state;
 mod switch_ctl;
 mod switch_ops;
 mod user_reexec;
+mod verify_recovery;
 mod verify_systemd;
 
 use std::env;

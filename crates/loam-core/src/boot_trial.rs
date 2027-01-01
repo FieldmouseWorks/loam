@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use crate::boot_auth::{validate_raw_sha256, validate_tx_id};
 use crate::disk::validate_feature_guid;
 use crate::durable::{
-    BoundedFlock, open_confined_dir_under, read_confined_file_checked, validate_uuid,
+    BoundedFlock, open_confined_dir_under, read_confined_file_checked,
+    read_confined_root_owned_file_under, validate_uuid, write_atomic_durable_under,
 };
 use crate::jcs::{reject_duplicate_json_keys, to_jcs_bytes};
 use crate::seed::{
@@ -30,6 +31,7 @@ pub const SWITCH_LOCK_FILE: &str = "switch.lock";
 pub const SWITCH_STATE_FILE: &str = "state.json";
 
 pub const BOOT_SETTLED_FILE: &str = "boot-settled.json";
+pub const GC_ROOTS_REL_DIR: &str = "gc-roots";
 pub const BOOT_FAILED_REL_PATH: &str = "var/lib/loam/boot-failed.json";
 pub const BOOT_PAYLOADS_REL_DIR: &str = "var/lib/loam/boot-payloads";
 pub const DISK_LAYOUT_REL_PATH: &str = "var/lib/loam/disk-layout.json";
@@ -39,6 +41,22 @@ pub const BOOT_FAILED_SCHEMA: u32 = 1;
 pub const GC_ROOT_PIN_SCHEMA: u32 = 1;
 pub const RESCUE_MANIFEST_FORMAT: u32 = 1;
 pub const RESCUE_SIGNING_DOMAIN: &[u8] = b"loam/rescue/v1\0";
+
+/// Acquires level-1 `/run/loam/store.lock` (`M3_SPEC.md` §7.2 global lock order).
+pub fn acquire_store_lock(timeout: Duration) -> Result<BoundedFlock> {
+    BoundedFlock::acquire_under(
+        Path::new(RUN_LOAM_ROOT),
+        Path::new(STORE_LOCK_FILE),
+        timeout,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// Acquires level-3 `/run/loam/esp.lock` (`M3_SPEC.md` §7.2 global lock order).
+pub fn acquire_esp_lock(timeout: Duration) -> Result<BoundedFlock> {
+    BoundedFlock::acquire_under(Path::new(RUN_LOAM_ROOT), Path::new(ESP_LOCK_FILE), timeout)
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
 
 /// Acquires the single shared `/run/loam/tx/switch.lock` used by both
 /// `loam-switch` and `loam-boot` (`R2-6`).
@@ -51,6 +69,67 @@ pub fn acquire_shared_switch_lock(timeout: Duration) -> Result<BoundedFlock> {
         timeout,
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// Publishes `/run/loam/gc-roots/<pin.id>.json` atomically (caller holds
+/// `/run/loam/store.lock`, `M3_SPEC.md` §7.2).
+pub fn write_gc_root_pin(run_loam_root: &Path, pin: &GcRootPin) -> Result<()> {
+    pin.validate()?;
+    let _ = open_confined_dir_under(run_loam_root, Path::new(GC_ROOTS_REL_DIR), true, 0o700)
+        .context("ensuring gc-roots directory exists")?;
+    let bytes = to_jcs_bytes(pin)?;
+    let filename = format!("{}.json", pin.id);
+    write_atomic_durable_under(
+        &run_loam_root.join(GC_ROOTS_REL_DIR),
+        Path::new(&filename),
+        &bytes,
+        0o644,
+    )
+}
+
+/// Removes `/run/loam/gc-roots/<id>.json` if present.
+pub fn remove_gc_root_pin(run_loam_root: &Path, id: &str) -> Result<()> {
+    ensure!(
+        !id.is_empty()
+            && id.len() <= 64
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+        "invalid gc-root pin id '{id}'"
+    );
+    let path = run_loam_root
+        .join(GC_ROOTS_REL_DIR)
+        .join(format!("{id}.json"));
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("removing gc-root pin {}", path.display())),
+    }
+}
+
+/// Reads and verifies root-owned `/run/loam/boot-settled.json` against the
+/// live promoted trial context (`M3_SPEC.md` §6.3).
+pub fn read_verified_boot_settled(
+    run_loam_root: &Path,
+    live_kernel_boot_id: &str,
+    expected_boot_id: &str,
+    expected_seed_sha256: &str,
+    expected_trial_id: &str,
+) -> Result<BootSettledMarker> {
+    let raw = read_confined_root_owned_file_under(run_loam_root, Path::new(BOOT_SETTLED_FILE))
+        .context("reading /run/loam/boot-settled.json")?;
+    reject_duplicate_json_keys(&raw)?;
+    let marker: BootSettledMarker =
+        serde_json::from_slice(&raw).context("parsing boot-settled.json")?;
+    marker.validate()?;
+    ensure!(
+        marker.kernel_boot_id == live_kernel_boot_id
+            && marker.boot_id == expected_boot_id
+            && marker.seed_sha256 == expected_seed_sha256
+            && marker.trial_id == expected_trial_id,
+        "boot-settled.json mismatch (marker={marker:?})"
+    );
+    Ok(marker)
 }
 
 #[derive(Debug, Deserialize)]

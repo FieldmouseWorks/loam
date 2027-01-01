@@ -84,6 +84,79 @@ TimeoutStartFailureMode=kill
 ExecStart=/usr/bin/loam-switch internal-verify-boot
 ";
 
+/// Static trusted `base` boot settlement & reconciliation service installed at
+/// `/usr/lib/systemd/system/loam-boot-settle.service` and wanted by
+/// `multi-user.target` (`M3_SPEC.md` §6.3).
+pub const STATIC_BOOT_SETTLE_SERVICE_TEXT: &str = "\
+[Unit]
+Description=Loam Boot Settlement & Reconciliation
+Requires=loam-boot-verify.service
+After=loam-boot-verify.service network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ManagedOOMPreference=omit
+TimeoutStartSec=60s
+TimeoutStartFailureMode=kill
+ExecStart=/usr/bin/loam-boot settle
+";
+
+/// Static trusted `base` trial-boot deadline watchdog timer installed at
+/// `/usr/lib/systemd/system/loam-trial-watchdog.timer` and wanted by
+/// `sysinit.target` (`M3_SPEC.md` §6.3).
+pub const STATIC_TRIAL_WATCHDOG_TIMER_TEXT: &str = "\
+[Unit]
+Description=Loam Trial Boot Settlement Watchdog Timer
+DefaultDependencies=no
+ConditionPathExists=/run/loam/trust/pending-trial
+Before=sysinit.target
+
+[Timer]
+OnBootSec=180s
+AccuracySec=1s
+Unit=loam-boot-settle-timeout.service
+";
+
+/// Static trusted `base` trial-boot timeout escalation service installed at
+/// `/usr/lib/systemd/system/loam-boot-settle-timeout.service` (`M3_SPEC.md` §6.3).
+pub const STATIC_BOOT_SETTLE_TIMEOUT_SERVICE_TEXT: &str = "\
+[Unit]
+Description=Loam Trial Boot Settlement Timeout Escalation
+DefaultDependencies=no
+JobTimeoutSec=10s
+JobTimeoutAction=reboot-force
+FailureAction=reboot-force
+
+[Service]
+Type=oneshot
+ManagedOOMPreference=omit
+OOMScoreAdjust=-1000
+TimeoutStartSec=15s
+TimeoutStartFailureMode=kill
+ExecStart=/usr/bin/loam-boot internal-trial-timeout
+";
+
+/// Complete ordered list of all 6 static trusted base units installed under
+/// `/usr/lib/systemd/system/` (`M3_SPEC.md` §6.3).
+pub const STATIC_TRUSTED_BASE_UNIT_TEXTS: &[(&str, &str)] = &[
+    ("loam-revert@.service", STATIC_REVERT_SERVICE_TEXT),
+    (
+        "loam-revert-escalate@.service",
+        STATIC_REVERT_ESCALATE_SERVICE_TEXT,
+    ),
+    ("loam-boot-verify.service", STATIC_BOOT_VERIFY_SERVICE_TEXT),
+    ("loam-boot-settle.service", STATIC_BOOT_SETTLE_SERVICE_TEXT),
+    (
+        "loam-trial-watchdog.timer",
+        STATIC_TRIAL_WATCHDOG_TIMER_TEXT,
+    ),
+    (
+        "loam-boot-settle-timeout.service",
+        STATIC_BOOT_SETTLE_TIMEOUT_SERVICE_TEXT,
+    ),
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ManagedUnitKind {

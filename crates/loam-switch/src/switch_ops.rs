@@ -39,9 +39,9 @@ use crate::stage::{
     verify_candidate_seed_file, verify_confirmed_boot_gate,
 };
 use crate::state::{
-    CURRENT_LINK, ETC_STATE_DIR, GC_ROOTS_DIR, GENERATIONS_DIR, GcRootPinGuard, TX_DIR,
-    TX_STATE_SCHEMA, TxDeadlines, TxPhase, TxState, acquire_switch_lock, load_tx_state,
-    read_pid_start_time_ticks, save_tx_state,
+    CURRENT_LINK, ETC_STATE_DIR, GENERATIONS_DIR, GcRootPinGuard, TX_DIR, TX_STATE_SCHEMA,
+    TxDeadlines, TxPhase, TxState, acquire_switch_lock, load_tx_state, read_pid_start_time_ticks,
+    save_tx_state,
 };
 use crate::verify_systemd::verify_trusted_recovery_units;
 
@@ -121,17 +121,14 @@ pub fn run_switch(
 
     let mut client = SystemdClient::connect_resilient(Duration::from_secs(10))
         .map_err(|e| SwitchError::operational(format!("connecting systemd D-Bus: {e:#}")))?;
-    let (obs_rev_usec, obs_esc_usec) = match arm_safety_timers(
-        &mut client,
-        &state,
-        anchor.boot_ctx.trusted_initrd_probe.is_some(),
-    ) {
-        Ok(pair) => pair,
-        Err(err) => {
-            abort_failed_arming(&anchor.live_kboot, &tx_id);
-            return Err(err);
-        }
-    };
+    let (obs_rev_usec, obs_esc_usec) =
+        match arm_safety_timers(&mut client, &state, &anchor.boot_ctx) {
+            Ok(pair) => pair,
+            Err(err) => {
+                abort_failed_arming(&anchor.live_kboot, &tx_id);
+                return Err(err);
+            }
+        };
 
     transition_arming_to_armed(
         &anchor.live_kboot,
@@ -240,13 +237,14 @@ fn admit_and_stage_loop(
     window_secs: u64,
     allow_downgrade: bool,
 ) -> SwitchResult<AdmitOutcome> {
-    // S16: Authenticate the candidate seed and pin its digest with a scoped RAII
-    // guard BEFORE mounting or staging; disarm ONLY once durable `state.json`
-    // (`Arming`) assumes ownership!
+    // Authenticate the candidate seed first; `stage_candidate_lock_free` opens
+    // the verified composefs repo under `store.lock`, verifies all three
+    // candidate digests via `open_digest`, and publishes the scoped GC pin
+    // under that same `store.lock`. Disarm ONLY once durable `state.json`
+    // (`Arming`) assumes ownership.
     let (cand_seed_bytes, cand_seed_sha256, cand_seed) =
         verify_candidate_seed_file(anchor, seed_path)?;
-    let pin_guard = GcRootPinGuard::pin(Path::new(GC_ROOTS_DIR), tx_id, &cand_seed_sha256)
-        .map_err(|e| SwitchError::operational(format!("pinning candidate gc-root: {e:#}")))?;
+    let mut pin_guard: Option<GcRootPinGuard> = None;
 
     for _attempt in 0..MAX_REVISION_RETRIES {
         let (auth_snap, running_seed_sha) = {
@@ -262,6 +260,12 @@ fn admit_and_stage_loop(
                 return Err(SwitchError::rejected(
                     "live switch refused while a trial record is active",
                 ));
+            }
+            if auth.active_boot_id != anchor.boot_ctx.boot_id {
+                return Err(SwitchError::rejected(format!(
+                    "live switch refused: booted boot_id '{}' != authorized active_boot_id '{}'",
+                    anchor.boot_ctx.boot_id, auth.active_boot_id
+                )));
             }
             let slots = auth
                 .deployments
@@ -283,6 +287,7 @@ fn admit_and_stage_loop(
             cand_seed.clone(),
             &auth_snap,
             &running_seed_sha,
+            &mut pin_guard,
         )?;
 
         match try_admit_under_locks(
@@ -304,8 +309,10 @@ fn admit_and_stage_loop(
             }
             LockAdmitStep::RetryRevisionDrift => {}
             LockAdmitStep::Done(outcome) => {
-                if matches!(*outcome, AdmitOutcome::Arming(_, _)) {
-                    pin_guard.disarm();
+                if matches!(*outcome, AdmitOutcome::Arming(_, _))
+                    && let Some(guard) = pin_guard.take()
+                {
+                    guard.disarm();
                 }
                 return Ok(*outcome);
             }
@@ -465,8 +472,15 @@ fn run_pre_admission_etc_and_override_checks(
 
     scan_systemd_override_dirs(&ScanOptions {
         fs_root: Path::new("/"),
+        boot_selection: anchor.boot_ctx.boot_selection,
         boot_critical_masks: &anchor.boot_ctx.boot_critical_masks,
         trusted_initrd_probe: anchor.boot_ctx.trusted_initrd_probe.as_ref(),
+        watchdog_system_conf_sha256: anchor
+            .boot_ctx
+            .watchdog
+            .as_ref()
+            .map(|w| w.system_conf_sha256.as_str()),
+        trial_deadline_dropin_sha256: anchor.boot_ctx.trial_deadline_dropin_sha256.as_deref(),
         allowed_transient_units: &BTreeSet::new(),
         require_root_owned: true,
     })
@@ -769,8 +783,9 @@ fn compute_tx_unit_sets(
 fn arm_safety_timers(
     client: &mut SystemdClient,
     state: &TxState,
-    has_probe: bool,
+    boot_ctx: &loam_core::manifests::BootContext,
 ) -> SwitchResult<(u64, u64)> {
+    let has_probe = boot_ctx.trusted_initrd_probe.is_some();
     client
         .subscribe()
         .map_err(|e| SwitchError::operational(format!("subscribing JobRemoved: {e:#}")))?;
@@ -803,8 +818,13 @@ fn arm_safety_timers(
         )));
     }
 
-    verify_trusted_recovery_units(client, &state.tx_id)
-        .map_err(|e| SwitchError::rejected(format!("trusted recovery unit check failed: {e:#}")))?;
+    verify_trusted_recovery_units(
+        client,
+        &state.tx_id,
+        boot_ctx.boot_selection,
+        boot_ctx.trial_deadline_dropin_sha256.is_some(),
+    )
+    .map_err(|e| SwitchError::rejected(format!("trusted recovery unit check failed: {e:#}")))?;
 
     Ok((obs_rev_usec, obs_esc_usec))
 }
@@ -891,105 +911,7 @@ fn start_and_verify_timer(
     Ok(obs)
 }
 
-fn start_and_wait_activate_unit(
-    client: &mut SystemdClient,
-    tx_id: &str,
-    rem_act_usec: u64,
-    deadlines: &TxDeadlines,
-) -> SwitchResult<()> {
-    let act_unit = format!("loam-switch-activate@{tx_id}.service");
-    let exec_start: Vec<(String, Vec<String>, bool)> = vec![(
-        "/usr/bin/loam-switch".to_string(),
-        vec![
-            "/usr/bin/loam-switch".to_string(),
-            "internal-activate".to_string(),
-            "--tx".to_string(),
-            tx_id.to_string(),
-        ],
-        false,
-    )];
-    let exec_stop_post: Vec<(String, Vec<String>, bool)> = vec![(
-        "/usr/bin/loam-switch".to_string(),
-        vec![
-            "/usr/bin/loam-switch".to_string(),
-            "internal-activation-stopped".to_string(),
-            "--tx".to_string(),
-            tx_id.to_string(),
-        ],
-        false,
-    )];
-
-    let exec_start_val = OwnedValue::try_from(Value::from(exec_start))
-        .map_err(|e| SwitchError::operational(format!("encoding ExecStart: {e}")))?;
-    let exec_stop_post_val = OwnedValue::try_from(Value::from(exec_stop_post))
-        .map_err(|e| SwitchError::operational(format!("encoding ExecStopPost: {e}")))?;
-
-    let props: Vec<(&str, OwnedValue)> = vec![
-        (
-            "Description",
-            OwnedValue::from(Str::from(format!("Loam live switch activation {tx_id}"))),
-        ),
-        ("Type", OwnedValue::from(Str::from("oneshot"))),
-        // S5: Pin directly under system.slice so cgroup path is deterministically
-        // `/system.slice/loam-switch-activate@<tx_id>.service` before the writer runs.
-        ("Slice", OwnedValue::from(Str::from("system.slice"))),
-        ("ManagedOOMPreference", OwnedValue::from(Str::from("omit"))),
-        ("KillMode", OwnedValue::from(Str::from("control-group"))),
-        ("TimeoutStartUSec", OwnedValue::from(rem_act_usec)),
-        (
-            "TimeoutStartFailureMode",
-            OwnedValue::from(Str::from("kill")),
-        ),
-        ("TimeoutStopUSec", OwnedValue::from(3_000_000u64)),
-        ("TimeoutAbortUSec", OwnedValue::from(3_000_000u64)),
-        ("ExecStart", exec_start_val),
-        ("ExecStopPost", exec_stop_post_val),
-    ];
-
-    let wait_deadline = deadlines.activation_deadline_mono_ms.saturating_add(5_000);
-    if let Some(jid) = client
-        .start_transient_unit(&act_unit, "replace", &props)
-        .map_err(|e| SwitchError::activation(format!("StartTransientUnit({act_unit}): {e:#}")))?
-    {
-        // R2-9: Check concrete transient provenance if the service is still loaded.
-        if let Ok(Some(path)) = client.get_unit_if_loaded(&act_unit)
-            && let Ok(up) = client.get_unit_properties_resilient(&path.as_ref())
-            && up.load_state == "loaded"
-        {
-            let expected_frag = format!("/run/systemd/transient/{act_unit}");
-            if up.fragment_path != expected_frag || !up.drop_in_paths.is_empty() {
-                return Err(SwitchError::rejected(format!(
-                    "activation service {act_unit} provenance invalid (frag='{}', dropins={:?})",
-                    up.fragment_path, up.drop_in_paths
-                )));
-            }
-        }
-        let waited = BTreeMap::from([(jid, WaitedJob::new(&act_unit, "start"))]);
-        let _ = wait_for_jobs(client, &waited, true, &[], wait_deadline, false);
-    }
-
-    // Ensure `loam-switch-activate@<tx>.service` is no longer activating/active
-    // in case Manager.Reload() caused a transient wait interruption.
-    loop {
-        let still_running = client
-            .get_unit_if_loaded(&act_unit)
-            .ok()
-            .flatten()
-            .and_then(|p| client.get_unit_properties_resilient(&p.as_ref()).ok())
-            .is_some_and(|up| {
-                matches!(
-                    up.active_state.as_str(),
-                    "activating" | "active" | "reloading"
-                )
-            });
-        let now = monotonic_now_ms().unwrap_or(wait_deadline);
-        if !still_running || now >= wait_deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    Ok(())
-}
+use crate::verify_recovery::start_and_wait_activate_unit;
 
 #[cfg(test)]
 mod tests {

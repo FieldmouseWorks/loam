@@ -17,7 +17,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use loam_core::app_ref::AppEntry;
-use loam_core::manifests::{FORBIDDEN_BARE_RESERVED_UNITS, TrustedInitrdProbe};
+use loam_core::manifests::{BootSelection, TrustedInitrdProbe};
 use loam_core::systemd::{
     canonicalize_systemd_on_calendar, parse_systemd_timespan_usec, systemd_expected_loaded_exec_arg,
 };
@@ -27,6 +27,8 @@ use loam_core::units_manifest::{
 use loam_core::vendor_units::VendorUnitsIndex;
 
 use crate::dbus_systemd::{SystemdClient, TimerProperties, UnitProperties};
+use crate::verify_recovery::verify_forbidden_bare_reserved_units;
+pub(crate) use crate::verify_recovery::verify_trusted_recovery_units;
 
 pub struct StageBVerifyContext<'a> {
     pub manifest: &'a UnitsManifest,
@@ -34,6 +36,8 @@ pub struct StageBVerifyContext<'a> {
     pub apps_entries: &'a BTreeMap<String, AppEntry>,
     pub apps_mount_root: &'a Path,
     pub runtime_apps_prefix: &'a str,
+    pub boot_selection: BootSelection,
+    pub expect_trial_deadline_dropin: bool,
     pub boot_critical_masks: &'a [String],
     pub trusted_initrd_probe: Option<&'a TrustedInitrdProbe>,
     pub recovery_instance_tag: &'a str,
@@ -73,7 +77,12 @@ pub fn verify_systemd_stage_b(
         );
     }
 
-    verify_trusted_recovery_units(client, ctx.recovery_instance_tag)?;
+    verify_trusted_recovery_units(
+        client,
+        ctx.recovery_instance_tag,
+        ctx.boot_selection,
+        ctx.expect_trial_deadline_dropin,
+    )?;
     verify_forbidden_bare_reserved_units(client)?;
     Ok(())
 }
@@ -728,126 +737,6 @@ fn add_unit_kind_defaults(
         }
         ManagedUnitKind::Target => {}
     }
-}
-
-pub(crate) fn verify_trusted_recovery_units(client: &mut SystemdClient, tag: &str) -> Result<()> {
-    verify_trusted_template_instance(
-        client,
-        &format!("loam-revert@{tag}.service"),
-        "/usr/lib/systemd/system/loam-revert@.service",
-        &["/usr/bin/loam-switch", "internal-revert", "--tx", tag],
-        (105_000_000, 90_000_000, 10_000_000, Some(5_000_000)),
-    )?;
-    verify_trusted_template_instance(
-        client,
-        &format!("loam-revert-escalate@{tag}.service"),
-        "/usr/lib/systemd/system/loam-revert-escalate@.service",
-        &[
-            "/usr/bin/loam-switch",
-            "internal-escalate-reboot",
-            "--tx",
-            tag,
-        ],
-        (20_000_000, 15_000_000, 5_000_000, None),
-    )?;
-    verify_boot_verify_service(client)
-}
-
-fn verify_trusted_template_instance(
-    client: &mut SystemdClient,
-    unit_name: &str,
-    expected_fragment: &str,
-    expected_argv: &[&str],
-    timeouts: (u64, u64, u64, Option<u64>),
-) -> Result<()> {
-    let (job_usec, start_usec, stop_usec, abort_usec) = timeouts;
-    let path = client.load_unit_resilient(unit_name)?;
-    let u = client.get_unit_properties_resilient(&path.as_ref())?;
-    let s = client.get_service_properties_resilient(&path.as_ref())?;
-    ensure!(
-        u.load_state == "loaded"
-            && u.fragment_path == expected_fragment
-            && u.drop_in_paths.is_empty(),
-        "trusted unit '{unit_name}' provenance invalid (load={}, frag={}, dropins={:?})",
-        u.load_state,
-        u.fragment_path,
-        u.drop_in_paths
-    );
-    ensure!(
-        u.failure_action == "reboot-force"
-            && u.job_timeout_action == "reboot-force"
-            && u.job_timeout_usec == job_usec,
-        "trusted unit '{unit_name}' reboot/timeout actions invalid (fail={}, job_act={}, job_usec={})",
-        u.failure_action,
-        u.job_timeout_action,
-        u.job_timeout_usec
-    );
-    ensure!(
-        s.managed_oom_preference == "omit"
-            && s.timeout_start_usec == start_usec
-            && s.timeout_stop_usec == stop_usec
-            && abort_usec.is_none_or(|a| s.timeout_abort_usec == a),
-        "trusted unit '{unit_name}' service timeouts/oom invalid"
-    );
-    let exp_vec: Vec<String> = expected_argv.iter().map(|a| (*a).to_string()).collect();
-    ensure!(
-        s.exec_start.len() == 1
-            && s.exec_start[0].path == "/usr/bin/loam-switch"
-            && s.exec_start[0].argv == exp_vec,
-        "trusted unit '{unit_name}' ExecStart mismatch: {:?}",
-        s.exec_start
-    );
-    Ok(())
-}
-
-fn verify_boot_verify_service(client: &mut SystemdClient) -> Result<()> {
-    let bv_path = client.load_unit_resilient("loam-boot-verify.service")?;
-    let bv_u = client.get_unit_properties_resilient(&bv_path.as_ref())?;
-    let bv_s = client.get_service_properties_resilient(&bv_path.as_ref())?;
-    ensure!(
-        bv_u.load_state == "loaded"
-            && bv_u.fragment_path == "/usr/lib/systemd/system/loam-boot-verify.service"
-            && bv_u.drop_in_paths.is_empty(),
-        "trusted unit 'loam-boot-verify.service' provenance invalid"
-    );
-    ensure!(
-        bv_s.managed_oom_preference == "omit" && bv_s.timeout_start_usec == 30_000_000,
-        "trusted unit 'loam-boot-verify.service' timeouts/oom invalid"
-    );
-    let exp_bv_argv = vec![
-        "/usr/bin/loam-switch".to_string(),
-        "internal-verify-boot".to_string(),
-    ];
-    ensure!(
-        bv_s.exec_start.len() == 1
-            && bv_s.exec_start[0].path == "/usr/bin/loam-switch"
-            && bv_s.exec_start[0].argv == exp_bv_argv,
-        "trusted unit 'loam-boot-verify.service' ExecStart mismatch: {:?}",
-        bv_s.exec_start
-    );
-
-    let mu_path = client.load_unit_resilient("multi-user.target")?;
-    let mu_u = client.get_unit_properties_resilient(&mu_path.as_ref())?;
-    ensure!(
-        mu_u.requires
-            .iter()
-            .any(|r| r == "loam-boot-verify.service"),
-        "multi-user.target does not require loam-boot-verify.service"
-    );
-    Ok(())
-}
-
-fn verify_forbidden_bare_reserved_units(client: &mut SystemdClient) -> Result<()> {
-    for name in FORBIDDEN_BARE_RESERVED_UNITS {
-        let path = client.load_unit_resilient(name)?;
-        let props = client.get_unit_properties_resilient(&path.as_ref())?;
-        ensure!(
-            props.load_state == "not-found",
-            "forbidden bare reserved unit '{name}' must have LoadState='not-found', got '{}'",
-            props.load_state
-        );
-    }
-    Ok(())
 }
 
 fn companion_service_name(name: &str, suffix: &str) -> Result<String> {

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ffi::CString;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -93,6 +94,17 @@ pub fn load_modules_from_order_file(order_path: &Path) -> Result<()> {
 }
 
 pub fn load_modules(modules: &[&str]) -> Result<()> {
+    load_modules_with_params(modules, &BTreeMap::new(), &[])
+}
+
+/// Loads kernel modules in exact order, skipping any module in `skip_canonical`
+/// (normalized `-` -> `_`) and passing module parameters from `param_overrides`
+/// (keyed by canonical name, e.g. `"zfs"` -> `"zfs_arc_max=..."`).
+pub fn load_modules_with_params(
+    modules: &[&str],
+    param_overrides: &BTreeMap<String, String>,
+    skip_canonical: &[&str],
+) -> Result<()> {
     let builtins = fs::read_to_string("/usr/lib/modules/modules.builtin")
         .context("reading /usr/lib/modules/modules.builtin")?;
     for req in BUILTIN_REQUIRED {
@@ -103,18 +115,43 @@ pub fn load_modules(modules: &[&str]) -> Result<()> {
     }
 
     for module in modules {
-        let path = format!("/usr/lib/modules/{module}");
-        let compressed = fs::read(&path).with_context(|| format!("reading {path}"))?;
-        let raw = zstd::stream::decode_all(compressed.as_slice())
-            .with_context(|| format!("decompressing {path}"))?;
-        match init_module(&raw, c"") {
-            Ok(()) | Err(Errno::EXIST) => {}
-            Err(err) => {
-                return Err(err).with_context(|| format!("init_module failed for {module}"));
-            }
+        let canon = canonical_module_stem(module);
+        if skip_canonical.iter().any(|s| s.replace('-', "_") == canon) {
+            continue;
         }
+        let params = param_overrides
+            .get(&canon)
+            .map(String::as_str)
+            .unwrap_or("");
+        load_single_module_file(module, params)?;
     }
     Ok(())
+}
+
+pub fn load_single_module_file(module_filename: &str, params: &str) -> Result<()> {
+    let path = format!("/usr/lib/modules/{module_filename}");
+    let compressed = fs::read(&path).with_context(|| format!("reading {path}"))?;
+    let raw = zstd::stream::decode_all(compressed.as_slice())
+        .with_context(|| format!("decompressing {path}"))?;
+    let c_params = CString::new(params)
+        .with_context(|| format!("invalid NUL byte in module params for {module_filename}"))?;
+    match init_module(&raw, &c_params) {
+        Ok(()) | Err(Errno::EXIST) => Ok(()),
+        Err(err) => Err(err).with_context(|| {
+            format!("init_module failed for {module_filename} (params='{params}')")
+        }),
+    }
+}
+
+pub fn canonical_module_stem(filename: &str) -> String {
+    let base = filename.rsplit('/').next().unwrap_or(filename);
+    let stem = base
+        .strip_suffix(".ko.zst")
+        .or_else(|| base.strip_suffix(".ko.xz"))
+        .or_else(|| base.strip_suffix(".ko.gz"))
+        .or_else(|| base.strip_suffix(".ko"))
+        .unwrap_or(base);
+    stem.replace('-', "_")
 }
 
 pub fn parse_cmdline() -> Result<BTreeMap<String, String>> {
@@ -181,8 +218,43 @@ pub fn mount_9p_ro(tag: &str, target: &str) -> Result<()> {
     .with_context(|| format!("mounting 9p tag '{tag}' at {target}"))
 }
 
+pub fn mount_9p_ro_uncached(tag: &str, target: &str) -> Result<()> {
+    fs::create_dir_all(target).with_context(|| format!("creating {target}"))?;
+    mount(
+        tag,
+        target,
+        "9p",
+        MountFlags::RDONLY,
+        Some(c"trans=virtio,version=9p2000.L,msize=262144,cache=none"),
+    )
+    .with_context(|| format!("mounting uncached ro 9p tag '{tag}' at {target}"))
+}
+
+pub fn mount_9p_rw(tag: &str, target: &str) -> Result<()> {
+    fs::create_dir_all(target).with_context(|| format!("creating {target}"))?;
+    mount(
+        tag,
+        target,
+        "9p",
+        MountFlags::NOSUID | MountFlags::NODEV,
+        Some(c"trans=virtio,version=9p2000.L,msize=262144,cache=none"),
+    )
+    .with_context(|| format!("mounting rw 9p tag '{tag}' at {target}"))
+}
+
 pub fn unmount_clean(target: &str) -> Result<()> {
     unmount(target, UnmountFlags::empty()).with_context(|| format!("unmounting {target}"))
+}
+
+pub fn reboot_now() -> ! {
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    rustix::fs::sync();
+    thread::sleep(Duration::from_secs(2));
+    let _ = reboot(RebootCommand::Restart);
+    loop {
+        thread::sleep(Duration::from_secs(1));
+    }
 }
 
 pub fn power_off() -> ! {

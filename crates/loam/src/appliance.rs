@@ -104,6 +104,29 @@ impl WarmAppliance {
         run_dir: &Path,
         tmpdir: &Path,
     ) -> Result<Self> {
+        Self::start_with_out_dir(
+            assets,
+            overlay_qcow2,
+            store_disk,
+            cargo_home_dir,
+            in_dir,
+            None,
+            run_dir,
+            tmpdir,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_out_dir(
+        assets: &PackedSingleInitrd,
+        overlay_qcow2: &Path,
+        store_disk: &Path,
+        cargo_home_dir: &Path,
+        in_dir: &Path,
+        out_dir: Option<&Path>,
+        run_dir: &Path,
+        tmpdir: &Path,
+    ) -> Result<Self> {
         verify_file_sha256(&assets.vmlinuz_path, &assets.vmlinuz_sha256)
             .context("verifying warm builder vmlinuz sha256 before QEMU launch")?;
         verify_file_sha256(&assets.initrd_path, &assets.initrd_sha256)
@@ -112,6 +135,10 @@ impl WarmAppliance {
         let store = confine_scratch_file(store_disk)?;
         let cargo_home = confine_scratch_path(cargo_home_dir)?;
         let in_dir = confine_scratch_path(in_dir)?;
+        let out_dir = match out_dir {
+            Some(p) => Some(ensure_confined_dir(p)?),
+            None => None,
+        };
         let run_dir = confine_scratch_path(run_dir)?;
 
         let socket_path = confine_scratch_file(&run_dir.join("rpc.sock"))?;
@@ -140,6 +167,7 @@ impl WarmAppliance {
             &store,
             &cargo_home,
             &in_dir,
+            out_dir.as_deref(),
             &socket_path,
             tmpdir,
         );
@@ -265,8 +293,23 @@ impl WarmAppliance {
             matches!(payload, AgentPayload::Quiesced { unmounted: true }),
             "expected Quiesced {{ unmounted: true }}, got {payload:?}"
         );
-        self.quiesced = true;
+        self.finish_shutdown()?;
+        Ok(total)
+    }
 
+    /// Shuts down an installer RPC appliance where `/mnt/store` is owned
+    /// read-only by `loam-init` (so `unmounted` may be `false`).
+    pub fn quiesce_and_shutdown_installer(mut self) -> Result<()> {
+        let (payload, _, _) = self.call_ok(&AgentRequest::QuiesceAndShutdown, SHUTDOWN_TIMEOUT)?;
+        ensure!(
+            matches!(payload, AgentPayload::Quiesced { .. }),
+            "expected Quiesced payload, got {payload:?}"
+        );
+        self.finish_shutdown()
+    }
+
+    fn finish_shutdown(&mut self) -> Result<()> {
+        self.quiesced = true;
         let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
         loop {
             if self.child.try_wait()?.is_some() {
@@ -282,7 +325,119 @@ impl WarmAppliance {
         let _ = self.stdout_thread.take().map(JoinHandle::join);
         let _ = self.stderr_thread.take().map(JoinHandle::join);
         let _ = fs::remove_file(&self.socket_path);
-        Ok(total)
+        Ok(())
+    }
+
+    /// Starts the disposable two-disk KVM installer RPC appliance
+    /// (`loam.mode=installer-rpc`, `M3_SPEC.md` §4.4) attaching the source warm
+    /// store read-only (`/dev/vda`), both target raw disks with explicit
+    /// virtio-blk `serial=` properties, and the ro uncached `loam_in` 9p share.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_installer(
+        vmlinuz_path: &Path,
+        installer_initrd_path: &Path,
+        source_store_disk: &Path,
+        target_disks: &[(&Path, &str)],
+        in_dir: &Path,
+        run_dir: &Path,
+        tmpdir: &Path,
+    ) -> Result<Self> {
+        ensure!(
+            target_disks.len() == 2,
+            "two-disk installer requires exactly 2 target disks, got {}",
+            target_disks.len()
+        );
+        let vmlinuz = confine_scratch_file(vmlinuz_path)?;
+        let initrd = confine_scratch_file(installer_initrd_path)?;
+        let store = confine_scratch_file(source_store_disk)?;
+        let in_dir = ensure_confined_dir(in_dir)?;
+        let run_dir = ensure_confined_dir(run_dir)?;
+
+        let socket_path = confine_scratch_file(&run_dir.join("installer-rpc.sock"))?;
+        let sock_str = socket_path.to_string_lossy();
+        ensure!(
+            sock_str.len() < MAX_UNIX_SOCK_PATH_BYTES,
+            "installer RPC socket path '{sock_str}' exceeds {MAX_UNIX_SOCK_PATH_BYTES} bytes"
+        );
+        ensure!(
+            !socket_path.exists(),
+            "installer RPC socket {} already exists",
+            socket_path.display()
+        );
+
+        let listener = UnixListener::bind(&socket_path).with_context(|| {
+            format!(
+                "binding installer virtio-serial RPC socket {}",
+                socket_path.display()
+            )
+        })?;
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
+        listener
+            .set_nonblocking(true)
+            .context("setting non-blocking mode on installer RPC listener")?;
+
+        let cmd = build_installer_qemu_command(
+            &vmlinuz,
+            &initrd,
+            &store,
+            target_disks,
+            &in_dir,
+            &socket_path,
+            tmpdir,
+        )?;
+        Self::spawn_and_connect(cmd, &listener, socket_path)
+    }
+
+    fn spawn_and_connect(
+        mut cmd: Command,
+        listener: &UnixListener,
+        socket_path: PathBuf,
+    ) -> Result<Self> {
+        let mut child = cmd
+            .spawn()
+            .context("spawning KVM RPC appliance (requires /dev/kvm)")?;
+        let mut stdout_pipe = child.stdout.take().context("missing qemu stdout")?;
+        let mut stderr_pipe = child.stderr.take().context("missing qemu stderr")?;
+        let stdout_thread = thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = stdout_pipe.read_to_string(&mut buf);
+            buf
+        });
+        let stderr_thread = thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = stderr_pipe.read_to_string(&mut buf);
+            buf
+        });
+
+        let (stream, stdout_thread, stderr_thread) = accept_qemu_stream(
+            listener,
+            &mut child,
+            stdout_thread,
+            stderr_thread,
+            &socket_path,
+        )?;
+        stream
+            .set_nonblocking(false)
+            .context("switching RPC stream to blocking mode")?;
+        stream.set_read_timeout(Some(READY_TIMEOUT))?;
+        stream.set_write_timeout(Some(READY_TIMEOUT))?;
+
+        let reader = BufReader::new(stream.try_clone().context("cloning RPC stream")?);
+        let writer = BufWriter::new(stream);
+
+        let mut appliance = Self {
+            child,
+            reader,
+            writer,
+            stdout_thread: Some(stdout_thread),
+            stderr_thread: Some(stderr_thread),
+            socket_path,
+            kernel_release: String::new(),
+            quiesced: false,
+            latest_guest_counters: AgentCounters::default(),
+        };
+        appliance.read_ready_banner()?;
+        Ok(appliance)
     }
 
     fn kill_and_collect_logs(&mut self) -> String {
@@ -315,16 +470,23 @@ impl Drop for WarmAppliance {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_warm_qemu_command(
     assets: &PackedSingleInitrd,
     overlay: &Path,
     store: &Path,
     cargo_home: &Path,
     in_dir: &Path,
+    out_dir: Option<&Path>,
     socket_path: &Path,
     tmpdir: &Path,
 ) -> Command {
     let mut cmd = Command::new("qemu-system-x86_64");
+    let append = if out_dir.is_some() {
+        "console=ttyS0 panic=-1 quiet loam.mode=builder-boot loam.agent_mode=rpc-daemon loam.has_out_9p=1"
+    } else {
+        "console=ttyS0 panic=-1 quiet loam.mode=builder-boot loam.agent_mode=rpc-daemon"
+    };
     cmd.env("TMPDIR", tmpdir)
         .args([
             "-machine",
@@ -348,7 +510,7 @@ fn build_warm_qemu_command(
         .arg("-initrd")
         .arg(&assets.initrd_path)
         .arg("-append")
-        .arg("console=ttyS0 panic=-1 quiet loam.mode=builder-boot loam.agent_mode=rpc-daemon")
+        .arg(append)
         .arg("-drive")
         .arg(format!("file={},format=qcow2,if=virtio", overlay.display()))
         .arg("-drive")
@@ -365,6 +527,84 @@ fn build_warm_qemu_command(
         .arg(format!(
             "local,path={},mount_tag=loam_in,security_model=none,readonly=on",
             in_dir.display()
+        ));
+    if let Some(out) = out_dir {
+        cmd.arg("-virtfs").arg(format!(
+            "local,path={},mount_tag=loam_out,security_model=none,readonly=off",
+            out.display()
+        ));
+    }
+    cmd.args(["-device", "virtio-serial-pci", "-chardev"])
+        .arg(format!("socket,id=loamrpc,path={}", socket_path.display()))
+        .args([
+            "-device",
+            &format!("virtserialport,chardev=loamrpc,name={RPC_PORT_NAME}"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_installer_qemu_command(
+    vmlinuz: &Path,
+    initrd: &Path,
+    store: &Path,
+    target_disks: &[(&Path, &str)],
+    in_dir: &Path,
+    socket_path: &Path,
+    tmpdir: &Path,
+) -> Result<Command> {
+    let mut cmd = Command::new("qemu-system-x86_64");
+    cmd.env("TMPDIR", tmpdir)
+        .args([
+            "-machine",
+            "q35,accel=kvm",
+            "-cpu",
+            "host",
+            "-m",
+            "2048M",
+            "-smp",
+            "2",
+            "-nographic",
+            "-no-reboot",
+            "-nodefaults",
+            "-nic",
+            "none",
+            "-serial",
+            "stdio",
+            "-kernel",
+        ])
+        .arg(vmlinuz)
+        .arg("-initrd")
+        .arg(initrd)
+        .arg("-append")
+        .arg("console=ttyS0 panic=-1 quiet loam.mode=installer-rpc")
+        .arg("-drive")
+        .arg(format!(
+            "id=srcstore,file={},format=raw,if=none,readonly=on",
+            store.display()
+        ))
+        .arg("-device")
+        .arg("virtio-blk-pci,drive=srcstore,serial=loam-src-store");
+
+    for (idx, (disk_path, serial)) in target_disks.iter().enumerate() {
+        let disk = confine_scratch_file(disk_path)?;
+        let id = format!("target{idx}");
+        cmd.arg("-drive")
+            .arg(format!(
+                "id={id},file={},format=raw,if=none,readonly=off",
+                disk.display()
+            ))
+            .arg("-device")
+            .arg(format!("virtio-blk-pci,drive={id},serial={serial}"));
+    }
+
+    cmd.arg("-virtfs")
+        .arg(format!(
+            "local,path={},mount_tag=loam_in,security_model=none,readonly=on",
+            in_dir.display()
         ))
         .args(["-device", "virtio-serial-pci", "-chardev"])
         .arg(format!("socket,id=loamrpc,path={}", socket_path.display()))
@@ -375,7 +615,7 @@ fn build_warm_qemu_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    cmd
+    Ok(cmd)
 }
 
 fn accept_qemu_stream(
@@ -499,6 +739,7 @@ pub(crate) fn stage_workspace_sources(dst_ws: &Path) -> Result<()> {
         "m1-probe-svc",
         "loam-generator",
         "loam-switch",
+        "loam-boot",
     ] {
         let member_fd = open_nofollow_child_dir(&crates_fd, member)?;
         let dst_crate = ensure_confined_dir(&dst_ws.join("crates").join(member))?;

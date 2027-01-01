@@ -109,16 +109,12 @@ fn load_trusted_boot_anchor(live_kboot: &str) -> Result<([u8; 32], TrustExpectat
     Ok((pubkey, expectation, boot_ctx))
 }
 
-fn execute_verify_boot(
-    live_kboot: &str,
-    out_boot_id: &mut String,
-    out_seed_sha256: &mut String,
-) -> Result<()> {
-    let (pubkey, expectation, boot_ctx) = load_trusted_boot_anchor(live_kboot)?;
-    *out_boot_id = boot_ctx.boot_id.clone();
-    *out_seed_sha256 = boot_ctx.booted_seed_sha256.clone();
-
-    let expected_gen = format!("/run/loam/generations/{}", boot_ctx.booted_seed_sha256);
+fn verify_current_generation_seed(
+    pubkey: &[u8; 32],
+    expectation: &TrustExpectation,
+    booted_seed_sha256: &str,
+) -> Result<loam_core::seed::SeedManifest> {
+    let expected_gen = format!("/run/loam/generations/{booted_seed_sha256}");
     let current_target = fs::read_link(CURRENT_LINK)
         .context("readlink /run/loam/current")?
         .to_string_lossy()
@@ -131,18 +127,22 @@ fn execute_verify_boot(
         read_confined_root_owned_file_under(Path::new(&expected_gen), Path::new("seed.json"))?;
     let actual_seed_sha = sha256_hex(&seed_bytes);
     ensure!(
-        actual_seed_sha == boot_ctx.booted_seed_sha256,
-        "generation seed.json sha256 '{actual_seed_sha}' != boot-context '{}'",
-        boot_ctx.booted_seed_sha256
+        actual_seed_sha == booted_seed_sha256,
+        "generation seed.json sha256 '{actual_seed_sha}' != boot-context '{booted_seed_sha256}'"
     );
-    let seed = verify_seed(
-        &seed_bytes,
-        &boot_ctx.booted_seed_sha256,
-        &pubkey,
-        &expectation,
-        None,
-    )
-    .map_err(|e| anyhow::anyhow!("booted seed verification failed: {e}"))?;
+    verify_seed(&seed_bytes, booted_seed_sha256, pubkey, expectation, None)
+        .map_err(|e| anyhow::anyhow!("booted seed verification failed: {e}"))
+}
+
+fn execute_verify_boot(
+    live_kboot: &str,
+    out_boot_id: &mut String,
+    out_seed_sha256: &mut String,
+) -> Result<()> {
+    let (pubkey, expectation, boot_ctx) = load_trusted_boot_anchor(live_kboot)?;
+    *out_boot_id = boot_ctx.boot_id.clone();
+    *out_seed_sha256 = boot_ctx.booted_seed_sha256.clone();
+    let seed = verify_current_generation_seed(&pubkey, &expectation, &boot_ctx.booted_seed_sha256)?;
 
     let apps_hex = seed
         .products
@@ -196,8 +196,14 @@ fn execute_verify_boot(
     let allowed_transient = BTreeSet::new();
     scan_systemd_override_dirs(&ScanOptions {
         fs_root: Path::new("/"),
+        boot_selection: boot_ctx.boot_selection,
         boot_critical_masks: &boot_ctx.boot_critical_masks,
         trusted_initrd_probe: boot_ctx.trusted_initrd_probe.as_ref(),
+        watchdog_system_conf_sha256: boot_ctx
+            .watchdog
+            .as_ref()
+            .map(|w| w.system_conf_sha256.as_str()),
+        trial_deadline_dropin_sha256: boot_ctx.trial_deadline_dropin_sha256.as_deref(),
         allowed_transient_units: &allowed_transient,
         require_root_owned: true,
     })?;
@@ -215,6 +221,8 @@ fn execute_verify_boot(
             apps_entries: &seed.products.apps.entries,
             apps_mount_root: Path::new(&apps_mount),
             runtime_apps_prefix: &apps_mount,
+            boot_selection: boot_ctx.boot_selection,
+            expect_trial_deadline_dropin: boot_ctx.trial_deadline_dropin_sha256.is_some(),
             boot_critical_masks: &boot_ctx.boot_critical_masks,
             trusted_initrd_probe: boot_ctx.trusted_initrd_probe.as_ref(),
             recovery_instance_tag: "bootcheck",

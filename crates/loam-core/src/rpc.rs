@@ -160,6 +160,50 @@ pub enum AgentRequest {
         /// Relative paths inside the `/persist` ext4 root -> base64 file bytes.
         files_b64: BTreeMap<String, String>,
     },
+    /// Packs verified `base`-derived per-image CPIO closures (`production`,
+    /// `rescue`, `installer`) plus `vmlinuz` and `zfs-features.json` into the
+    /// mounted `/mnt/out` scratch export directory (`M3_SPEC.md` §5.3).
+    PackBootClosures {
+        base_erofs_verity_digest: String,
+        expected_kernel_release: String,
+        #[serde(default)]
+        include_rescue_9p: bool,
+    },
+    /// Exercises the three build-time per-image closure negatives (`M3_SPEC.md`
+    /// §5.3 & `M3-E1(a)`): missing ELF shared library, missing kernel module
+    /// dependency in `modules.dep`, and missing GRUB platform dir / ZFS
+    /// compatibility profile.
+    CheckClosureNegatives {
+        base_erofs_verity_digest: String,
+        expected_kernel_release: String,
+    },
+    /// Phase A of two-disk disposable KVM install (`M3_SPEC.md` §4.4):
+    /// partitions both serial-matched target disks, formats ESPs, creates
+    /// mirrored `rpool` + core/extra datasets + `@blank`, formats `seed-store`,
+    /// and returns `boot-identity.json`, `disk-layout.json`, and `zfs-features.json`.
+    InstallTwoDiskPrepare {
+        disk_config_json: String,
+        base_erofs_verity_digest: String,
+        expected_kernel_release: String,
+        wipe: bool,
+    },
+    /// Phase C of two-disk disposable KVM install (`M3_SPEC.md` §4.4):
+    /// verifies staged payloads from `/mnt/in/install-payloads/`, ingests the
+    /// signed Seed's 3 products from verified source store into target
+    /// `seed-store` (`require_verity` + `repo.sync()`), seeds `/persist`,
+    /// installs hybrid BIOS+UEFI GRUB onto both ESPs, writes canonical
+    /// `grub.cfg` + 1024-byte `grubenv`, syncs, unmounts, and exports `rpool`.
+    InstallTwoDiskFinalize {
+        boot_identity_json: String,
+        disk_layout_json: String,
+        seed_json_b64: String,
+        seed_sha256: String,
+        rescue_manifest_json_b64: String,
+        vmlinuz_sha256: String,
+        prod_initrd_sha256: String,
+        rescue_initrd_sha256: String,
+        machine_id: String,
+    },
     QuiesceAndShutdown,
 }
 
@@ -213,6 +257,38 @@ pub enum AgentPayload {
     PersistDiskFormatted {
         ext4_zstd_b64: String,
         file_count: usize,
+    },
+    BootClosuresPacked {
+        vmlinuz_sha256: String,
+        production_closure_sha256: String,
+        rescue_closure_sha256: String,
+        installer_closure_sha256: String,
+        zfs_features_json_b64: String,
+        production_modules_count: usize,
+        rescue_modules_count: usize,
+        installer_modules_count: usize,
+        elf_binaries_checked: usize,
+    },
+    ClosureNegativesChecked {
+        missing_elf_lib_rejected: bool,
+        missing_module_dep_rejected: bool,
+        missing_data_asset_rejected: bool,
+        details: Vec<String>,
+    },
+    InstallTwoDiskPrepared {
+        boot_identity_json: String,
+        disk_layout_json: String,
+        zfs_features_json: String,
+    },
+    InstallTwoDiskFinalized {
+        pool_name: String,
+        pool_guid: String,
+        store_backend: String,
+        active_boot_id: String,
+        esp_grub_cfg_sha256: String,
+        esp_count: usize,
+        bios_installed: bool,
+        uefi_installed: bool,
     },
     Quiesced {
         unmounted: bool,
