@@ -17,10 +17,7 @@ use loam_core::app_ref::validate_confined_rel_path;
 use loam_core::jcs::to_jcs_bytes;
 use loam_core::rpc::{AgentFinalizeSummary, LockedPkgSpec, ProductExternalObjectAnchor};
 use loam_core::seed::sha256_hex;
-use loam_core::units_manifest::{
-    STATIC_BOOT_VERIFY_SERVICE_TEXT, STATIC_REVERT_ESCALATE_SERVICE_TEXT,
-    STATIC_REVERT_SERVICE_TEXT,
-};
+use loam_core::units_manifest::STATIC_TRUSTED_BASE_UNIT_TEXTS;
 use loam_core::vendor_units::VendorUnitsBaseline;
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, Timespec, Timestamps, openat, utimensat};
 use rustix::mount::{MountFlags, UnmountFlags, mount, mount_remount, unmount};
@@ -511,10 +508,11 @@ pub(crate) fn assemble_and_finalize_base_usr(
         base_root,
         &mnt_base,
         &sub_mounts,
-        &["loam-switch", "loam-generator"],
+        &["loam-switch", "loam-generator", "loam-boot"],
         &[
             "/mnt/loam-build/target/release/loam-switch",
             "/mnt/loam-build/target/release/loam-generator",
+            "/mnt/loam-build/target/release/loam-boot",
         ],
         cargo_invocations,
     );
@@ -534,12 +532,18 @@ pub(crate) fn assemble_and_finalize_base_usr(
 fn install_trusted_base_binaries_and_units(base_root: &Path, target_dir: &Path) -> Result<()> {
     let switch_src = target_dir.join("release/loam-switch");
     let gen_src = target_dir.join("release/loam-generator");
+    let boot_src = target_dir.join("release/loam-boot");
     ensure!(switch_src.is_file(), "built loam-switch missing");
     ensure!(gen_src.is_file(), "built loam-generator missing");
+    ensure!(boot_src.is_file(), "built loam-boot missing");
 
     let switch_dst = base_root.join("usr/bin/loam-switch");
     fs::copy(&switch_src, &switch_dst).context("installing /usr/bin/loam-switch")?;
     fs::set_permissions(&switch_dst, fs::Permissions::from_mode(0o755))?;
+
+    let boot_dst = base_root.join("usr/bin/loam-boot");
+    fs::copy(&boot_src, &boot_dst).context("installing /usr/bin/loam-boot")?;
+    fs::set_permissions(&boot_dst, fs::Permissions::from_mode(0o755))?;
 
     let gen_dir = base_root.join("usr/lib/systemd/system-generators");
     fs::create_dir_all(&gen_dir)?;
@@ -550,27 +554,35 @@ fn install_trusted_base_binaries_and_units(base_root: &Path, target_dir: &Path) 
     fs::set_permissions(&gen_dst, fs::Permissions::from_mode(0o755))?;
 
     let sys_dir = base_root.join("usr/lib/systemd/system");
-    for (name, body) in [
-        ("loam-revert@.service", STATIC_REVERT_SERVICE_TEXT),
-        (
-            "loam-revert-escalate@.service",
-            STATIC_REVERT_ESCALATE_SERVICE_TEXT,
-        ),
-        ("loam-boot-verify.service", STATIC_BOOT_VERIFY_SERVICE_TEXT),
-    ] {
+    for (name, body) in STATIC_TRUSTED_BASE_UNIT_TEXTS {
         let dst = sys_dir.join(name);
         fs::write(&dst, body.as_bytes()).with_context(|| format!("installing {name}"))?;
         fs::set_permissions(&dst, fs::Permissions::from_mode(0o644))?;
     }
 
-    let req_dir = sys_dir.join("multi-user.target.requires");
-    fs::create_dir_all(&req_dir)?;
-    fs::set_permissions(&req_dir, fs::Permissions::from_mode(0o755))?;
-    symlink(
-        "../loam-boot-verify.service",
-        req_dir.join("loam-boot-verify.service"),
-    )
-    .context("wiring multi-user.target.requires/loam-boot-verify.service")?;
+    for (wants_dir, link_name, target) in [
+        (
+            "multi-user.target.requires",
+            "loam-boot-verify.service",
+            "../loam-boot-verify.service",
+        ),
+        (
+            "multi-user.target.wants",
+            "loam-boot-settle.service",
+            "../loam-boot-settle.service",
+        ),
+        (
+            "sysinit.target.wants",
+            "loam-trial-watchdog.timer",
+            "../loam-trial-watchdog.timer",
+        ),
+    ] {
+        let dir = sys_dir.join(wants_dir);
+        fs::create_dir_all(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+        symlink(target, dir.join(link_name))
+            .with_context(|| format!("wiring {wants_dir}/{link_name} -> {target}"))?;
+    }
     Ok(())
 }
 

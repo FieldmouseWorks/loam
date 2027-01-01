@@ -214,6 +214,12 @@ fn validate_confirm_preconditions(
             "cannot confirm live switch while a trial record is active",
         ));
     }
+    if authorized.active_boot_id != anchor.boot_ctx.boot_id {
+        return Err(SwitchError::rejected(format!(
+            "cannot confirm live switch: booted boot_id '{}' != authorized active_boot_id '{}'",
+            anchor.boot_ctx.boot_id, authorized.active_boot_id
+        )));
+    }
     if authorized.revision != state.authorized_revision {
         return Err(SwitchError::rejected(format!(
             "authorized.json revision drifted ({} != expected {})",

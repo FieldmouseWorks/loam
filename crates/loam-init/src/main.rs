@@ -2,12 +2,21 @@ mod boot_mode;
 mod m2_probes_a;
 mod m2_probes_b;
 mod m2_smoke;
+mod rescue;
 mod spike0;
 mod sys;
 mod tier3;
 mod tier3_sysroot;
+mod watchdog;
+mod zfs_boot;
+mod zfs_disk;
+
+use std::fs;
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+
+const M2_FAULT_CAPABILITY_PATH: &str = "/etc/loam/m2/fault-suite-enabled";
 
 fn main() {
     if std::process::id() != 1 {
@@ -18,18 +27,22 @@ fn main() {
         std::process::exit(1);
     }
 
-    if let Err(err) = run() {
+    let mut reboot_on_fatal = false;
+    if let Err(err) = run(&mut reboot_on_fatal) {
         spike0::emit_report(&spike0::FatalReport {
             ok: false,
             mode: "fatal".to_string(),
             kernel_release: sys::kernel_release(),
             error: format!("{err:#}"),
         });
+        if reboot_on_fatal {
+            sys::reboot_now();
+        }
     }
     sys::power_off();
 }
 
-fn run() -> Result<()> {
+fn run(reboot_on_fatal: &mut bool) -> Result<()> {
     sys::mount_early_filesystems()?;
 
     let cmdline = sys::parse_cmdline()?;
@@ -63,12 +76,25 @@ fn run() -> Result<()> {
         Some("builder-boot") => {
             tier3::run_builder_boot(&cmdline)?;
         }
+        Some("installer-rpc") => {
+            zfs_boot::run_installer_rpc()?;
+        }
+        Some("rescue") => {
+            rescue::run_rescue_boot(&cmdline)?;
+        }
         Some("tier3-boot") => {
             tier3::run_tier3_boot(&cmdline)?;
         }
+        None if cmdline.contains_key("loam.zfs_pool") => {
+            let suite_cap = fs::symlink_metadata(Path::new(M2_FAULT_CAPABILITY_PATH))
+                .is_ok_and(|m| m.file_type().is_file());
+            let poweroff_override =
+                suite_cap && cmdline.get("loam.on_failure").map(String::as_str) == Some("poweroff");
+            *reboot_on_fatal = !poweroff_override;
+            zfs_boot::run_zfs_production_boot(&cmdline)?;
+        }
         None if cmdline.contains_key("loam.boot") || cmdline.contains_key("loam.seed") => {
-            // Production boot command line: `loam.boot=<boot_id>` (or M1 `loam.seed=<sha256>`)
-            // without requiring a test-only `loam.mode=` parameter (S7).
+            // M1/M2 direct-launch production boot command line (`loam.boot=` or `loam.seed=`).
             tier3::run_tier3_boot(&cmdline)?;
         }
         Some("tier3-tamper") => {

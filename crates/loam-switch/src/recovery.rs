@@ -20,8 +20,8 @@ use crate::held::{WaitedJob, capture_pre_activation_running_jobs, wait_for_jobs}
 use crate::reconcile::{ConvergeDirection, run_shared_convergence};
 use crate::stage::{TrustedAnchor, load_trusted_anchor_raw};
 use crate::state::{
-    CURRENT_LINK, ETC_STATE_DIR, EscalationTraceEntry, GC_ROOTS_DIR, GENERATIONS_DIR, TX_DIR,
-    TestFaultConfig, TxPhase, TxState, acquire_switch_lock, append_escalation_trace,
+    CURRENT_LINK, ETC_STATE_DIR, EscalationTraceEntry, GC_ROOTS_DIR, GENERATIONS_DIR, RUN_LOAM_DIR,
+    TX_DIR, TestFaultConfig, TxPhase, TxState, acquire_switch_lock, append_escalation_trace,
     load_test_fault_config, load_tx_state, read_done_marker, read_pid_start_time_ticks,
     remove_gc_root_pin, save_tx_state, validate_tx_id_token, write_done_marker,
 };
@@ -77,7 +77,7 @@ pub(crate) fn has_lingering_terminal_tx_artifacts(tx_id: &str) -> bool {
     if validate_tx_id_token(tx_id).is_err() {
         return false;
     }
-    let gc_pin = Path::new(GC_ROOTS_DIR).join(format!("tx-{tx_id}"));
+    let gc_pin = Path::new(GC_ROOTS_DIR).join(format!("tx-{tx_id}.json"));
     if fs::symlink_metadata(&gc_pin).is_ok() {
         return true;
     }
@@ -110,7 +110,7 @@ pub(crate) fn drain_terminal_tx_outside_locks(tx_id: &str) -> Result<()> {
             let _ = client.stop_unit(u, "replace");
             let _ = client.reset_failed_unit(u);
         }
-        remove_gc_root_pin(Path::new(GC_ROOTS_DIR), tx_id);
+        remove_gc_root_pin(Path::new(RUN_LOAM_DIR), tx_id);
         let _ = fs::remove_dir_all(Path::new(ETC_STATE_DIR).join(format!("tx-{tx_id}")));
         if !has_lingering_terminal_tx_artifacts(tx_id) {
             return Ok(());
@@ -135,7 +135,7 @@ pub(crate) fn stop_tx_timers(client: &mut SystemdClient, tx_id: &str) {
     let _ = client.reset_failed_unit(&format!("loam-revert@{tx_id}.timer"));
     let _ = client.reset_failed_unit(&format!("loam-revert-escalate@{tx_id}.timer"));
     client.set_deadline(prev);
-    remove_gc_root_pin(Path::new(GC_ROOTS_DIR), tx_id);
+    remove_gc_root_pin(Path::new(RUN_LOAM_DIR), tx_id);
 }
 
 /// Drains transient timers, activation unit, GC root pin, and `/etc` tx dir
@@ -148,7 +148,7 @@ pub(crate) fn drain_pre_pub_tx_outside_locks(tx_id: &str) {
         let _ = client.kill_unit(&act_unit, "all", SIGKILL);
         let _ = client.reset_failed_unit(&act_unit);
     }
-    remove_gc_root_pin(Path::new(GC_ROOTS_DIR), tx_id);
+    remove_gc_root_pin(Path::new(RUN_LOAM_DIR), tx_id);
     if validate_tx_id_token(tx_id).is_ok() {
         let _ = fs::remove_dir_all(Path::new(ETC_STATE_DIR).join(format!("tx-{tx_id}")));
     }

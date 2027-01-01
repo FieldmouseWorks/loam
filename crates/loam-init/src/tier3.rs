@@ -170,6 +170,9 @@ pub fn run_builder_boot(cmdline: &BTreeMap<String, String>) -> Result<()> {
     mount("/run", "/mnt/builder/run", "", MountFlags::BIND, None)?;
     sys::mount_9p_ro("loam_cargo", "/mnt/builder/mnt/cargo-home")?;
     sys::mount_9p_ro("loam_in", "/mnt/builder/mnt/in")?;
+    if cmdline.get("loam.has_out_9p").map(String::as_str) == Some("1") {
+        sys::mount_9p_rw("loam_out", "/mnt/builder/mnt/out")?;
+    }
 
     let agent_dst = Path::new("/mnt/builder/run/loam-agent");
     fs::copy("/usr/bin/loam-agent", agent_dst).context("staging /run/loam-agent")?;
@@ -301,7 +304,7 @@ pub fn run_tier3_boot(cmdline: &BTreeMap<String, String>) -> Result<()> {
         return Ok(());
     }
 
-    switch_root_to_systemd(auth.persist_mounted)
+    finish_switch_root(auth.persist_mounted, false, None)
 }
 
 fn resolve_initrd_probe_mode(
@@ -507,6 +510,7 @@ fn verify_manifest_from_vdb(
         retained_slots: Vec::new(),
         min_policy_epoch: auth_policy.map_or(1, |p| p.min_policy_epoch),
         persist_mounted: false,
+        m3_extras: None,
     })
 }
 
@@ -569,6 +573,14 @@ fn mount_three_products(
         )
     })?;
 
+    mount_three_products_from_repo(manifest, repo, detected_insecure)
+}
+
+pub(crate) fn mount_three_products_from_repo(
+    manifest: &SeedManifest,
+    repo: Repository<Sha256HashValue>,
+    detected_insecure: bool,
+) -> std::result::Result<(MountedProducts, Repository<Sha256HashValue>), InitFailure> {
     let base_hex = strip_digest_prefix(
         &manifest.products.base.erofs_verity_digest,
         "fsverity-sha256:",
@@ -699,7 +711,11 @@ fn mount_verified_product(
     Ok(mnt_id_unique)
 }
 
-fn switch_root_to_systemd(persist_mounted: bool) -> Result<()> {
+pub(crate) fn finish_switch_root(
+    persist_mounted: bool,
+    store_already_in_run: bool,
+    watchdog: Option<crate::watchdog::ArmedWatchdog>,
+) -> Result<()> {
     if persist_mounted {
         mount_move(PERSIST_MNT, format!("{SYSROOT}/persist"))
             .context("moving /mnt/persist -> /sysroot/persist")?;
@@ -708,9 +724,12 @@ fn switch_root_to_systemd(persist_mounted: bool) -> Result<()> {
     }
 
     // Keep the underlying ext4-verity composefs store alive across switch_root
-    // BEFORE moving /run -> /sysroot/run (S20).
-    fs::create_dir_all("/run/loam/store")?;
-    mount_move(STORE_MNT, "/run/loam/store").context("moving /mnt/store -> /run/loam/store")?;
+    // BEFORE moving /run -> /sysroot/run (S20). In M3 ZFS boot, both
+    // /run/loam/store-rw and /run/loam/store already live under /run.
+    if !store_already_in_run {
+        fs::create_dir_all("/run/loam/store")?;
+        mount_move(STORE_MNT, "/run/loam/store").context("moving /mnt/store -> /run/loam/store")?;
+    }
 
     for dir in ["dev", "proc", "sys", "run"] {
         let src = format!("/{dir}");
@@ -733,6 +752,12 @@ fn switch_root_to_systemd(persist_mounted: bool) -> Result<()> {
     } else {
         bail!("neither /sbin/init nor /usr/lib/systemd/systemd exists in /sysroot");
     };
+
+    // Final non-magic keepalive ping & clean close right before execve so
+    // `nowayout=1` stays armed while PID 1 opens the watchdog cleanly.
+    if let Some(wdt) = watchdog {
+        wdt.handoff_to_pid1()?;
+    }
 
     let err = Command::new(init_bin).arg("--show-status=false").exec();
     Err(anyhow::Error::new(err).context(format!("exec {init_bin}")))

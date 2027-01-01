@@ -525,10 +525,48 @@ pub fn random_tx_id() -> Result<String> {
     Ok(hex::encode(bytes))
 }
 
+/// Generates a fresh RFC 4122 v4 lowercase UUID (`8-4-4-4-12` hex) from the OS
+/// CSPRNG (`getrandom`).
+pub fn random_uuid() -> Result<String> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("CSPRNG failed: {e}"))?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
+    ))
+}
+
 /// Returns Linux `CLOCK_MONOTONIC` milliseconds (strictly monotonic within one
 /// kernel boot session, immune to wall-clock jumps).
 pub fn monotonic_now_ms() -> Result<u64> {
     Ok(monotonic_now_usec()? / 1_000)
+}
+
+/// Returns Linux `CLOCK_MONOTONIC` nanoseconds.
+pub fn monotonic_now_ns() -> Result<u64> {
+    let ts = clock_gettime(ClockId::Monotonic);
+    let secs = u64::try_from(ts.tv_sec).context("negative CLOCK_MONOTONIC seconds")?;
+    let nsecs = u64::try_from(ts.tv_nsec).context("negative CLOCK_MONOTONIC nanoseconds")?;
+    secs.checked_mul(1_000_000_000)
+        .and_then(|ns| ns.checked_add(nsecs))
+        .context("CLOCK_MONOTONIC nanoseconds overflow")
 }
 
 /// Returns Linux `CLOCK_MONOTONIC` microseconds (matching systemd D-Bus

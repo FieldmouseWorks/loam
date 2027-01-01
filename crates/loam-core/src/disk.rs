@@ -92,6 +92,7 @@ pub struct StoreSpec {
 #[serde(deny_unknown_fields)]
 pub struct WatchdogSpec {
     pub driver: String,
+    pub identity: String,
     pub initrd_timeout_secs: u32,
     pub runtime_timeout_secs: u32,
     pub trial_settle_secs: u32,
@@ -592,6 +593,22 @@ pub fn validate_watchdog(w: &WatchdogSpec) -> Result<()> {
         "unsupported watchdog.driver '{}' (allowed: {ALLOWED_WATCHDOG_DRIVERS:?})",
         w.driver
     );
+    let trimmed_id = w.identity.trim();
+    ensure!(
+        !trimmed_id.is_empty()
+            && trimmed_id == w.identity
+            && w.identity.len() <= 64
+            && w.identity
+                .bytes()
+                .all(|b| (0x20..=0x7e).contains(&b) && b != b'/'),
+        "invalid watchdog.identity '{}' (must be 1..=64 trimmed printable ASCII chars without '/')",
+        w.identity
+    );
+    ensure!(
+        w.identity != w.driver && !ALLOWED_WATCHDOG_DRIVERS.contains(&w.identity.as_str()),
+        "watchdog.identity '{}' must be the exact /sys/class/watchdog/watchdog*/identity string, not a kernel driver name",
+        w.identity
+    );
     ensure!(
         (15..=300).contains(&w.initrd_timeout_secs),
         "watchdog.initrd_timeout_secs {} outside 15..=300",
@@ -839,6 +856,7 @@ mod tests {
             },
             watchdog: WatchdogSpec {
                 driver: "i6300esb".into(),
+                identity: "i6300ESB timer".into(),
                 initrd_timeout_secs: 60,
                 runtime_timeout_secs: 30,
                 trial_settle_secs: 180,
@@ -923,6 +941,19 @@ mod tests {
                 "expected reserved OpenZFS pool name '{reserved}' to be rejected"
             );
         }
+        let mut bad_wdt = valid_disk_config();
+        bad_wdt.watchdog.identity = "i6300esb".into();
+        assert!(
+            bad_wdt.validate().is_err(),
+            "driver-name-only watchdog.identity must be rejected"
+        );
+        bad_wdt.watchdog.identity = "softdog".into();
+        assert!(bad_wdt.validate().is_err());
+        bad_wdt.watchdog.identity = "bad\nidentity".into();
+        assert!(bad_wdt.validate().is_err());
+        bad_wdt.watchdog.identity = " ".into();
+        assert!(bad_wdt.validate().is_err());
+
         assert!(validate_pool_name("logs").is_ok());
         assert!(validate_pool_name("rpool").is_ok());
     }
@@ -949,6 +980,7 @@ mod tests {
             raid_part_num: None,
             watchdog: WatchdogSpec {
                 driver: "i6300esb".into(),
+                identity: "i6300ESB timer".into(),
                 initrd_timeout_secs: 60,
                 runtime_timeout_secs: 30,
                 trial_settle_secs: 30,

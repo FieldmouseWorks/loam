@@ -9,7 +9,10 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use loam_core::durable::read_confined_file_checked;
-use loam_core::manifests::{TrustedInitrdProbe, is_reserved_recovery_name};
+use loam_core::manifests::{
+    BootSelection, TRIAL_DEADLINE_DROPIN_DIR, TRIAL_DEADLINE_DROPIN_FILENAME, TrustedInitrdProbe,
+    WATCHDOG_SYSTEM_CONF_FILENAME, is_reserved_recovery_name,
+};
 use loam_core::seed::sha256_hex;
 use loam_core::systemd::validate_systemd_unit_name;
 use loam_core::units_manifest::{
@@ -40,8 +43,11 @@ const FORBIDDEN_SYSTEMD_FILES: &[&str] = &["etc/systemd/system.conf", "etc/syste
 
 pub struct ScanOptions<'a> {
     pub fs_root: &'a Path,
+    pub boot_selection: BootSelection,
     pub boot_critical_masks: &'a [String],
     pub trusted_initrd_probe: Option<&'a TrustedInitrdProbe>,
+    pub watchdog_system_conf_sha256: Option<&'a str>,
+    pub trial_deadline_dropin_sha256: Option<&'a str>,
     pub allowed_transient_units: &'a BTreeSet<String>,
     pub require_root_owned: bool,
 }
@@ -69,7 +75,37 @@ pub fn scan_systemd_override_dirs(opts: &ScanOptions<'_>) -> Result<()> {
     }
 
     scan_transient_dir(opts)?;
+    scan_run_system_conf_d(opts)?;
     scan_run_systemd_system(opts)?;
+    Ok(())
+}
+
+fn scan_run_system_conf_d(opts: &ScanOptions<'_>) -> Result<()> {
+    let rel = "run/systemd/system.conf.d";
+    let Some(expected_sha) = opts.watchdog_system_conf_sha256 else {
+        return ensure_absent_or_empty_dir(opts.fs_root, rel);
+    };
+    let full = opts.fs_root.join(rel);
+    let meta = fs::symlink_metadata(&full)
+        .with_context(|| format!("lstat '/{rel}' (expected {WATCHDOG_SYSTEM_CONF_FILENAME})"))?;
+    ensure!(
+        !meta.file_type().is_symlink() && meta.file_type().is_dir(),
+        "'/{rel}' must be a real directory"
+    );
+    let walked = walk_tree_strict(&full, rel, opts.require_root_owned)?;
+    ensure!(
+        walked.dirs.is_empty() && walked.symlinks.is_empty(),
+        "unexpected subdir or symlink inside '/{rel}'"
+    );
+    ensure!(
+        walked.files.len() == 1
+            && walked
+                .files
+                .get(WATCHDOG_SYSTEM_CONF_FILENAME)
+                .is_some_and(|sha| sha == expected_sha),
+        "'/{rel}' must contain only '{WATCHDOG_SYSTEM_CONF_FILENAME}' matching expected sha256 {expected_sha}, got {:?}",
+        walked.files
+    );
     Ok(())
 }
 
@@ -378,12 +414,6 @@ fn scan_run_systemd_system(opts: &ScanOptions<'_>) -> Result<()> {
     );
 
     let walked = walk_tree_strict(&full, rel, opts.require_root_owned)?;
-    for d in &walked.dirs {
-        ensure!(
-            !d.ends_with(".d") && !d.split('/').any(|seg| seg.ends_with(".d")),
-            "forbidden drop-in directory '/{rel}/{d}'"
-        );
-    }
 
     let mut allowed_symlinks: BTreeMap<String, String> = BTreeMap::new();
     for mask in opts.boot_critical_masks {
@@ -391,6 +421,25 @@ fn scan_run_systemd_system(opts: &ScanOptions<'_>) -> Result<()> {
     }
     let mut allowed_files: BTreeMap<String, String> = BTreeMap::new();
     let mut allowed_dirs: BTreeSet<String> = BTreeSet::new();
+
+    if opts.boot_selection == BootSelection::PendingTrial
+        && let Some(dropin_sha) = opts.trial_deadline_dropin_sha256
+    {
+        allowed_dirs.insert(TRIAL_DEADLINE_DROPIN_DIR.to_string());
+        allowed_files.insert(
+            format!("{TRIAL_DEADLINE_DROPIN_DIR}/{TRIAL_DEADLINE_DROPIN_FILENAME}"),
+            dropin_sha.to_string(),
+        );
+    }
+
+    for d in &walked.dirs {
+        if !allowed_dirs.contains(d) {
+            ensure!(
+                !d.ends_with(".d") && !d.split('/').any(|seg| seg.ends_with(".d")),
+                "forbidden drop-in directory '/{rel}/{d}'"
+            );
+        }
+    }
 
     if let Some(probe) = opts.trusted_initrd_probe {
         validate_systemd_unit_name(&probe.unit_name)
@@ -580,12 +629,57 @@ mod tests {
         fs::create_dir_all(r_ok.join("etc/systemd/system")).unwrap();
         let opts = ScanOptions {
             fs_root: r_ok,
+            boot_selection: BootSelection::Confirmed,
             boot_critical_masks: &masks,
             trusted_initrd_probe: None,
+            watchdog_system_conf_sha256: None,
+            trial_deadline_dropin_sha256: None,
             allowed_transient_units: &empty_tx,
             require_root_owned: false,
         };
         scan_systemd_override_dirs(&opts).expect("clean layout should pass");
+
+        // M3 watchdog conf in /run/systemd/system.conf.d must match boot-context sha256.
+        let wdt_text = loam_core::manifests::render_watchdog_system_conf("/dev/watchdog1", 30);
+        let wdt_sha = sha256_hex(wdt_text.as_bytes());
+        fs::create_dir_all(r_ok.join("run/systemd/system.conf.d")).unwrap();
+        fs::write(
+            r_ok.join("run/systemd/system.conf.d/10-loam-watchdog.conf"),
+            wdt_text.as_bytes(),
+        )
+        .unwrap();
+        assert!(
+            scan_systemd_override_dirs(&opts).is_err(),
+            "unexpected watchdog conf must fail when boot_ctx.watchdog is None"
+        );
+        let opts_wdt = ScanOptions {
+            watchdog_system_conf_sha256: Some(&wdt_sha),
+            ..opts
+        };
+        scan_systemd_override_dirs(&opts_wdt).expect("matching watchdog conf must pass");
+
+        // M3 trial deadline drop-in allowed ONLY on PendingTrial with exact sha256.
+        let dl_text = loam_core::manifests::render_trial_deadline_dropin(30);
+        let dl_sha = sha256_hex(dl_text.as_bytes());
+        fs::create_dir_all(r_ok.join("run/systemd/system/loam-trial-watchdog.timer.d")).unwrap();
+        fs::write(
+            r_ok.join("run/systemd/system/loam-trial-watchdog.timer.d/10-deadline.conf"),
+            dl_text.as_bytes(),
+        )
+        .unwrap();
+        assert!(
+            scan_systemd_override_dirs(&opts_wdt).is_err(),
+            "trial deadline drop-in must be rejected on Confirmed boot"
+        );
+        let opts_trial = ScanOptions {
+            boot_selection: BootSelection::PendingTrial,
+            trial_deadline_dropin_sha256: Some(&dl_sha),
+            ..opts_wdt
+        };
+        scan_systemd_override_dirs(&opts_trial)
+            .expect("matching trial deadline drop-in must pass on PendingTrial");
+        fs::remove_dir_all(r_ok.join("run/systemd/system/loam-trial-watchdog.timer.d")).unwrap();
+        fs::remove_dir_all(r_ok.join("run/systemd/system.conf.d")).unwrap();
 
         // Rogue /etc/systemd/system unit rejected.
         fs::write(r_ok.join("etc/systemd/system/m1-probe.service"), b"rogue").unwrap();

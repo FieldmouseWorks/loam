@@ -62,6 +62,7 @@ pub struct WarmProductSession {
     pending_store_tmp: Option<PathBuf>,
     pub staged_workspace: PathBuf,
     pub loam_init: PathBuf,
+    pub loam_agent: PathBuf,
     pub loam_agent_sha256: String,
     pub keyring_filename: String,
     staged_snapshot_date: String,
@@ -80,6 +81,35 @@ impl WarmProductSession {
         run_dir: &Path,
         store_disk: PathBuf,
         cache_index_path: Option<PathBuf>,
+        lock: &SeedLock,
+        verified: &VerifiedSeedCache,
+        vendor_baseline: &VendorUnitsBaseline,
+        pk: &[u8; 32],
+        host_counters: &mut HostCounters,
+    ) -> Result<Self> {
+        Self::start_with_out_dir(
+            scratch_dir,
+            tmpdir,
+            run_dir,
+            store_disk,
+            cache_index_path,
+            None,
+            lock,
+            verified,
+            vendor_baseline,
+            pk,
+            host_counters,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_out_dir(
+        scratch_dir: &Path,
+        tmpdir: &Path,
+        run_dir: &Path,
+        store_disk: PathBuf,
+        cache_index_path: Option<PathBuf>,
+        out_dir: Option<&Path>,
         lock: &SeedLock,
         verified: &VerifiedSeedCache,
         vendor_baseline: &VendorUnitsBaseline,
@@ -135,12 +165,13 @@ impl WarmProductSession {
 
         let boot_start = Instant::now();
         let appliance = {
-            let mut appliance = WarmAppliance::start(
+            let mut appliance = WarmAppliance::start_with_out_dir(
                 &builder_assets,
                 &overlay,
                 &active_store_disk,
                 &verified.cargo_home,
                 &in_dir,
+                out_dir,
                 run_dir,
                 tmpdir,
             )?;
@@ -173,6 +204,7 @@ impl WarmProductSession {
             pending_store_tmp,
             staged_workspace,
             loam_init,
+            loam_agent,
             loam_agent_sha256,
             keyring_filename,
             staged_snapshot_date: lock.arch_archive.snapshot_date.clone(),

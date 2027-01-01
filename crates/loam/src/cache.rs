@@ -7,10 +7,7 @@ use anyhow::{Context, Result, ensure};
 use loam_core::jcs::to_jcs_bytes;
 use loam_core::rpc::AgentFinalizeSummary;
 use loam_core::seed::{sha256_hex, sign_domain_payload, verify_domain_payload};
-use loam_core::units_manifest::{
-    STATIC_BOOT_VERIFY_SERVICE_TEXT, STATIC_REVERT_ESCALATE_SERVICE_TEXT,
-    STATIC_REVERT_SERVICE_TEXT,
-};
+use loam_core::units_manifest::STATIC_TRUSTED_BASE_UNIT_TEXTS;
 use loam_core::vendor_units::VendorUnitsBaseline;
 use serde::{Deserialize, Serialize};
 
@@ -219,13 +216,18 @@ pub fn compute_base_inputs_fingerprint(
         "crates/loam-generator",
         &filter_overrides("crates/loam-generator/"),
     )?;
+    let loam_boot_tree_sha256 = hash_app_source_tree(
+        workspace_dir,
+        "crates/loam-boot",
+        &filter_overrides("crates/loam-boot/"),
+    )?;
 
     let baseline_sha256 = sha256_hex(&to_jcs_bytes(vendor_baseline)?);
-    let static_units_sha256 = sha256_hex(&to_jcs_bytes(&serde_json::json!({
-        "loam-revert@.service": sha256_hex(STATIC_REVERT_SERVICE_TEXT.as_bytes()),
-        "loam-revert-escalate@.service": sha256_hex(STATIC_REVERT_ESCALATE_SERVICE_TEXT.as_bytes()),
-        "loam-boot-verify.service": sha256_hex(STATIC_BOOT_VERIFY_SERVICE_TEXT.as_bytes()),
-    }))?);
+    let static_units_map: BTreeMap<&str, String> = STATIC_TRUSTED_BASE_UNIT_TEXTS
+        .iter()
+        .map(|(name, body)| (*name, sha256_hex(body.as_bytes())))
+        .collect();
+    let static_units_sha256 = sha256_hex(&to_jcs_bytes(&static_units_map)?);
 
     let payload = serde_json::json!({
         "schema": 3,
@@ -256,6 +258,7 @@ pub fn compute_base_inputs_fingerprint(
         "loam_core_tree_sha256": loam_core_tree_sha256,
         "loam_switch_tree_sha256": loam_switch_tree_sha256,
         "loam_generator_tree_sha256": loam_generator_tree_sha256,
+        "loam_boot_tree_sha256": loam_boot_tree_sha256,
         "static_trusted_units_sha256": static_units_sha256,
         "normalized_base_cargo_flags": [
             "CARGO_PROFILE=release",
@@ -567,11 +570,13 @@ mod tests {
         assert_eq!(base_a, base_a_again);
         assert_ne!(base_a, base_agent_b);
 
-        // Editing loam-switch, loam-generator, or loam-core MUST invalidate base cache key (M2_SPEC §4.1).
+        // Editing loam-switch, loam-generator, loam-boot, or loam-core MUST invalidate base cache key (M2_SPEC §4.1, M3_SPEC §3.2).
         for base_src in [
             "crates/loam-switch/src/main.rs",
             "crates/loam-generator/src/main.rs",
+            "crates/loam-boot/src/main.rs",
             "crates/loam-core/src/lib.rs",
+            "crates/loam-core/src/units_manifest.rs",
         ] {
             let mut ov = BTreeMap::new();
             ov.insert(base_src.to_string(), b"// modified base source\n".to_vec());

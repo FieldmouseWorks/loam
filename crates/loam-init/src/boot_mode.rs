@@ -18,7 +18,7 @@ use loam_core::boot_auth::{
 use loam_core::durable::{
     BoundedFlock, kernel_boot_id, read_confined_root_owned_file_under, write_atomic_durable_under,
 };
-use loam_core::manifests::{BootMode, BootSelection};
+use loam_core::manifests::{ActiveWatchdogContext, BootMode, BootSelection};
 use loam_core::seed::{
     AuthPolicy, SeedManifest, TrustExpectation, strip_digest_prefix, verify_seed,
 };
@@ -36,6 +36,17 @@ pub(crate) const PERSIST_DEV: &str = "/dev/vdb";
 pub(crate) const PERSIST_MNT: &str = "/mnt/persist";
 const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
+pub(crate) struct M3BootExtras {
+    pub store_rw_repo_path: String,
+    pub boot_identity_bytes: Vec<u8>,
+    pub trial_consumed_mono_ns: Option<u64>,
+    pub trial_deadline_mono_ns: Option<u64>,
+    pub watchdog: ActiveWatchdogContext,
+    pub watchdog_conf_text: String,
+    pub trial_deadline_dropin_text: Option<String>,
+    pub trial_deadline_dropin_sha256: Option<String>,
+}
+
 pub(crate) struct ResolvedBootAuth {
     pub mode: BootMode,
     pub selection: BootSelection,
@@ -49,6 +60,7 @@ pub(crate) struct ResolvedBootAuth {
     pub retained_slots: Vec<RetainedDeploymentSlot>,
     pub min_policy_epoch: u64,
     pub persist_mounted: bool,
+    pub m3_extras: Option<M3BootExtras>,
 }
 
 /// Resolves and authenticates `loam.boot=<boot_id>` from writable `/dev/vdb`
@@ -66,7 +78,24 @@ pub(crate) fn verify_boot_from_persist(
         .and_then(|()| sys::mount_ext4(PERSIST_DEV, PERSIST_MNT, false))
         .map_err(|e| InitFailure::simple("mount_persist", "mount_error", None, format!("{e:#}")))?;
 
-    let persist_root = Path::new(PERSIST_MNT);
+    verify_boot_from_mounted_persist(
+        Path::new(PERSIST_MNT),
+        loam_boot,
+        fallback,
+        pubkey,
+        expectation,
+    )
+}
+
+/// Resolves and authenticates `loam.boot=<boot_id>` from an already-mounted
+/// `/persist` root (shared by M2 ext4 `/dev/vdb` and M3 ZFS `rpool/safe/persist`).
+pub(crate) fn verify_boot_from_mounted_persist(
+    persist_root: &Path,
+    loam_boot: &str,
+    fallback: Option<&str>,
+    pubkey: [u8; 32],
+    expectation: TrustExpectation,
+) -> std::result::Result<ResolvedBootAuth, InitFailure> {
     let (resolution, retained_slots, min_policy_epoch) =
         load_and_resolve_authorized(persist_root, loam_boot, fallback, &expectation)?;
 
@@ -121,6 +150,7 @@ pub(crate) fn verify_boot_from_persist(
         retained_slots,
         min_policy_epoch,
         persist_mounted: true,
+        m3_extras: None,
     })
 }
 

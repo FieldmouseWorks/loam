@@ -1,0 +1,59 @@
+schema = 1
+host = "m1-lab"
+target = "x86_64-linux-gnu"
+host_id = "654b177f"
+
+[[disk]]
+role = "primary"
+serial = "loam-disk-a"
+esp_mount = "/boot"
+esp_label = "LOAM-ESP-A"
+bios_boot_mib = 1
+esp_mib = 512
+
+[[disk]]
+role = "fallback"
+serial = "loam-disk-b"
+esp_mount = "/boot-fallback"
+esp_label = "LOAM-ESP-B"
+bios_boot_mib = 1
+esp_mib = 512
+
+[pool]
+name = "rpool"
+mode = "mirror"
+ashift = 12
+autotrim = true
+compatibility = "openzfs-2.2-linux"
+arc_max_bytes = 268435456
+compression = "zstd"
+acltype = "posixacl"
+xattr = "sa"
+dnodesize = "auto"
+atime = "off"
+
+[store]
+backend = "zvol"
+size_mib = 4096
+volblocksize = "16K"
+
+[watchdog]
+driver = "i6300esb"
+identity = "i6300ESB timer"
+initrd_timeout_secs = 60
+runtime_timeout_secs = 30
+trial_settle_secs = 30
+
+[datasets]
+reserved_bytes = 21474836480
+min_pool_bytes_for_reserve = 214748364800
+
+[[datasets.extra]]
+name = "local/scratch"
+mountpoint = "/data/scratch"
+auto_snapshot = false
+
+[[datasets.extra]]
+name = "local/cache"
+mountpoint = "/data/cache"
+auto_snapshot = false

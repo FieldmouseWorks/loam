@@ -7,14 +7,14 @@ use std::fs;
 use std::os::fd::AsFd;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::Result;
 use composefs::fsverity::{FsVerityHashValue, Sha256HashValue};
 use composefs::mount::{MountOptions, mount_at};
 use composefs::repository::{IntegrityPolicy, Repository, VerityState};
 use loam_core::boot_auth::{AuthorizedDeployments, RetainedDeploymentSlot, SEEDS_REL_DIR};
+use loam_core::boot_trial::{acquire_store_lock, read_verified_boot_settled};
 use loam_core::durable::{
     BoundedFlock, kernel_boot_id, open_confined_dir_under, random_tx_id,
     read_confined_root_owned_file_under, statx_mnt_id_unique, write_atomic_durable_under,
@@ -29,22 +29,19 @@ use loam_core::seed::{
     SeedManifest, TrustExpectation, sha256_hex, strip_digest_prefix, verify_seed,
 };
 use loam_core::state_contract::{StateContractSpec, authenticate_state_contracts};
-use loam_core::units_manifest::{
-    UnitsManifest, check_never_restart_live_propagation, render_resolved_units,
-};
+use loam_core::units_manifest::UnitsManifest;
 use loam_core::vendor_units::{VENDOR_UNITS_INDEX_USR_REL, VendorUnitsIndex};
 use rustix::fs::{CWD, RenameFlags, fsync, renameat_with};
 use rustix::io::Errno;
 
-use crate::dir_scan::{GeneratorVerifyExpected, verify_private_generator_dirs_stage_a};
 use crate::error::{SwitchError, SwitchResult};
 use crate::state::{
     BOOT_VERIFY_RESULT_FILE, GENERATIONS_DIR, MOUNTS_REGISTRY_FILE, RUN_LOAM_DIR, STAGE_LOCK_FILE,
-    TRUST_DIR, TX_DIR,
+    TRUST_DIR,
 };
+use crate::verify_recovery::run_stage_a_preflight;
 
 const STAGE_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
-const LOAM_GENERATOR_BIN: &str = "/usr/lib/systemd/system-generators/loam-generator";
 
 #[derive(Debug, Clone)]
 pub struct StagedRetainedSlot {
@@ -117,10 +114,12 @@ pub fn load_trusted_anchor_raw() -> SwitchResult<TrustedAnchor> {
     })
 }
 
-/// Enforces `M2_SPEC.md` §6.3 step 1 & `R3-15` boot gate before admitting a
-/// live switch or confirmation: `boot_mode == Boot`, `boot_selection ==
-/// Confirmed`, and `/run/loam/boot-verify-result.json` passed for this exact
-/// `(kernel_boot_id, boot_id, booted_seed_sha256)`.
+/// Enforces `M2_SPEC.md` §6.3 step 1 & `M3_SPEC.md` §6.3 live admission gate:
+/// `boot_mode == Boot`, either `boot_selection == Confirmed` OR
+/// (`boot_selection == PendingTrial` AND verified root-owned
+/// `/run/loam/boot-settled.json` matching `(live_kboot, boot_id,
+/// booted_seed_sha256, consumed_trial_id)`), and
+/// `/run/loam/boot-verify-result.json` passed for this exact boot.
 pub fn verify_confirmed_boot_gate(anchor: &TrustedAnchor) -> SwitchResult<()> {
     if anchor.boot_ctx.boot_mode != BootMode::Boot {
         return Err(SwitchError::rejected(format!(
@@ -128,11 +127,35 @@ pub fn verify_confirmed_boot_gate(anchor: &TrustedAnchor) -> SwitchResult<()> {
             anchor.boot_ctx.boot_mode
         )));
     }
-    if anchor.boot_ctx.boot_selection != BootSelection::Confirmed {
-        return Err(SwitchError::rejected(format!(
-            "live switch refused on non-confirmed boot selection {:?}",
-            anchor.boot_ctx.boot_selection
-        )));
+    match anchor.boot_ctx.boot_selection {
+        BootSelection::Confirmed => {}
+        BootSelection::PendingTrial => {
+            let consumed_tid = anchor
+                .boot_ctx
+                .consumed_trial_id
+                .as_deref()
+                .ok_or_else(|| {
+                    SwitchError::rejected("PendingTrial boot-context missing consumed_trial_id")
+                })?;
+            read_verified_boot_settled(
+                Path::new(RUN_LOAM_DIR),
+                &anchor.live_kboot,
+                &anchor.boot_ctx.boot_id,
+                &anchor.boot_ctx.booted_seed_sha256,
+                consumed_tid,
+            )
+            .map_err(|e| {
+                SwitchError::rejected(format!(
+                    "live switch refused on unsettled PendingTrial boot: {e:#}"
+                ))
+            })?;
+        }
+        other => {
+            return Err(SwitchError::rejected(format!(
+                "live switch refused on non-confirmed boot selection {:?}",
+                other
+            )));
+        }
     }
     let bv_bytes = read_confined_root_owned_file_under(
         Path::new(RUN_LOAM_DIR),
@@ -261,7 +284,10 @@ fn mount_and_publish_under_stage_lock(
     cand_seed: SeedManifest,
     vendor_index: VendorUnitsIndex,
 ) -> SwitchResult<(StagedCandidate, PathBuf)> {
-    // Acquire stage.lock strictly OUTSIDE switch.lock and authorized.lock!
+    // Acquire store.lock -> stage.lock strictly OUTSIDE switch.lock and
+    // authorized.lock per M3_SPEC.md §7.2 5-level global lock order!
+    let _store_lock = acquire_store_lock(STAGE_LOCK_TIMEOUT)
+        .map_err(|e| SwitchError::operational(format!("acquiring store.lock: {e:#}")))?;
     let _stage_lock = BoundedFlock::acquire_under(
         Path::new(RUN_LOAM_DIR),
         Path::new(STAGE_LOCK_FILE),
@@ -878,103 +904,11 @@ fn verify_existing_generation_dir(
     Ok(())
 }
 
-/// Stage A private candidate preflight (`M2_SPEC.md` §5.2): validates candidate
-/// `units-manifest.json`, `etc-manifest.json`, and `AppRef` resolution against
-/// the mounted verified `apps` root, invokes the real `loam-generator` binary
-/// with `LOAM_GEN_TARGET=<cand_gen_dir>` into a private `0700` temp directory
-/// triple `(normal, early, late)`, and verifies the exact rendered output and
-/// `.loam-generator-complete.json` via `verify_private_generator_dirs_stage_a`.
-#[allow(clippy::too_many_arguments)]
-fn run_stage_a_preflight(
-    tx_id: &str,
-    cand_gen_dir: &Path,
-    cand_seed_sha256: &str,
-    cand_units: &UnitsManifest,
-    cand_etc: &EtcManifest,
-    cand_seed: &SeedManifest,
-    cand_apps_mount: &Path,
-    vendor_index: &VendorUnitsIndex,
-) -> SwitchResult<()> {
-    cand_etc
-        .validate()
-        .map_err(|e| SwitchError::rejected(format!("Stage A etc-manifest invalid: {e:#}")))?;
-    // R2-10: Preserve typed continuity violation exit code (6 = TRIAL_BOOT_REQUIRED)
-    // before render_resolved_units folds validation into a generic rejection (8).
-    preflight_check_continuity_propagation(cand_units, vendor_index)?;
-    let apps_prefix = cand_apps_mount.to_string_lossy();
-    let expected_tree = render_resolved_units(
-        cand_units,
-        &cand_seed.products.apps.entries,
-        cand_apps_mount,
-        &apps_prefix,
-        vendor_index,
-    )
-    .map_err(|e| SwitchError::rejected(format!("Stage A units preflight failed: {e:#}")))?;
-
-    let _ = open_confined_dir_under(Path::new(RUN_LOAM_DIR), Path::new("tx"), true, 0o700)
-        .map_err(|e| SwitchError::operational(format!("creating {TX_DIR}: {e:#}")))?;
-    let stage_dir = Path::new(TX_DIR).join(format!(".stage-a-{tx_id}"));
-    let _ = fs::remove_dir_all(&stage_dir);
-    let preflight_res: Result<()> = (|| {
-        fs::create_dir(&stage_dir)?;
-        fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700))?;
-        let normal = stage_dir.join("normal");
-        let early = stage_dir.join("early");
-        let late = stage_dir.join("late");
-        for d in [&normal, &early, &late] {
-            fs::create_dir(d)?;
-            fs::set_permissions(d, fs::Permissions::from_mode(0o700))?;
-        }
-        let out = Command::new(LOAM_GENERATOR_BIN)
-            .arg(&normal)
-            .arg(&early)
-            .arg(&late)
-            .env_clear()
-            .env("LOAM_GEN_TARGET", cand_gen_dir)
-            .output()
-            .with_context(|| format!("spawning Stage A '{LOAM_GENERATOR_BIN}'"))?;
-        ensure!(
-            out.status.success(),
-            "Stage A loam-generator exited {}: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-        verify_private_generator_dirs_stage_a(
-            &normal,
-            &early,
-            &late,
-            &GeneratorVerifyExpected {
-                seed_sha256: cand_seed_sha256,
-                config_verity_digest: &cand_seed.products.config.erofs_verity_digest,
-                apps_verity_digest: &cand_seed.products.apps.erofs_verity_digest,
-                tree: &expected_tree,
-                require_root_owned: true,
-            },
-        )?;
-        Ok(())
-    })();
-    let _ = fs::remove_dir_all(&stage_dir);
-    preflight_res.map_err(|e| SwitchError::rejected(format!("Stage A preflight failed: {e:#}")))
-}
-
-pub(crate) fn preflight_check_continuity_propagation(
-    cand_units: &UnitsManifest,
-    vendor_index: &VendorUnitsIndex,
-) -> SwitchResult<()> {
-    let violations = check_never_restart_live_propagation(&cand_units.units, vendor_index);
-    if !violations.is_empty() {
-        return Err(SwitchError::trial_boot_required(format!(
-            "Stage A never-restart-live propagation violation: {}",
-            violations.join("; ")
-        )));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::error::SwitchExit;
+    use crate::verify_recovery::preflight_check_continuity_propagation;
 
     #[test]
     fn mountinfo_checker_accepts_verified_ro_overlay_and_rejects_stacked_rw_or_missing_verity() {
