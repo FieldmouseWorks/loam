@@ -31,6 +31,33 @@ allowed_vendor_edges = [
 
 [generator_allowlist.late]
 
+# Reviewed vendor systemd generators in `/usr/lib/systemd/system-generators/` (`I3`, `M3_SPEC.md` §3.2).
+[system_generators]
+"systemd-bless-boot-generator" = "f9586b78eac2bc73e0fcbbe5afd60085de84939e3cc7b37920ba9c7b578408bc"
+"systemd-clonesetup-generator" = "2673c34ca5dbde2740bbcabc7a9b679b42ac1b467bbd9797e3b866f77f5b5a1e"
+"systemd-cryptsetup-generator" = "3dcb192e67664b5417d2667e9a0d93998877c9bf66025c225860cdc20cee8d9e"
+"systemd-debug-generator" = "faeb69bcc282b665f72350fcaa36d1cc4c375aa60dc8267ec03459092e9efd8a"
+"systemd-factory-reset-generator" = "53e358ab7705c2872800c72d445e432f881e9a51737a9349020b396da191d585"
+"systemd-fstab-generator" = "58c7cf0e057bc736ba9cecdaaab62a130119f2556126575ed0ddf5bc32521128"
+"systemd-getty-generator" = "c3511ded0ae698330bd38700b065033ae450689558284ecb959695f33006eefe"
+"systemd-gpt-auto-generator" = "0b6f284ecf44c005bf5326d37b4d1a72c8f788600ca2536bbd23c41f548782e9"
+"systemd-hibernate-resume-generator" = "d8da614217493593ea3338499e7604fa9b56bde0decf98b5ec38b3f5bbf72a85"
+"systemd-imds-generator" = "dfcb2d0c02619c68d9156a0005791b1b53fbfc203ac5a2203e97af0a33c18f34"
+"systemd-import-generator" = "c9f0b584679c1bcc01cb34209792fe4517ee3b9321c86cf964ceec0c5e0a91ab"
+"systemd-integritysetup-generator" = "10d69f138a9dce3e9f29df7110ebc042a1d4ef7f6c30c64a5fa6aa758d01130f"
+"systemd-run-generator" = "02ea9b8f698edbfbefd777c612ae157d5cbdfd3372568088ef642e225ead859f"
+"systemd-system-update-generator" = "c491164e400d51d01db50726582609699dd39cda1af99762b0e9f21876d82098"
+"systemd-tpm2-generator" = "6011a99b2b42442924fb36076857d1a1eba67807586cb60458d20242f7acb0fe"
+"systemd-veritysetup-generator" = "a6e4026e8bae40b83b5fe4942aa3486e1751bcebaf20e91452da1019215a3f34"
+
+# Reviewed vendor drop-ins in `/usr/lib/systemd/system.conf.d/` (`I3`, `M3_SPEC.md` §3.2).
+[system_conf_d]
+
+# Reviewed vendor presets in `/usr/lib/systemd/system-preset/` (`I3`, `S7`):
+# Arch `90-systemd.preset`, `99-default.preset`, and OpenZFS `50-zfs.preset`
+# are stripped during finalization so zero vendor enablement presets remain.
+[system_preset]
+
 [files]
 "archlinux-keyring-wkd-sync.service" = "399890c9ad32dfa65e4b4c18c6dc3e46240403b86a8255e3a1ed5ccd07f96109"
 "archlinux-keyring-wkd-sync.timer" = "b8840122040d6e12e780b5b625eb83b3f7cd2448a0296edaa40c3149c9aa4aab"
@@ -121,6 +148,17 @@ allowed_vendor_edges = [
 "local-fs.target" = "e5d89211320e68ef825ead92050da8a9ca6c60f04594308878f5b57f3634a175"
 "machine.slice" = "0fe5e4c04a07de5e4421f00e35057f00cc17a0d39da004693f565f31c5c156b4"
 "machines.target" = "58d6a184c8cec754f2e3e1081cc1c1dfcd491441709add07a4427eb652b2c0e7"
+"mdadm-grow-continue@.service" = "e34a8bfd029eb8cc1b08c0f4dcb6de706eea55a0dea92ec08bbec9b58e995f98"
+"mdadm-last-resort@.service" = "cf341b7287bedc3310e406b1bd83904866986e433e85a7a9fde09c2a02763a4b"
+"mdadm-last-resort@.timer" = "d789d3d1867df89d312d17cfff73b0cc4b47379486bb0ea4f059708dd2012078"
+"mdcheck_continue.service" = "8029b4d40d17c1f198290c6b784cc85bd2f4e9d25dd6a25f6aa1d0a5cf0e78b4"
+"mdcheck_continue.timer" = "6dab8e58cf28cfac41a044781b33748fc35f699721010db2ec49b128434de8e8"
+"mdcheck_start.service" = "beb7429a50d2e4c3188161824d56a4009c6e6b6c9906248e5775dba84e778304"
+"mdcheck_start.timer" = "0ec54bc97002c85ec1c6e48d91774817012aa7b8a3f87704c60ccc41bfe13219"
+"mdmon@.service" = "93a6ca552c388eb5c3a33171f19183883d26d2269fb4a9e4e9d91df8b4b3b791"
+"mdmonitor-oneshot.service" = "e7556af33143e253e6b5a6a95cfcd1ba3dc1ce876e3bdb923c5cd9bb55b06ad6"
+"mdmonitor-oneshot.timer" = "87befe5e61b716be922ebd2be3bd05fc24f512082a00e38f7742cc2b7d52957b"
+"mdmonitor.service" = "5aea4cf927101a512e9405621d7d2b8c66611635682da69489640153f0b077ce"
 "mkinitcpio-generate-shutdown-ramfs.service" = "949ae7a65ed5d1f3a42f99746e3800470338b7e56d2a005c0f1b62705e2fd7fa"
 "modprobe@.service" = "ac9abd099882e3c01d48786c143b2381c08a690da13984bbfa37ac1c84c8e91b"
 "multi-user.target" = "e73d44a251ac878da0ca66ec437e3890345fec9684ff1374c57e012b95266b7f"
@@ -161,6 +199,9 @@ allowed_vendor_edges = [
 "soft-reboot.target" = "9286ad04f3ee2d702b3c7259196a235ba402e1e557ca2cb72bf0e773d8c1be98"
 "sound.target" = "52c92b8cc874b85fc6fca72947ef210f9d02d46368ecfc1f98700f59ad529468"
 "ssh-access.target" = "bdc935e5e734c0acfa0949dc09acf8b5f61ff3fd1a15e4e97997c2fa781eb795"
+"sshd.service" = "25aea12c4c7fcc3636cae75b3b3cdb1c1bf513659b1e62b8ed67e02afeefc1b4"
+"sshd@.service" = "3a099a7ecedfe532346c041928d2d02fd384dd26420ed284281a315782ad4075"
+"sshdgenkeys.service" = "895509cfc9abda85a479196371bb914d5c3c6e096d1a6028ca4b589275f71bbb"
 "storage-target-mode.target" = "322eac3517a46656b387f68b58aa0fd59e8996080df1e1941c5b221e75e72aed"
 "suspend-then-hibernate.target" = "332037a0b529a0808a63f866a63f576aa46fccae3c52f01c4954b41a2946e6e0"
 "suspend.target" = "173f4a87e1dab4263c919400dc77b32e3f5913ee72b8cbd37cbe024b768b5fd0"
@@ -440,6 +481,22 @@ allowed_vendor_edges = [
 "var-lib-machines.mount" = "ff2a1c7660ca8300fc703411a4db7c99541a624975a653ef8b2164f4f53b9b6a"
 "veritysetup-pre.target" = "aaeb68dc7f82e70ed7fbe811091f7129506061183339a43f4f5058053745aad4"
 "veritysetup.target" = "3923f4680c1e639d447894a093f09f3729c69f45e78becb2558a785a9ecf24f7"
+"zfs-import-cache.service" = "18e8c92b84abeb22949bd09d623da7802ccfa4656e2343fede0a3865cfe135fb"
+"zfs-import-scan.service" = "8e5233252fb396e938d18fa8bc862ca0688d105d2328f28b4fb9985b9cc238d6"
+"zfs-import.target" = "84e3c4c74ef31f07e7880543bfcd3def83969ed31b7d7aaf54074782ad5fb670"
+"zfs-mount.service" = "213c190832f82aa3659b8e615a792a131c697d406b076500224e768314deef08"
+"zfs-mount@.service" = "8dd9f2d04f351fb859d36c67ad00b79487913977cf705a3f4e617ed908384582"
+"zfs-scrub-monthly@.timer" = "d7133dbd04cf6a8d4459130a989b74560082b1f875dc8336ecadc21723ee89f3"
+"zfs-scrub-weekly@.timer" = "2e41d0abbf565b6ccbd4ffd97b43bede9370a00fc3d5745142087d4ff5dd5151"
+"zfs-scrub@.service" = "83a532200b5a06719ffbf97039db899da22814716b9191a5329a687c6e1967d4"
+"zfs-share.service" = "6658f4b89ea2995c4bbb34512ff26978d08848a9c9953585e6860fae6cbbd867"
+"zfs-trim-monthly@.timer" = "df62725c85abdd3c54226b49f8737cb7ca8c52d10bd6de61d29d5f0cb4a7ccef"
+"zfs-trim-weekly@.timer" = "17b54dc9d6ce4c7593e7aeca492e74da0a297361a13256698c631838ff54e3dd"
+"zfs-trim@.service" = "30f924f97a39f404d53a4f72536fe3f021f5bf6297c1468adea90b91c3993d3c"
+"zfs-volume-wait.service" = "ae3d1c42be18ce70c63ee9689450ea98411106dffc3f1bb860dbc0d137581fdf"
+"zfs-volumes.target" = "8d4ad63b2a8aeeb3e01361b0cd22440e13b8ebb796f3e313b5c208f0ce04aabe"
+"zfs-zed.service" = "90ccdc1e4360a7cc5f8fe9d8e11b0e61cd68b254cd190d2094ae9f5559687fd4"
+"zfs.target" = "04bc085198b464b7a77374472374e099593241f59d7ed2676905e58b62c8d301"
 
 [symlinks]
 "ctrl-alt-del.target" = "reboot.target"
@@ -566,3 +623,5 @@ allowed_vendor_edges = [
 "timers.target.wants/archlinux-keyring-wkd-sync.timer" = "../archlinux-keyring-wkd-sync.timer"
 "timers.target.wants/shadow.timer" = "../shadow.timer"
 "timers.target.wants/systemd-tmpfiles-clean.timer" = "../systemd-tmpfiles-clean.timer"
+"zfs-import.service" = "/dev/null"
+"zfs-load-key.service" = "/dev/null"

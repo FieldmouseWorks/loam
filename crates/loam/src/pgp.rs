@@ -12,7 +12,7 @@ use sequoia_openpgp::parse::stream::{
     VerificationHelper,
 };
 use sequoia_openpgp::policy::{HashAlgoSecurity, Policy, StandardPolicy};
-use sequoia_openpgp::types::RevocationStatus;
+use sequoia_openpgp::types::{HashAlgorithm, RevocationStatus};
 use sequoia_openpgp::{Fingerprint, KeyHandle};
 use tar::Archive;
 
@@ -210,6 +210,7 @@ impl ArchKeyring {
         let helper = KeyringHelper {
             trusted_signers: &self.trusted_signers,
             required_signing_key: None,
+            require_strong_data_hash: false,
             verified_signer: None,
             verified_signing_key: None,
         };
@@ -302,6 +303,7 @@ pub fn verify_detached_reader_against_cert<R: Read + Send + Sync>(
     let helper = KeyringHelper {
         trusted_signers: &trusted_signers,
         required_signing_key,
+        require_strong_data_hash: false,
         verified_signer: None,
         verified_signing_key: None,
     };
@@ -317,6 +319,109 @@ pub fn verify_detached_reader_against_cert<R: Read + Send + Sync>(
         .verified_signing_key
         .or(helper.verified_signer)
         .context("no valid signature matched pinned cert")
+}
+
+/// Verifies a detached OpenPGP data signature made directly by an explicitly
+/// fingerprint-pinned primary key (such as OpenZFS's 2017 release signing key)
+/// whose legacy UID self-certification used SHA-1, while strictly enforcing:
+/// - exact primary-key fingerprint pin (subkeys are NOT accepted),
+/// - unrevoked and alive primary key at `eval_time`,
+/// - strict collision resistance on the detached data signature (rejecting
+///   SHA-1/MD5 data signatures and requiring SHA-256/384/512).
+pub fn verify_detached_against_pinned_primary_cert(
+    cert_armored: &[u8],
+    expected_primary_fpr: &str,
+    data_path: &Path,
+    sig_path: &Path,
+    eval_time: SystemTime,
+) -> Result<Fingerprint> {
+    let mut sig_bytes = Vec::new();
+    open_readonly_scratch_file(sig_path)?
+        .read_to_end(&mut sig_bytes)
+        .with_context(|| format!("reading detached signature {}", sig_path.display()))?;
+    let mut data_file = open_readonly_scratch_file(data_path)?;
+    verify_detached_reader_against_pinned_primary_cert(
+        cert_armored,
+        expected_primary_fpr,
+        &mut data_file,
+        &sig_bytes,
+        eval_time,
+    )
+    .with_context(|| {
+        format!(
+            "OpenPGP verification failed for {} against {}",
+            data_path.display(),
+            sig_path.display()
+        )
+    })
+}
+
+pub fn verify_detached_reader_against_pinned_primary_cert<R: Read + Send + Sync>(
+    cert_bytes: &[u8],
+    expected_primary_fpr: &str,
+    data: R,
+    sig_bytes: &[u8],
+    eval_time: SystemTime,
+) -> Result<Fingerprint> {
+    let expected_fpr: Fingerprint = expected_primary_fpr.parse().with_context(|| {
+        format!("invalid expected primary fingerprint '{expected_primary_fpr}'")
+    })?;
+    let cert = Cert::from_bytes(cert_bytes).context("parsing pinned OpenPGP primary cert")?;
+    ensure!(
+        cert.fingerprint() == expected_fpr,
+        "pinned OpenPGP primary cert fingerprint {} != expected {expected_fpr}",
+        cert.fingerprint()
+    );
+
+    // Accept legacy pre-cutoff SHA-1 ONLY for SecondPreImageResistance (the
+    // pinned primary key's own self-certification). CollisionResistance stays
+    // strictly enforced AND KeyringHelper independently requires SHA-256/384/512
+    // on the detached data signature itself.
+    let mut policy = StandardPolicy::at(eval_time);
+    policy.accept_hash_property(
+        HashAlgorithm::SHA1,
+        HashAlgoSecurity::SecondPreImageResistance,
+    );
+    let valid = cert
+        .with_policy(&policy, eval_time)
+        .context("pinned OpenPGP primary cert is invalid at eval_time")?;
+    ensure!(
+        matches!(
+            valid.revocation_status(),
+            RevocationStatus::NotAsFarAsWeKnow
+        ),
+        "pinned OpenPGP primary cert {} is revoked",
+        cert.fingerprint()
+    );
+    valid
+        .alive()
+        .context("pinned OpenPGP primary cert is expired or not yet live at eval_time")?;
+    ensure!(
+        valid.primary_key().for_signing(),
+        "pinned OpenPGP primary cert {} lacks signing capability",
+        cert.fingerprint()
+    );
+
+    let mut trusted_signers = BTreeMap::new();
+    trusted_signers.insert(cert.fingerprint(), cert);
+    let helper = KeyringHelper {
+        trusted_signers: &trusted_signers,
+        required_signing_key: Some(expected_fpr),
+        require_strong_data_hash: true,
+        verified_signer: None,
+        verified_signing_key: None,
+    };
+    let mut verifier = DetachedVerifierBuilder::from_bytes(sig_bytes)
+        .context("parsing detached OpenPGP signature")?
+        .with_policy(&policy, eval_time, helper)
+        .context("initializing detached OpenPGP verifier")?;
+    verifier
+        .verify_reader(data)
+        .context("verifying detached signature against pinned primary cert")?;
+    verifier
+        .into_helper()
+        .verified_signing_key
+        .context("no valid primary-key signature matched pinned cert")
 }
 
 fn merge_historical_self_bindings(
@@ -523,6 +628,7 @@ fn verify_master_userid_sig(
 struct KeyringHelper<'a> {
     trusted_signers: &'a BTreeMap<Fingerprint, Cert>,
     required_signing_key: Option<Fingerprint>,
+    require_strong_data_hash: bool,
     verified_signer: Option<Fingerprint>,
     verified_signing_key: Option<Fingerprint>,
 }
@@ -547,7 +653,7 @@ impl VerificationHelper for KeyringHelper<'_> {
             if let MessageLayer::SignatureGroup { results } = layer {
                 for result in results {
                     match result {
-                        Ok(GoodChecksum { ka, .. }) => {
+                        Ok(GoodChecksum { sig, ka, .. }) => {
                             let cert_fpr = ka.cert().fingerprint();
                             let key_fpr = ka.key().fingerprint();
                             if !self.trusted_signers.contains_key(&cert_fpr) {
@@ -558,6 +664,20 @@ impl VerificationHelper for KeyringHelper<'_> {
                             {
                                 last_err = Some(format!(
                                     "signature made by key {key_fpr}, expected pinned signing key {req}"
+                                ));
+                                continue;
+                            }
+                            if self.require_strong_data_hash
+                                && !matches!(
+                                    sig.hash_algo(),
+                                    HashAlgorithm::SHA256
+                                        | HashAlgorithm::SHA384
+                                        | HashAlgorithm::SHA512
+                                )
+                            {
+                                last_err = Some(format!(
+                                    "data signature used weak hash algorithm {}",
+                                    sig.hash_algo()
                                 ));
                                 continue;
                             }
@@ -1259,6 +1379,118 @@ mod tests {
                 .verify_detached_reader(Cursor::new(payload), &sig_from_dropped_sub)
                 .is_err(),
             "subkey absent from current snapshot must not be re-imported from historical keyring"
+        );
+    }
+
+    fn detached_sign_with_keypair(
+        kp: sequoia_openpgp::crypto::KeyPair,
+        hash: HashAlgorithm,
+        payload: &[u8],
+        at: SystemTime,
+    ) -> Vec<u8> {
+        let mut sig = Vec::new();
+        let mut s = Signer::new(Message::new(&mut sig), kp)
+            .unwrap()
+            .hash_algo(hash)
+            .unwrap()
+            .creation_time(at)
+            .detached()
+            .build()
+            .unwrap();
+        std::io::Write::write_all(&mut s, payload).unwrap();
+        s.finalize().unwrap();
+        sig
+    }
+
+    #[test]
+    fn pinned_primary_cert_verifies_strong_sig_and_rejects_sha1_subkey_or_tamper() {
+        let t_create = parse_snapshot_end_of_day("2025-01-01").unwrap();
+        let t_eval = parse_snapshot_end_of_day("2026-12-28").unwrap();
+        let (cert, _) = CertBuilder::new()
+            .set_creation_time(t_create)
+            .add_userid("OpenZFS Test Primary <zfs@test>")
+            .set_primary_key_flags(
+                sequoia_openpgp::types::KeyFlags::empty()
+                    .set_certification()
+                    .set_signing(),
+            )
+            .add_signing_subkey()
+            .generate()
+            .unwrap();
+        let primary_fpr = cert.fingerprint().to_hex();
+        let pub_bytes = export_keyring(&[&cert]);
+        let payload = b"openzfs-2.4.5-test-tarball";
+        let make_primary_kp = || {
+            cert.primary_key()
+                .key()
+                .clone()
+                .parts_into_secret()
+                .unwrap()
+                .into_keypair()
+                .unwrap()
+        };
+
+        let sig_sha512 =
+            detached_sign_with_keypair(make_primary_kp(), HashAlgorithm::SHA512, payload, t_create);
+        let verified = verify_detached_reader_against_pinned_primary_cert(
+            &pub_bytes,
+            &primary_fpr,
+            Cursor::new(payload),
+            &sig_sha512,
+            t_eval,
+        )
+        .expect("primary SHA-512 signature must verify");
+        assert_eq!(verified, cert.fingerprint());
+
+        assert!(
+            verify_detached_reader_against_pinned_primary_cert(
+                &pub_bytes,
+                &primary_fpr,
+                Cursor::new(b"tampered"),
+                &sig_sha512,
+                t_eval,
+            )
+            .is_err()
+        );
+
+        let sig_sha1 =
+            detached_sign_with_keypair(make_primary_kp(), HashAlgorithm::SHA1, payload, t_create);
+        assert!(
+            verify_detached_reader_against_pinned_primary_cert(
+                &pub_bytes,
+                &primary_fpr,
+                Cursor::new(payload),
+                &sig_sha1,
+                t_eval,
+            )
+            .is_err(),
+            "SHA-1 detached data signature must be rejected"
+        );
+
+        let p = StandardPolicy::at(t_create);
+        let sub_kp = cert
+            .keys()
+            .subkeys()
+            .with_policy(&p, t_create)
+            .secret()
+            .for_signing()
+            .next()
+            .unwrap()
+            .key()
+            .clone()
+            .into_keypair()
+            .unwrap();
+        let sig_sub = detached_sign_with_keypair(sub_kp, HashAlgorithm::SHA512, payload, t_create);
+        assert!(
+            verify_detached_reader_against_pinned_primary_cert(
+                &pub_bytes,
+                &primary_fpr,
+                Cursor::new(payload),
+                &sig_sub,
+                t_eval,
+            )
+            .is_err(),
+            "subkey signature must be rejected when primary key is pinned"
         );
     }
 }

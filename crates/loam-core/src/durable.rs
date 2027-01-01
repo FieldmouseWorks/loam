@@ -163,6 +163,18 @@ pub fn write_atomic_durable_in_dir(
     write_atomic_durable_in_dir_with_pre_rename_check(parent_fd, file_name, bytes, mode, || Ok(()))
 }
 
+/// Variant of [`write_atomic_durable_under`] for FAT32 ESPs (`vfat`), where
+/// POSIX `fchmod` is unsupported (`EPERM`) and permissions are governed by
+/// mount `umask=0077`.
+pub fn write_atomic_durable_no_chmod_under(
+    root_dir: &Path,
+    rel_path: &Path,
+    bytes: &[u8],
+) -> Result<()> {
+    let (parent_fd, file_name) = open_parent_dir_under(root_dir, rel_path, true, 0o755)?;
+    write_atomic_durable_in_dir_core(parent_fd.as_fd(), &file_name, bytes, None, || Ok(()))
+}
+
 /// Core checked atomic durable write running `pre_rename_check` right after
 /// temp-file `fsync` and immediately before `renameat` (`S4`).
 pub fn write_atomic_durable_in_dir_with_pre_rename_check<E, F>(
@@ -170,6 +182,20 @@ pub fn write_atomic_durable_in_dir_with_pre_rename_check<E, F>(
     file_name: &str,
     bytes: &[u8],
     mode: u32,
+    pre_rename_check: F,
+) -> std::result::Result<(), E>
+where
+    E: From<anyhow::Error>,
+    F: FnOnce() -> std::result::Result<(), E>,
+{
+    write_atomic_durable_in_dir_core(parent_fd, file_name, bytes, Some(mode), pre_rename_check)
+}
+
+fn write_atomic_durable_in_dir_core<E, F>(
+    parent_fd: BorrowedFd<'_>,
+    file_name: &str,
+    bytes: &[u8],
+    mode: Option<u32>,
     pre_rename_check: F,
 ) -> std::result::Result<(), E>
 where
@@ -194,8 +220,10 @@ where
         tmp_file
             .write_all(bytes)
             .with_context(|| format!("writing temp file '{tmp_name}'"))?;
-        fchmod(tmp_file.as_fd(), Mode::from_raw_mode(mode & 0o7777))
-            .with_context(|| format!("fchmod 0{:o} on '{tmp_name}'", mode & 0o7777))?;
+        if let Some(m) = mode {
+            fchmod(tmp_file.as_fd(), Mode::from_raw_mode(m & 0o7777))
+                .with_context(|| format!("fchmod 0{:o} on '{tmp_name}'", m & 0o7777))?;
+        }
         fsync(tmp_file.as_fd()).with_context(|| format!("fsync '{tmp_name}'"))?;
         Ok(())
     })();

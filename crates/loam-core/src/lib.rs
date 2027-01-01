@@ -1,10 +1,14 @@
 pub mod app_ref;
 pub mod boot_auth;
+pub mod boot_trial;
+pub mod disk;
 pub mod durable;
 pub mod etc_reconcile;
 pub mod etc_reconcile_crash;
 mod etc_reconcile_fs;
 mod etc_reconcile_types;
+pub mod grub_cfg;
+pub mod grubenv;
 pub mod jcs;
 pub mod manifests;
 pub mod rpc;
@@ -13,6 +17,7 @@ pub mod state_contract;
 pub mod systemd;
 pub mod units_manifest;
 pub mod vendor_units;
+pub mod zfs_compat;
 
 pub const REPORT_BEGIN: &str = "LOAM_REPORT_BEGIN";
 pub const REPORT_END: &str = "LOAM_REPORT_END";

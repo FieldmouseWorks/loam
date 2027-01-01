@@ -169,6 +169,9 @@ fn dispatch_request(
             keyring_filename,
             rust_toolchain,
             packages,
+            zfs_version,
+            zfs_tarball_filename,
+            zfs_build_packages,
         } => Ok(handle_build_base(
             state,
             &target,
@@ -176,6 +179,9 @@ fn dispatch_request(
             &keyring_filename,
             &rust_toolchain,
             &packages,
+            &zfs_version,
+            &zfs_tarball_filename,
+            &zfs_build_packages,
         )?),
         AgentRequest::BuildApps {
             target,
@@ -327,6 +333,7 @@ fn handle_has_verified_image(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_build_base(
     state: &mut DaemonState,
     target: &str,
@@ -334,6 +341,9 @@ fn handle_build_base(
     keyring_filename: &str,
     rust_toolchain: &str,
     packages: &[LockedPkgSpec],
+    zfs_version: &str,
+    zfs_tarball_filename: &str,
+    zfs_build_packages: &[LockedPkgSpec],
 ) -> Result<AgentPayload> {
     let repo = Arc::clone(state.require_repo()?);
     let baseline_bytes = fs::read(state.in_dir.join("vendor-units-baseline.json"))
@@ -343,7 +353,7 @@ fn handle_build_base(
     vendor_baseline.validate()?;
 
     let seq = state.next_seq();
-    let work = PathBuf::from(format!("/tmp/loam-base-work-{seq}"));
+    let work = PathBuf::from(format!("/var/tmp/loam-base-work-{seq}"));
     let base_root = work.join("base-root");
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&base_root)?;
@@ -358,6 +368,9 @@ fn handle_build_base(
             rust_toolchain,
             keyring_filename,
             packages,
+            zfs_version,
+            zfs_tarball_filename,
+            zfs_build_packages,
             &vendor_baseline,
             &mut state.counters.pacman_invocations,
             &mut state.counters.cargo_invocations,
@@ -408,8 +421,8 @@ fn handle_build_apps(
     let app_root_rel = validate_confined_rel_path(app_name, "app_name")?;
     let app_bin_rel = validate_confined_rel_path(app_binary_rel, "app_binary_rel")?;
 
-    let tc_dir = PathBuf::from(format!("/tmp/loam-toolchain/{rust_toolchain}"));
-    let unpack_dir = PathBuf::from(format!("/tmp/loam-tc-unpack-{}", state.next_seq()));
+    let tc_dir = PathBuf::from(format!("/var/tmp/loam-toolchain/{rust_toolchain}"));
+    let unpack_dir = PathBuf::from(format!("/var/tmp/loam-tc-unpack-{}", state.next_seq()));
     ensure_unpacked_rust_toolchain(
         rust_toolchain,
         &state.in_dir.join("locked-rustup"),
@@ -418,7 +431,7 @@ fn handle_build_apps(
     )?;
 
     let seq = state.next_seq();
-    let work = PathBuf::from(format!("/tmp/loam-apps-work-{seq}"));
+    let work = PathBuf::from(format!("/var/tmp/loam-apps-work-{seq}"));
     let _ = fs::remove_dir_all(&work);
     let ws_dir = work.join("workspace");
     let target_dir = work.join("target-apps");

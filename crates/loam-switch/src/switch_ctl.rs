@@ -209,9 +209,9 @@ fn validate_confirm_preconditions(
 
     let authorized = load_authorized_from_persist(persist_root)
         .map_err(|e| SwitchError::rejected(format!("{e:#}")))?;
-    if authorized.pending_trial.is_some() {
+    if authorized.trial.is_some() {
         return Err(SwitchError::rejected(
-            "cannot confirm live switch while pending_trial is armed",
+            "cannot confirm live switch while a trial record is active",
         ));
     }
     if authorized.revision != state.authorized_revision {
@@ -327,20 +327,41 @@ fn collect_confirm_seed_epochs(
     )
     .map_err(|e| SwitchError::rejected(format!("verifying cand seed.json: {e}")))?;
 
+    let seed_epochs = collect_authorized_seed_epochs_with(
+        authorized,
+        &state.cand_seed_sha256,
+        cand_seed.policy_epoch,
+        |digest| {
+            let rel = Path::new(SEEDS_REL_DIR).join(format!("{digest}.json"));
+            let bytes = read_confined_root_owned_file_under(persist_root, &rel).map_err(|e| {
+                SwitchError::rejected(format!("reading authorized seed {digest}: {e:#}"))
+            })?;
+            let seed = verify_seed(&bytes, digest, &anchor.pubkey, &anchor.expectation, None)
+                .map_err(|e| {
+                    SwitchError::rejected(format!("verifying authorized seed {digest}: {e}"))
+                })?;
+            Ok(seed.policy_epoch)
+        },
+    )?;
+    Ok((cand_seed_bytes, seed_epochs))
+}
+
+fn collect_authorized_seed_epochs_with(
+    authorized: &loam_core::boot_auth::AuthorizedDeployments,
+    cand_seed_sha256: &str,
+    cand_policy_epoch: u64,
+    mut load_epoch: impl FnMut(&str) -> SwitchResult<u64>,
+) -> SwitchResult<BTreeMap<String, u64>> {
     let mut seed_epochs = BTreeMap::new();
-    seed_epochs.insert(state.cand_seed_sha256.clone(), cand_seed.policy_epoch);
-    for digest in authorized.all_retained_seed_digests() {
+    seed_epochs.insert(cand_seed_sha256.to_string(), cand_policy_epoch);
+    for digest in authorized.all_authorized_seed_digests() {
         if seed_epochs.contains_key(&digest) {
             continue;
         }
-        let rel = Path::new(SEEDS_REL_DIR).join(format!("{digest}.json"));
-        let bytes = read_confined_root_owned_file_under(persist_root, &rel)
-            .map_err(|e| SwitchError::rejected(format!("reading retained seed {digest}: {e:#}")))?;
-        let seed = verify_seed(&bytes, &digest, &anchor.pubkey, &anchor.expectation, None)
-            .map_err(|e| SwitchError::rejected(format!("verifying retained seed {digest}: {e}")))?;
-        seed_epochs.insert(digest, seed.policy_epoch);
+        let epoch = load_epoch(&digest)?;
+        seed_epochs.insert(digest, epoch);
     }
-    Ok((cand_seed_bytes, seed_epochs))
+    Ok(seed_epochs)
 }
 
 /// `loam-switch abort [--tx <tx_id>]` (`M2_SPEC.md` §6.3 step 7, `R3-3`).
@@ -668,5 +689,64 @@ mod tests {
                 .exit,
             SwitchExit::Pending
         );
+    }
+
+    #[test]
+    fn live_confirmation_collects_staged_seed_epochs_and_commits_cleanly() {
+        use loam_core::boot_auth::{AuthorizedDeployments, ConfirmedTxRef, StagedBootEntry};
+
+        let boot_a = format!("sha256:{}", "a".repeat(64));
+        let boot_staged = format!("sha256:{}", "b".repeat(64));
+        let sha_a = "1".repeat(64);
+        let sha_live_cand = "2".repeat(64);
+        let sha_staged = "3".repeat(64);
+
+        let mut auth =
+            AuthorizedDeployments::new_initial("m1-lab", "x86_64-linux-gnu", &boot_a, &sha_a);
+        auth.stage_boot(
+            boot_staged,
+            StagedBootEntry {
+                seed_sha256: sha_staged.clone(),
+                kernel_sha256: format!("sha256:{}", "4".repeat(64)),
+                initrd_sha256: format!("sha256:{}", "5".repeat(64)),
+                microcode_sha256: None,
+                staged_at_revision: 1,
+            },
+        )
+        .unwrap();
+
+        let disk_epochs = BTreeMap::from([(sha_a.clone(), 1u64), (sha_staged.clone(), 1u64)]);
+        let collected = collect_authorized_seed_epochs_with(&auth, &sha_live_cand, 2, |digest| {
+            disk_epochs
+                .get(digest)
+                .copied()
+                .ok_or_else(|| SwitchError::rejected(format!("missing seed {digest}")))
+        })
+        .unwrap();
+        assert_eq!(collected.get(&sha_staged), Some(&1));
+
+        auth.commit_live_confirmation(
+            &boot_a,
+            &sha_a,
+            &sha_live_cand,
+            ConfirmedTxRef {
+                tx_id: "9".repeat(32),
+                kernel_boot_id: "11111111-2222-3333-4444-555555555555".into(),
+            },
+            &collected,
+        )
+        .unwrap();
+        assert_eq!(auth.deployments[&boot_a].current_confirmed, sha_live_cand);
+        assert_eq!(auth.min_policy_epoch, 1);
+
+        // Missing staged Seed on disk must fail closed rather than silently skip.
+        let missing = collect_authorized_seed_epochs_with(&auth, &sha_live_cand, 2, |digest| {
+            if digest == sha_staged {
+                Err(SwitchError::rejected("missing staged seed"))
+            } else {
+                Ok(1)
+            }
+        });
+        assert!(missing.is_err());
     }
 }

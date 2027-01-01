@@ -20,11 +20,12 @@ use crate::render::RenderedConfig;
 use crate::scratch::{confine_scratch_file, open_readonly_scratch_file, write_atomic_scratch_file};
 use crate::seed_lock::SeedLock;
 
-const CACHE_INDEX_SCHEMA: u32 = 2;
-/// Versioned cache-index filename (`S17`): schema-2 warm stores never fail on
-/// legacy schema-1 `cache-index.json` files while preserving fail-closed
-/// Ed25519 signature rejection on tampered `cache-index-v2.json` files.
-pub const CACHE_INDEX_FILENAME: &str = "cache-index-v2.json";
+const CACHE_INDEX_SCHEMA: u32 = 3;
+/// Versioned cache-index filename (`S17`): schema-3 warm stores (with OpenZFS
+/// `AgentFinalizeSummary` fields) never fail on legacy schema-1/2 cache index
+/// files while preserving fail-closed Ed25519 signature rejection on tampered
+/// `cache-index-v3.json` files.
+pub const CACHE_INDEX_FILENAME: &str = "cache-index-v3.json";
 const CACHE_INDEX_SIGN_DOMAIN: &[u8] = b"loam/cache-index/v1\0";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -180,22 +181,8 @@ pub fn compute_base_inputs_fingerprint(
         .collect();
     repos.sort_unstable();
 
-    let mut packages: Vec<(&str, &str, &str, &str, &str, &str, &str)> = lock
-        .packages
-        .iter()
-        .map(|p| {
-            (
-                p.repo.as_str(),
-                p.arch.as_str(),
-                p.name.as_str(),
-                p.version.as_str(),
-                p.filename.as_str(),
-                p.sha256.as_str(),
-                p.pgpsig_sha256.as_str(),
-            )
-        })
-        .collect();
-    packages.sort_unstable();
+    let packages = sorted_locked_pkg_tuples(&lock.packages);
+    let zfs_build_packages = sorted_locked_pkg_tuples(&lock.zfs_build_packages);
 
     let rustup_fixture = &lock.rustup_offline_fixture;
     let mut rust_components: Vec<(&str, &str, &str)> = rustup_fixture
@@ -233,9 +220,7 @@ pub fn compute_base_inputs_fingerprint(
         &filter_overrides("crates/loam-generator/"),
     )?;
 
-    let baseline_jcs = to_jcs_bytes(vendor_baseline)?;
-    let baseline_sha256 = sha256_hex(&baseline_jcs);
-
+    let baseline_sha256 = sha256_hex(&to_jcs_bytes(vendor_baseline)?);
     let static_units_sha256 = sha256_hex(&to_jcs_bytes(&serde_json::json!({
         "loam-revert@.service": sha256_hex(STATIC_REVERT_SERVICE_TEXT.as_bytes()),
         "loam-revert-escalate@.service": sha256_hex(STATIC_REVERT_ESCALATE_SERVICE_TEXT.as_bytes()),
@@ -243,7 +228,7 @@ pub fn compute_base_inputs_fingerprint(
     }))?);
 
     let payload = serde_json::json!({
-        "schema": 2,
+        "schema": 3,
         "target": linked.target,
         "distribution": linked.base_distribution,
         "kernel_package": linked.base_kernel_package,
@@ -253,6 +238,17 @@ pub fn compute_base_inputs_fingerprint(
         "arch_snapshot_date": lock.arch_archive.snapshot_date,
         "repos": repos,
         "packages": packages,
+        "zfs_build_packages": zfs_build_packages,
+        "zfs": {
+            "version": lock.zfs.version,
+            "tarball_filename": lock.zfs.tarball_filename,
+            "tarball_sha256": lock.zfs.tarball_sha256,
+            "sig_sha256": lock.zfs.sig_sha256,
+            "signing_key_fpr": lock.zfs.signing_key_fpr,
+            "configure_flags": loam_core::zfs_compat::OPENZFS_CONFIGURE_FLAGS,
+            "deterministic_env": loam_core::zfs_compat::OPENZFS_DETERMINISTIC_ENV,
+            "module_zstd_args": loam_core::zfs_compat::OPENZFS_MODULE_ZSTD_ARGS,
+        },
         "rust_toolchain": rustup_fixture.toolchain,
         "rust_components": rust_components,
         "workspace_cargo_toml_sha256": sha256_hex(&ws_cargo_toml),
@@ -273,6 +269,35 @@ pub fn compute_base_inputs_fingerprint(
         ],
     });
     Ok(format!("sha256:{}", sha256_hex(&to_jcs_bytes(&payload)?)))
+}
+
+type LockedPkgTuple<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+);
+
+fn sorted_locked_pkg_tuples(pkgs: &[crate::lock::LockedPackage]) -> Vec<LockedPkgTuple<'_>> {
+    let mut out: Vec<LockedPkgTuple<'_>> = pkgs
+        .iter()
+        .map(|p| {
+            (
+                p.repo.as_str(),
+                p.arch.as_str(),
+                p.name.as_str(),
+                p.version.as_str(),
+                p.filename.as_str(),
+                p.sha256.as_str(),
+                p.pgpsig_sha256.as_str(),
+            )
+        })
+        .collect();
+    out.sort_unstable();
+    out
 }
 
 /// Computes the deterministic `base` product cache key (`M2_SPEC.md` §4.1),
@@ -684,7 +709,7 @@ mod tests {
             "package arch must change base_inputs_fingerprint"
         );
 
-        let mut lock_pkg = lock;
+        let mut lock_pkg = lock.clone();
         lock_pkg.packages[0].sha256 = "0".repeat(64);
         let fp_pkg = compute_base_inputs_fingerprint(
             &linked,
@@ -697,6 +722,66 @@ mod tests {
         assert_ne!(
             fp_orig, fp_pkg,
             "locked package sha256 must change base_inputs_fingerprint"
+        );
+    }
+
+    #[test]
+    fn base_inputs_fingerprint_tracks_zfs_source_and_build_packages() {
+        let ws_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let manifest_src = include_str!("../../../fixtures/m1-host.toml");
+        let linked = compile_manifest_str("fixtures/m1-host.toml", manifest_src).expect("compile");
+        let (lock, _, _) = SeedLock::from_file(&ws_root.join("fixtures/seed.lock")).expect("lock");
+        let baseline = &linked.vendor_units_baseline;
+        let fp_orig =
+            compute_base_inputs_fingerprint(&linked, baseline, ws_root, &lock, &BTreeMap::new())
+                .unwrap();
+
+        let mut lock_zfs_sha = lock.clone();
+        lock_zfs_sha.zfs.tarball_sha256 = "0".repeat(64);
+        assert_ne!(
+            fp_orig,
+            compute_base_inputs_fingerprint(
+                &linked,
+                baseline,
+                ws_root,
+                &lock_zfs_sha,
+                &BTreeMap::new()
+            )
+            .unwrap(),
+            "zfs.tarball_sha256 must change base_inputs_fingerprint"
+        );
+
+        let mut lock_zfs_ver = lock.clone();
+        lock_zfs_ver.zfs.version = "2.4.6".into();
+        assert_ne!(
+            fp_orig,
+            compute_base_inputs_fingerprint(
+                &linked,
+                baseline,
+                ws_root,
+                &lock_zfs_ver,
+                &BTreeMap::new()
+            )
+            .unwrap(),
+            "zfs.version must change base_inputs_fingerprint"
+        );
+
+        let mut lock_zfs_bld = lock;
+        lock_zfs_bld.zfs_build_packages[0].sha256 = "0".repeat(64);
+        assert_ne!(
+            fp_orig,
+            compute_base_inputs_fingerprint(
+                &linked,
+                baseline,
+                ws_root,
+                &lock_zfs_bld,
+                &BTreeMap::new()
+            )
+            .unwrap(),
+            "zfs_build_package sha256 must change base_inputs_fingerprint"
         );
     }
 }

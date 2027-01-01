@@ -15,7 +15,9 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use loam_core::boot_auth::{AuthorizedDeployments, DeploymentSlots, PendingTrial, compute_boot_id};
+use loam_core::boot_auth::{
+    AuthorizedDeployments, DeploymentSlots, TrialPhase, TrialRecord, compute_boot_id,
+};
 use loam_core::manifests::{
     BOOT_VERIFY_SCHEMA, BootContext, BootMode, BootSelection, BootVerifyResult,
     VerifiedMountRegistry,
@@ -552,10 +554,16 @@ fn run_pending_trial_cases(
         Some(trial_id_b),
         2,
         expected_msg,
-    ) && rep3a
-        .authorized
-        .as_ref()
-        .is_some_and(|a| a.pending_trial.is_none());
+    ) && rep3a.authorized.as_ref().is_some_and(|a| {
+        a.trial.as_ref().is_some_and(|t| {
+            t.phase == TrialPhase::Consumed
+                && t.kernel_boot_id.as_deref()
+                    == rep3a
+                        .boot_context
+                        .as_ref()
+                        .map(|c| c.kernel_boot_id.as_str())
+        })
+    });
     let boot1_kboot = rep3a
         .boot_context
         .as_ref()
@@ -585,9 +593,13 @@ fn run_pending_trial_cases(
         seed_a,
         BootSelection::Confirmed,
         None,
-        2,
+        3,
         expected_msg,
-    ) && boot1_kboot.is_some()
+    ) && rep3c.authorized.as_ref().is_some_and(|a| {
+        a.trial
+            .as_ref()
+            .is_some_and(|t| matches!(t.phase, TrialPhase::Failed { .. }))
+    }) && boot1_kboot.is_some()
         && boot3_kboot.is_some()
         && boot1_kboot != boot3_kboot;
 
@@ -596,17 +608,14 @@ fn run_pending_trial_cases(
             name: "m2-boot-pending-trial-consumed".into(),
             passed: case3a_ok,
             detail: format!(
-                "ok={} selection={:?} consumed={:?} pending_after={:?} step={:?} err={:?}",
+                "ok={} selection={:?} consumed={:?} trial_after={:?} step={:?} err={:?}",
                 rep3a.ok,
                 rep3a.boot_context.as_ref().map(|c| c.boot_selection),
                 rep3a
                     .boot_context
                     .as_ref()
                     .and_then(|c| c.consumed_trial_id.as_deref()),
-                rep3a
-                    .authorized
-                    .as_ref()
-                    .and_then(|a| a.pending_trial.as_ref()),
+                rep3a.authorized.as_ref().and_then(|a| a.trial.as_ref()),
                 rep3a.failed_step,
                 rep3a.error
             ),
@@ -794,28 +803,17 @@ fn format_all_persist_disks(
     trial_id_b: &str,
     trial_id_c: &str,
 ) -> Result<FormattedPersistDisks> {
-    let base_auth = AuthorizedDeployments {
-        format: 1,
-        revision: 1,
-        host: seed_a.manifest.host.clone(),
-        target: seed_a.manifest.target.clone(),
-        min_policy_epoch: 1,
-        deployments: BTreeMap::from([(
-            seed_a.boot_id.clone(),
-            DeploymentSlots {
-                current_confirmed: seed_a.sha256.clone(),
-                previous_confirmed: None,
-                pinned_fallback: None,
-                confirmed_tx: None,
-            },
-        )]),
-        retired_seeds: BTreeSet::new(),
-        pending_trial: None,
-    };
+    let base_auth = AuthorizedDeployments::new_initial(
+        &seed_a.manifest.host,
+        &seed_a.manifest.target,
+        &seed_a.boot_id,
+        &seed_a.sha256,
+    );
 
     let happy = build_persist_disk(appliance, run_dir, &base_auth, &[seed_a], None)?;
 
     let mut wrong_auth = base_auth.clone();
+    wrong_auth.previous_boot_id = Some(wrong_boot_id.to_string());
     wrong_auth.deployments.insert(
         wrong_boot_id.to_string(),
         DeploymentSlots {
@@ -828,10 +826,13 @@ fn format_all_persist_disks(
     let wrong_boot_id_disk = build_persist_disk(appliance, run_dir, &wrong_auth, &[seed_a], None)?;
 
     let mut trial_auth = base_auth.clone();
-    trial_auth.pending_trial = Some(PendingTrial {
+    trial_auth.trial = Some(TrialRecord {
+        trial_id: trial_id_b.to_string(),
         boot_id: seed_b.boot_id.clone(),
         seed_sha256: seed_b.sha256.clone(),
-        trial_id: trial_id_b.to_string(),
+        armed_from_boot_id: seed_a.boot_id.clone(),
+        phase: TrialPhase::Armed,
+        kernel_boot_id: None,
     });
     let trial = build_persist_disk(appliance, run_dir, &trial_auth, &[seed_a, seed_b], None)?;
 
@@ -848,10 +849,13 @@ fn format_all_persist_disks(
     )?;
 
     let mut rollback_auth = base_auth;
-    rollback_auth.pending_trial = Some(PendingTrial {
+    rollback_auth.trial = Some(TrialRecord {
+        trial_id: trial_id_c.to_string(),
         boot_id: seed_c.boot_id.clone(),
         seed_sha256: seed_c.sha256.clone(),
-        trial_id: trial_id_c.to_string(),
+        armed_from_boot_id: seed_a.boot_id.clone(),
+        phase: TrialPhase::Armed,
+        kernel_boot_id: None,
     });
     let i7_rollback =
         build_persist_disk(appliance, run_dir, &rollback_auth, &[seed_a, seed_c], None)?;

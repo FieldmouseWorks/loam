@@ -7,7 +7,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use loam_core::boot_auth::AuthorizedDeployments;
+use loam_core::boot_auth::{AuthorizedDeployments, TrialPhase};
 use loam_core::etc_reconcile::ManagedEtcInventory;
 use loam_core::manifests::{
     BOOT_VERIFY_SCHEMA, BootContext, BootMode, BootSelection, BootVerifyResult,
@@ -693,10 +693,12 @@ fn run_m2_e2_hard_reset_and_trial(
             c.boot_selection == BootSelection::PendingTrial
                 && c.consumed_trial_id.as_deref() == Some(M2_TRIAL_ID)
         })
-        && tr1
-            .authorized
-            .as_ref()
-            .is_some_and(|a| a.pending_trial.is_none() && a.revision == 2)
+        && tr1.authorized.as_ref().is_some_and(|a| {
+            a.trial
+                .as_ref()
+                .is_some_and(|t| t.phase == TrialPhase::Consumed && t.kernel_boot_id.is_some())
+                && a.revision == 2
+        })
         && evaluate_tier3_rejection(&tr2, "resolve_boot_id", "boot_id_not_authorized");
 
     Ok(vec![
@@ -965,9 +967,7 @@ fn evaluate_e4_escalation_parts(
             matches!((f_pos, r_pos), (Some(f), Some(r)) if f < r)
         }
         "timer" | "helper" => {
-            // S10: Prove guest entered pre-lock stall right after sleep 2 (+2s)
-            // and independent escalation fired tightly against the configured
-            // escalation_deadline_mono_ms (= t0 + 30s).
+            // S10: Prove pre-lock stall (+2s) precedes tight escalation deadline.
             let want_ev = if mode == "timer" {
                 "reboot_escalation"
             } else {
@@ -982,16 +982,13 @@ fn evaluate_e4_escalation_parts(
             let Some((sp, ep)) = stall_pos.zip(esc_pos) else {
                 return false;
             };
-            if sp >= ep
-                || (mode == "helper" && matched.iter().any(|r| r.event == "reboot_escalation"))
-            {
-                return false;
-            }
             let stall_delta = matched[sp].mono_ms.saturating_sub(meta.t0_mono_ms);
             let esc_mono = matched[ep].mono_ms;
-            let esc_lo = meta.escalation_deadline_mono_ms.saturating_sub(500);
-            let esc_hi = meta.escalation_deadline_mono_ms.saturating_add(4_000);
-            (1_800..=5_000).contains(&stall_delta) && (esc_lo..=esc_hi).contains(&esc_mono)
+            sp < ep
+                && (mode != "helper" || !matched.iter().any(|r| r.event == "reboot_escalation"))
+                && (1_800..=5_000).contains(&stall_delta)
+                && esc_mono >= meta.escalation_deadline_mono_ms.saturating_sub(500)
+                && esc_mono <= meta.escalation_deadline_mono_ms.saturating_add(4_000)
         }
         _ => false,
     }
@@ -1000,12 +997,11 @@ fn evaluate_e4_escalation_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use loam_core::boot_auth::DeploymentSlots;
     use loam_core::seed::{
         AppsProduct, BaseProduct, ConfigProduct, EROFS_IMAGE_FORMAT, SeedEvidence, SeedManifest,
         SeedProducts, SeedSignature, StateProduct,
     };
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     fn dummy_trace(
         event: &str,
@@ -1112,24 +1108,12 @@ mod tests {
                 booted_seed_sha256: seed_a.sha256.clone(),
                 error: None,
             }),
-            authorized: Some(AuthorizedDeployments {
-                format: 1,
-                revision: 1,
-                host: "m1-host".into(),
-                target: "x86_64-linux-gnu".into(),
-                min_policy_epoch: 1,
-                deployments: BTreeMap::from([(
-                    seed_a.boot_id.clone(),
-                    DeploymentSlots {
-                        current_confirmed: seed_a.sha256.clone(),
-                        previous_confirmed: None,
-                        pinned_fallback: None,
-                        confirmed_tx: None,
-                    },
-                )]),
-                retired_seeds: BTreeSet::new(),
-                pending_trial: None,
-            }),
+            authorized: Some(AuthorizedDeployments::new_initial(
+                "m1-host",
+                "x86_64-linux-gnu",
+                &seed_a.boot_id,
+                &seed_a.sha256,
+            )),
             boot1_meta: Some(E4Boot1Meta {
                 mode: mode.into(),
                 kernel_boot_id: k1.into(),

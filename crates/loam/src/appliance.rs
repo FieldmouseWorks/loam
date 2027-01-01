@@ -33,7 +33,7 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_UNIX_SOCK_PATH_BYTES: usize = 104;
 
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(60);
-pub const HEAVY_BUILD_RPC_TIMEOUT: Duration = Duration::from_secs(300);
+pub const HEAVY_BUILD_RPC_TIMEOUT: Duration = Duration::from_secs(1200);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct HostCounters {

@@ -27,7 +27,7 @@ use crate::render::RenderedConfig;
 use crate::scratch::{
     confine_scratch_file, publish_new_scratch_file_no_replace, unlink_confined_scratch_file,
 };
-use crate::seed_lock::{SeedLock, VerifiedSeedCache};
+use crate::seed_lock::{SeedLock, VerifiedSeedCache, ZfsSourceLock};
 use crate::tier3::{STORE_SIZE_BYTES, create_sparse_raw_disk};
 
 #[derive(Debug, Clone, Serialize)]
@@ -67,6 +67,8 @@ pub struct WarmProductSession {
     staged_snapshot_date: String,
     staged_repos: Vec<LockedRepo>,
     staged_packages: Vec<LockedPackage>,
+    staged_zfs_build_packages: Vec<LockedPackage>,
+    staged_zfs: ZfsSourceLock,
     pub appliance_boot_ms: f64,
 }
 
@@ -176,6 +178,8 @@ impl WarmProductSession {
             staged_snapshot_date: lock.arch_archive.snapshot_date.clone(),
             staged_repos: lock.repos.clone(),
             staged_packages: lock.packages.clone(),
+            staged_zfs_build_packages: lock.zfs_build_packages.clone(),
+            staged_zfs: lock.zfs.clone(),
             appliance_boot_ms,
         })
     }
@@ -192,11 +196,16 @@ impl WarmProductSession {
             .context("warm appliance already shut down")
     }
 
-    fn locked_pkgs_subset_for(&self, lock: &SeedLock) -> Result<Vec<LockedPkgSpec>> {
+    fn locked_pkgs_subset_for(
+        &self,
+        lock: &SeedLock,
+    ) -> Result<(Vec<LockedPkgSpec>, Vec<LockedPkgSpec>)> {
         verify_and_select_locked_pkgs(
             &self.staged_snapshot_date,
             &self.staged_repos,
             &self.staged_packages,
+            &self.staged_zfs_build_packages,
+            &self.staged_zfs,
             lock,
         )
     }
@@ -259,7 +268,7 @@ impl WarmProductSession {
             &self.staged_workspace,
             &self.loam_agent_sha256,
         )?;
-        let locked_pkgs = self.locked_pkgs_subset_for(lock)?;
+        let (locked_pkgs, locked_zfs_pkgs) = self.locked_pkgs_subset_for(lock)?;
         let appliance = self
             .appliance
             .as_mut()
@@ -273,6 +282,9 @@ impl WarmProductSession {
             &self.keyring_filename,
             &lock.rustup_offline_fixture.toolchain,
             &locked_pkgs,
+            &lock.zfs.version,
+            &lock.zfs.tarball_filename,
+            &locked_zfs_pkgs,
             &mut cache_reused,
             &mut cache_rebuilt,
             &mut cache_reasons,
@@ -382,6 +394,9 @@ fn resolve_or_build_base(
     keyring_filename: &str,
     rust_toolchain: &str,
     locked_pkgs: &[LockedPkgSpec],
+    zfs_version: &str,
+    zfs_tarball_filename: &str,
+    zfs_build_pkgs: &[LockedPkgSpec],
     reused: &mut Vec<String>,
     rebuilt: &mut Vec<String>,
     reasons: &mut Vec<BuildReason>,
@@ -407,6 +422,9 @@ fn resolve_or_build_base(
             keyring_filename: keyring_filename.to_string(),
             rust_toolchain: rust_toolchain.to_string(),
             packages: locked_pkgs.to_vec(),
+            zfs_version: zfs_version.to_string(),
+            zfs_tarball_filename: zfs_tarball_filename.to_string(),
+            zfs_build_packages: zfs_build_pkgs.to_vec(),
         },
         HEAVY_BUILD_RPC_TIMEOUT,
     )?;
@@ -628,12 +646,20 @@ fn verify_and_select_locked_pkgs(
     staged_snapshot_date: &str,
     staged_repos: &[LockedRepo],
     staged_packages: &[LockedPackage],
+    staged_zfs_build_packages: &[LockedPackage],
+    staged_zfs: &ZfsSourceLock,
     lock: &SeedLock,
-) -> Result<Vec<LockedPkgSpec>> {
+) -> Result<(Vec<LockedPkgSpec>, Vec<LockedPkgSpec>)> {
     ensure!(
         lock.arch_archive.snapshot_date == staged_snapshot_date,
         "requested arch snapshot '{}' != staged snapshot '{staged_snapshot_date}'",
         lock.arch_archive.snapshot_date
+    );
+    ensure!(
+        lock.zfs == *staged_zfs,
+        "requested [zfs] pin ({}, sha256={}) does not match staged OpenZFS source",
+        lock.zfs.version,
+        lock.zfs.tarball_sha256
     );
     for repo in &lock.repos {
         ensure!(
@@ -662,7 +688,23 @@ fn verify_and_select_locked_pkgs(
             filename: pkg.filename.clone(),
         });
     }
-    Ok(specs)
+    let mut zfs_specs = Vec::with_capacity(lock.zfs_build_packages.len());
+    for pkg in &lock.zfs_build_packages {
+        ensure!(
+            staged_zfs_build_packages.contains(pkg) || staged_packages.contains(pkg),
+            "requested locked zfs_build_package '{}' ({}, sha256={}) does not match staged mirror",
+            pkg.name,
+            pkg.filename,
+            pkg.sha256
+        );
+        zfs_specs.push(LockedPkgSpec {
+            repo: pkg.repo.clone(),
+            name: pkg.name.clone(),
+            version: pkg.version.clone(),
+            filename: pkg.filename.clone(),
+        });
+    }
+    Ok((specs, zfs_specs))
 }
 
 #[cfg(test)]
@@ -678,14 +720,17 @@ mod tests {
         // Valid subset (drop one package) succeeds.
         let mut valid_sub = base_lock.clone();
         valid_sub.packages.pop();
-        let specs = verify_and_select_locked_pkgs(
+        let (specs, zfs_specs) = verify_and_select_locked_pkgs(
             &base_lock.arch_archive.snapshot_date,
             &base_lock.repos,
             &base_lock.packages,
+            &base_lock.zfs_build_packages,
+            &base_lock.zfs,
             &valid_sub,
         )
         .unwrap();
         assert_eq!(specs.len(), valid_sub.packages.len());
+        assert_eq!(zfs_specs.len(), valid_sub.zfs_build_packages.len());
 
         // Changing arch while keeping filename/version identical is rejected.
         let mut bad_arch = base_lock.clone();
@@ -695,6 +740,8 @@ mod tests {
                 &base_lock.arch_archive.snapshot_date,
                 &base_lock.repos,
                 &base_lock.packages,
+                &base_lock.zfs_build_packages,
+                &base_lock.zfs,
                 &bad_arch
             )
             .is_err()
@@ -708,6 +755,8 @@ mod tests {
                 &base_lock.arch_archive.snapshot_date,
                 &base_lock.repos,
                 &base_lock.packages,
+                &base_lock.zfs_build_packages,
+                &base_lock.zfs,
                 &bad_sha
             )
             .is_err()
@@ -721,6 +770,8 @@ mod tests {
                 &base_lock.arch_archive.snapshot_date,
                 &base_lock.repos,
                 &base_lock.packages,
+                &base_lock.zfs_build_packages,
+                &base_lock.zfs,
                 &bad_sig
             )
             .is_err()
@@ -734,7 +785,24 @@ mod tests {
                 &base_lock.arch_archive.snapshot_date,
                 &base_lock.repos,
                 &base_lock.packages,
+                &base_lock.zfs_build_packages,
+                &base_lock.zfs,
                 &bad_repo
+            )
+            .is_err()
+        );
+
+        // Changing zfs tarball_sha256 is rejected.
+        let mut bad_zfs = base_lock.clone();
+        bad_zfs.zfs.tarball_sha256 = "2".repeat(64);
+        assert!(
+            verify_and_select_locked_pkgs(
+                &base_lock.arch_archive.snapshot_date,
+                &base_lock.repos,
+                &base_lock.packages,
+                &base_lock.zfs_build_packages,
+                &base_lock.zfs,
+                &bad_zfs
             )
             .is_err()
         );

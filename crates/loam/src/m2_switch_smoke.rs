@@ -5,14 +5,12 @@
 //! `user@1001.service` continuity, and genuine reboot persistence into Gen D
 //! from durable `/persist/var/lib/loam/deployments/authorized.json`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
-use loam_core::boot_auth::{
-    AUTHORIZED_REL_PATH, AuthorizedDeployments, DeploymentSlots, SEEDS_REL_DIR,
-};
+use loam_core::boot_auth::{AUTHORIZED_REL_PATH, AuthorizedDeployments, SEEDS_REL_DIR};
 use loam_core::jcs::to_jcs_bytes;
 use loam_core::manifests::BootSelection;
 use loam_core::rpc::{AgentPayload, AgentRequest, decode_base64, encode_base64};
@@ -201,24 +199,12 @@ pub(crate) fn build_live_switch_persist_disk(
     seed_a: &SignedCandidate,
     seed_d: &SignedCandidate,
 ) -> Result<PinnedTempScratchFile> {
-    let auth = AuthorizedDeployments {
-        format: 1,
-        revision: 1,
-        host: seed_a.manifest.host.clone(),
-        target: seed_a.manifest.target.clone(),
-        min_policy_epoch: 1,
-        deployments: BTreeMap::from([(
-            seed_a.boot_id.clone(),
-            DeploymentSlots {
-                current_confirmed: seed_a.sha256.clone(),
-                previous_confirmed: None,
-                pinned_fallback: None,
-                confirmed_tx: None,
-            },
-        )]),
-        retired_seeds: BTreeSet::new(),
-        pending_trial: None,
-    };
+    let auth = AuthorizedDeployments::new_initial(
+        &seed_a.manifest.host,
+        &seed_a.manifest.target,
+        &seed_a.boot_id,
+        &seed_a.sha256,
+    );
 
     let extra = BTreeMap::from([
         (

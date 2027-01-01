@@ -18,7 +18,7 @@ pub fn install_locked_base(
     keyring_filename: &str,
     pacman_invocations: &mut u64,
 ) -> Result<()> {
-    let work = Path::new("/tmp/loam-pacman");
+    let work = Path::new("/var/tmp/loam-pacman");
     let _ = fs::remove_dir_all(work);
     fs::create_dir_all(work)?;
     fs::create_dir_all(base_root)?;
@@ -58,8 +58,135 @@ pub fn install_locked_base(
         pacman_invocations,
     );
     let umount_res = unmount_chroot_api(base_root);
+    let _ = fs::remove_dir_all(work);
     install_res?;
     umount_res?;
+    Ok(())
+}
+
+/// Installs additional locked build-only Arch packages (such as
+/// `linux-lts-headers` and OpenZFS build dependencies) into an already
+/// populated ephemeral rootfs, asserting `pacman -Sp --needed` resolves to the
+/// exact `additional_packages` set (`M3_SPEC.md` §3.1).
+pub fn install_additional_locked_packages(
+    target_root: &Path,
+    locked_arch_dir: &Path,
+    additional_packages: &[LockedPkgSpec],
+    keyring_filename: &str,
+    pacman_invocations: &mut u64,
+) -> Result<()> {
+    ensure!(
+        !additional_packages.is_empty(),
+        "additional locked package list must not be empty"
+    );
+    let work = Path::new("/var/tmp/loam-pacman-extra");
+    let _ = fs::remove_dir_all(work);
+    fs::create_dir_all(work)?;
+
+    let res = (|| -> Result<()> {
+        let gpg_dir =
+            init_locked_gpgdir(work, &locked_arch_dir.join("core").join(keyring_filename))?;
+        let conf = work.join("pacman.conf");
+        write_offline_pacman_conf(&conf, locked_arch_dir)?;
+
+        verify_exact_additional_closure(
+            work,
+            &conf,
+            target_root,
+            additional_packages,
+            pacman_invocations,
+        )?;
+
+        let pkg_cache = work.join("pkg-cache");
+        fs::create_dir_all(&pkg_cache)?;
+        let pkg_names: Vec<&str> = additional_packages
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+
+        mount_chroot_api(target_root)?;
+        let install_res = run_pacman_install_needed(
+            &conf,
+            target_root,
+            &gpg_dir,
+            &pkg_cache,
+            &pkg_names,
+            pacman_invocations,
+        );
+        let umount_res = unmount_chroot_api(target_root);
+        install_res?;
+        umount_res?;
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(work);
+    res
+}
+
+fn verify_exact_additional_closure(
+    work: &Path,
+    conf: &Path,
+    target_root: &Path,
+    additional_packages: &[LockedPkgSpec],
+    pacman_invocations: &mut u64,
+) -> Result<()> {
+    let probe_db = work.join("probe-db");
+    crate::finalize::copy_tree(&target_root.join("var/lib/pacman"), &probe_db)
+        .context("copying target pacman DB for additional-package closure check")?;
+
+    let pkg_names: Vec<&str> = additional_packages
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    *pacman_invocations += 1;
+    let out = Command::new("/usr/bin/pacman")
+        .arg("--config")
+        .arg(conf)
+        .arg("--root")
+        .arg(target_root)
+        .arg("--dbpath")
+        .arg(&probe_db)
+        .args([
+            "--noconfirm",
+            "-Sp",
+            "--needed",
+            "--print-format",
+            "%r\t%n\t%v\t%l",
+        ])
+        .args(&pkg_names)
+        .output()
+        .context("running pacman -Sp --needed preflight check for zfs_build_packages")?;
+    ensure!(
+        out.status.success(),
+        "pacman -Sp --needed failed ({}):\nstdout: {}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut resolved = BTreeSet::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('\t').collect();
+        ensure!(cols.len() == 4, "malformed pacman -Sp line: '{trimmed}'");
+        let filename = cols[3].rsplit('/').next().unwrap_or(cols[3]).to_string();
+        resolved.insert(LockedPkgSpec {
+            repo: cols[0].to_string(),
+            name: cols[1].to_string(),
+            version: cols[2].to_string(),
+            filename,
+        });
+    }
+
+    let expected: BTreeSet<LockedPkgSpec> = additional_packages.iter().cloned().collect();
+    ensure!(
+        resolved == expected,
+        "resolved zfs_build_packages closure diverged from lock (extra={:?}, missing={:?})",
+        resolved.difference(&expected).collect::<Vec<_>>(),
+        expected.difference(&resolved).collect::<Vec<_>>()
+    );
     Ok(())
 }
 
@@ -211,6 +338,41 @@ fn run_pacman_install(
     Ok(())
 }
 
+fn run_pacman_install_needed(
+    conf: &Path,
+    target_root: &Path,
+    gpg_dir: &Path,
+    pkg_cache: &Path,
+    packages: &[&str],
+    pacman_invocations: &mut u64,
+) -> Result<()> {
+    *pacman_invocations += 1;
+    let out = Command::new("/usr/bin/pacman")
+        .env("SOURCE_DATE_EPOCH", "0")
+        .arg("--config")
+        .arg(conf)
+        .arg("--root")
+        .arg(target_root)
+        .arg("--dbpath")
+        .arg(target_root.join("var/lib/pacman"))
+        .arg("--gpgdir")
+        .arg(gpg_dir)
+        .arg("--cachedir")
+        .arg(pkg_cache)
+        .args(["--noconfirm", "-S", "--needed"])
+        .args(packages)
+        .output()
+        .context("running offline pacman -S --needed")?;
+    ensure!(
+        out.status.success(),
+        "offline pacman -S --needed failed ({}):\nstdout: {}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
 fn write_offline_pacman_conf(conf_path: &Path, arch_dir: &Path) -> Result<()> {
     let text = format!(
         "[options]\n\
@@ -229,7 +391,7 @@ fn write_offline_pacman_conf(conf_path: &Path, arch_dir: &Path) -> Result<()> {
     fs::write(conf_path, text).with_context(|| format!("writing {}", conf_path.display()))
 }
 
-fn mount_chroot_api(root: &Path) -> Result<()> {
+pub(crate) fn mount_chroot_api(root: &Path) -> Result<()> {
     for (src, rel, fstype, flags) in [
         (
             "proc",
@@ -262,7 +424,7 @@ fn mount_chroot_api(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn unmount_chroot_api(root: &Path) -> Result<()> {
+pub(crate) fn unmount_chroot_api(root: &Path) -> Result<()> {
     for rel in ["dev", "sys", "proc"] {
         let dst = root.join(rel);
         if dst.exists() {

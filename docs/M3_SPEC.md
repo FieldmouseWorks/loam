@@ -97,7 +97,7 @@ signing_key_fpr = "<exact verified signing subkey fingerprint from zfs-2.4.5.tar
 ```
 
 - `loam fetch-lock` downloads and verifies `zfs-2.4.5.tar.gz` + `.asc` into `/data/scratch/loam-m1/cache/zfs/` using subkey-pinned `sequoia-openpgp` verification against `fixtures/openzfs-release-keys.asc`.
-- `fixtures/seed.lock` pins the M3 Arch `2026-12-28` build & runtime packages: `linux-lts-headers 6.18.71-2`, `grub 2:2.16-1`, `efibootmgr 18-4`, `dosfstools 4.2-5`, `gptfdisk 1.0.10-3`, `mdadm 4.6-2`, `autoconf 2.73-1`, `automake 1.20-1`, `libtool 2.6.2-5`, `m4 1.4.21-2`, `make 4.4.1-3`, `libaio 0.3.113-5`, `libtirpc 1.3.8-1`, `bc 1.08.2-1`, `pahole 1:1.32-1`, and transitive closures (`TrustedOnly` PGP-verified).
+- `fixtures/seed.lock` pins the M3 Arch `2026-12-28` runtime closure (adding `grub 2:2.16-1`, `efibootmgr 18-4`, `dosfstools 4.2-5`, `gptfdisk 1.0.10-3`, `mdadm 4.6-2`, `openssh 10.6p2-1`, and transitive runtime deps, all `TrustedOnly` PGP-verified) plus the minimal 7 build-only `[[zfs_build_package]]` closure (`linux-lts-headers 6.18.71-2`, `make 4.4.1-3`, `bc 1.08.2-1`, `pahole 1:1.32-1`, `xxhash 0.8.4-1`, `guile 3.0.12-1`, `gc 8.2.12-2`; the upstream release tarball ships pre-generated autotools scripts, so `autoconf`/`automake`/`libtool`/`m4` are not required).
 
 ### 3.2 Deterministic OpenZFS Build, Finalization Order & Base Fingerprint (`I1`, `I3`)
 
