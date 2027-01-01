@@ -1,0 +1,79 @@
+{
+  "conary": "note v1",
+  "change": "23a2zvear304h4q4m76q9vjcyz",
+  "repo": {
+    "owner": "FieldmouseWorks",
+    "name": "loam"
+  },
+  "pr": 16,
+  "url": "https://github.com/FieldmouseWorks/loam/pull/16",
+  "summary": "m3: add core contracts, deterministic OpenZFS 2.4.5 build, and vendor surface audit",
+  "task": null,
+  "author": {
+    "kind": "agent",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "bd44a3361e5cc32645ff5cccbcb49a173b92b4857eb70e99275b648356116aa2",
+    "before": "ecf1be9d1c31d11a307629368d53eee0a2453763",
+    "after": "2760032c36d009f1be2dee138f9998eb3c8a1e7c",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1798767286000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "CodeQL",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/runs/164333651387"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/53069507113/job/164333460150"
+    },
+    {
+      "kind": "ci",
+      "check": "cargo",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/53069506987/job/164333460001"
+    },
+    {
+      "kind": "ci",
+      "check": "Analyze (actions)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/53069503374/job/164333453644"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#16)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/53069507113"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#16)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/53069507113"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#16)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/53069507113"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#16)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/53069507113"
+    }
+  ]
+}

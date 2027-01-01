@@ -1,0 +1,91 @@
+{
+  "conary": "note v1",
+  "change": "3p2v3y18x8c2df2sr109hj0wfp",
+  "repo": {
+    "owner": "FieldmouseWorks",
+    "name": "loam"
+  },
+  "pr": 15,
+  "url": "https://github.com/FieldmouseWorks/loam/pull/15",
+  "summary": "ci: remove Conary gate, negative judge, and attestation workflows",
+  "task": null,
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "56190c426a175669d5e82994f33e2a63d7dea629610559993207982e188702aa",
+    "before": "e7c5389a6d72d2016b13516f5eb4677d5e260647",
+    "after": "ecf1be9d1c31d11a307629368d53eee0a2453763",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1798766993000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "CodeQL",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/runs/164332535328"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/53069170753/job/164332373858"
+    },
+    {
+      "kind": "ci",
+      "check": "cargo",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/53069170710/job/164332372600"
+    },
+    {
+      "kind": "ci",
+      "check": "Analyze (actions)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/53069167778/job/164332367622"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#15)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/53069170753"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#15)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/53069170753"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#15)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/53069170753"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#15)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/53069170753"
+    },
+    {
+      "kind": "ci",
+      "check": "conary/gate",
+      "result": "fail",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/53069226448"
+    },
+    {
+      "kind": "ci",
+      "check": "conary/gate",
+      "result": "fail",
+      "source": "https://github.com/FieldmouseWorks/loam/actions/runs/53069309798"
+    }
+  ]
+}
