@@ -377,16 +377,25 @@ pub fn probe_block_devs_by_serial_under(
             continue;
         }
         let p = entry.path();
-        let observed = fs::read_to_string(p.join("serial"))
-            .or_else(|_| fs::read_to_string(p.join("device/serial")))
-            .ok()
-            .map(|s| s.trim().to_string());
+        let observed = match read_optional_sysfs_serial(&p.join("serial"))? {
+            Some(s) => Some(s),
+            None => read_optional_sysfs_serial(&p.join("device/serial"))?,
+        };
         if observed.as_deref() == Some(serial) {
             found.push(PathBuf::from("/dev").join(name));
         }
     }
     found.sort();
     Ok(found)
+}
+
+fn read_optional_sysfs_serial(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(s) => Ok(Some(s.trim().to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow::Error::new(e)
+            .context(format!("reading block device serial {}", path.display()))),
+    }
 }
 
 /// Scans `/sys/block` once for block devices matching `serial` (`R2-2`).

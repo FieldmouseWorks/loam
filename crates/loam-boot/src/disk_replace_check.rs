@@ -819,6 +819,17 @@ config:
 
         // Missing /sys/block directory MUST fail closed (never Ok(false)).
         assert!(serial_is_attached_under(&sys_block.join("nonexistent"), "loam-disk-a2").is_err());
+
+        // R2-2: Unreadable per-device serial attribute (non-NotFound error, e.g. EISDIR)
+        // MUST fail closed instead of returning Ok(false) confirmed absence.
+        let unreadable_root = base.join(format!("r2-2-unreadable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&unreadable_root);
+        fs::create_dir_all(unreadable_root.join("vdc/serial")).unwrap();
+        let err = serial_is_attached_under(&unreadable_root, "loam-disk-a2")
+            .expect_err("non-NotFound serial read error must fail closed");
+        assert!(format!("{err:#}").contains("reading block device serial"));
+
+        let _ = fs::remove_dir_all(&unreadable_root);
         let _ = fs::remove_dir_all(&sys_block);
     }
 
