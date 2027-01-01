@@ -258,9 +258,9 @@ fn admit_and_stage_loop(
             .map_err(|e| SwitchError::operational(format!("acquiring authorized.lock: {e}")))?;
             let auth = load_authorized_from_persist(persist_root)
                 .map_err(|e| SwitchError::rejected(format!("{e:#}")))?;
-            if auth.pending_trial.is_some() {
+            if auth.trial.is_some() {
                 return Err(SwitchError::rejected(
-                    "live switch refused while pending_trial is armed",
+                    "live switch refused while a trial record is active",
                 ));
             }
             let slots = auth
@@ -379,9 +379,9 @@ fn try_admit_under_locks(
     if authorized.revision != expected_revision {
         return Ok(LockAdmitStep::RetryRevisionDrift);
     }
-    if authorized.pending_trial.is_some() {
+    if authorized.trial.is_some() {
         return Err(SwitchError::rejected(
-            "live switch refused while pending_trial is armed",
+            "live switch refused while a trial record is active",
         ));
     }
     let slots = authorized

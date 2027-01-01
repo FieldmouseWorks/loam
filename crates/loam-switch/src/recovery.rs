@@ -915,11 +915,15 @@ mod tests {
         let boot_id = format!("sha256:{}", "a".repeat(64));
         let tx_id = "2".repeat(32);
         let auth = AuthorizedDeployments {
-            format: 1,
+            format: loam_core::boot_auth::AUTHORIZED_FORMAT,
             revision: 2,
             host: "m1-lab".into(),
             target: "x86_64-linux-gnu".into(),
             min_policy_epoch: 1,
+            min_rescue_epoch: 1,
+            active_boot_id: boot_id.clone(),
+            previous_boot_id: None,
+            pinned_boot_id: None,
             deployments: BTreeMap::from([(
                 boot_id.clone(),
                 DeploymentSlots {
@@ -932,8 +936,9 @@ mod tests {
                     }),
                 },
             )]),
+            staged_boots: BTreeMap::new(),
             retired_seeds: BTreeSet::new(),
-            pending_trial: None,
+            trial: None,
         };
         let mut st = TxState {
             schema: crate::state::TX_STATE_SCHEMA,

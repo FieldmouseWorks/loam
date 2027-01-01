@@ -87,6 +87,18 @@ sha256 = "e8e8f0a79da23a7526aea34f2da59e96ea8f51e4ef5e5a3831f71f41e63a495e"
 cargo_lock_sha256 = "9f9426b79a4cb047bffbef50c1434a74e56f3eb398cc2e18bc1cdb5a0c8c8214"
 rustc_version = "1.100.1"
 
+
+[zfs]
+version = "2.4.5"
+tarball_url = "https://github.com/openzfs/zfs/releases/download/zfs-2.4.5/zfs-2.4.5.tar.gz"
+tarball_filename = "zfs-2.4.5.tar.gz"
+tarball_sha256 = "d67b9492c4457e0825fe9265e5a5fd4d7563b0d0a75ca91e5bcf9674f1d3dfec"
+sig_url = "https://github.com/openzfs/zfs/releases/download/zfs-2.4.5/zfs-2.4.5.tar.gz.asc"
+sig_filename = "zfs-2.4.5.tar.gz.asc"
+sig_sha256 = "da4a06ba490238dae31f9d9526ff35100ebb29485380ae19a4c14bf8c16aaa80"
+signing_key_file = "openzfs-release-keys.asc"
+signing_key_fpr = "4F3BA9AB6D1F8D683DC2DFB56AD860EED4598027"
+
 [[package]]
 repo = "core"
 name = "acl"
@@ -287,12 +299,39 @@ pgpsig_sha256 = "1ee58a31caa30784e8bc0f157542599c1fae3380fd0b4d8290d720598db6e68
 
 [[package]]
 repo = "core"
+name = "dosfstools"
+arch = "x86_64"
+version = "4.2-5"
+filename = "dosfstools-4.2-5-x86_64.pkg.tar.zst"
+sha256 = "03a7d8bd939a80418d9744afad00c22b91c4b411bdf9662744647c383a0ec503"
+pgpsig_sha256 = "2fd07bfe4424f016b9af1e39f05ed3b67c860cd84f1520f87dcb4a4a3981fa86"
+
+[[package]]
+repo = "core"
 name = "e2fsprogs"
 arch = "x86_64"
 version = "1.47.4-1"
 filename = "e2fsprogs-1.47.4-1-x86_64.pkg.tar.zst"
 sha256 = "a78971bbbe0ae89d15a0cbbc952e64462edc5a6f991c1bb9cefd0539ca548bd4"
 pgpsig_sha256 = "32ea0aa46f7f3e822d0ef6533e6a3d13bdfbd935a678cd2b46f38b97ce49d1ec"
+
+[[package]]
+repo = "core"
+name = "efibootmgr"
+arch = "x86_64"
+version = "18-4"
+filename = "efibootmgr-18-4-x86_64.pkg.tar.zst"
+sha256 = "1e6166d0024f3f0de37919a51f5c00981e42e6e087937858cf82f30edf71f17e"
+pgpsig_sha256 = "fa81ff2cfeb237c2ba7bd65d0d2d0bb79c05101135b502151b7d3fa4997f7d17"
+
+[[package]]
+repo = "core"
+name = "efivar"
+arch = "x86_64"
+version = "39-2"
+filename = "efivar-39-2-x86_64.pkg.tar.zst"
+sha256 = "9bfa2152203237d61f0e41819572e2fe19e9cf5613442b24f5f02573ab030e74"
+pgpsig_sha256 = "f2dab488d63fdc43de3b3a94a52e08adef6cae311e2be37c2b36aebc7b0c27da"
 
 [[package]]
 repo = "core"
@@ -367,6 +406,15 @@ sha256 = "bf1bd9d2f096f1446a645a89a26663371ab6ef78a8ed4b1c3f006b60569a2e28"
 pgpsig_sha256 = "f73ce63a5eb2ce5e6846c80b869adcc6547223dabb3aad0f7f5dda5b33138933"
 
 [[package]]
+repo = "extra"
+name = "git"
+arch = "x86_64"
+version = "2.98.0-1"
+filename = "git-2.98.0-1-x86_64.pkg.tar.zst"
+sha256 = "ce7f9bce182d9788b353aca88ee11fc71a88042f8db57f77bf14a2d6d1ec125b"
+pgpsig_sha256 = "4ebe2a1d1f867708c79c694be1c7d4828ef2c4a5a40291f3434a01dd0c474229"
+
+[[package]]
 repo = "core"
 name = "glib2"
 arch = "x86_64"
@@ -430,6 +478,15 @@ sha256 = "b3899143ff1caf8d6ddc1957d6ad0a664a6e9bb2b8da75d322c977130d11f1a4"
 pgpsig_sha256 = "9cba6177a402f08d623f19833a66f8ad70bd991170d0d9773f3ea6cb536ce111"
 
 [[package]]
+repo = "extra"
+name = "gptfdisk"
+arch = "x86_64"
+version = "1.0.10-3"
+filename = "gptfdisk-1.0.10-3-x86_64.pkg.tar.zst"
+sha256 = "5f034b29c05c739671cabc4fcdaf42b9c5c21c2617302d73ff4fdc9c05141bf4"
+pgpsig_sha256 = "449d50687aacbd07cb8c0c51ab71f3e5d3467a93160d69fe3a9a027c880e4f22"
+
+[[package]]
 repo = "core"
 name = "grep"
 arch = "x86_64"
@@ -437,6 +494,15 @@ version = "3.12-2"
 filename = "grep-3.12-2-x86_64.pkg.tar.zst"
 sha256 = "9dd8a5dad99e8d388b1fb1406919de218d30c7e49924f615a12d3f2deaaecfe2"
 pgpsig_sha256 = "4f9eec95225d793bd22477c340c4209ab08ae8b97221116ebc8080c4a70e0e9c"
+
+[[package]]
+repo = "core"
+name = "grub"
+arch = "x86_64"
+version = "2:2.16-1"
+filename = "grub-2:2.16-1-x86_64.pkg.tar.zst"
+sha256 = "ba96d8453efb54ec909a5d11598b8032c5b30c6654170bd5e6438d4b01bc0ffd"
+pgpsig_sha256 = "58ca870dc9febb0eca030c431fa973c2b09c0b646e1362d5c861389f820e02eb"
 
 [[package]]
 repo = "core"
@@ -566,6 +632,15 @@ pgpsig_sha256 = "499b7cc621320bce17d1eff4db6c3be3f49804c84909d158bb033f9b9de92ad
 
 [[package]]
 repo = "core"
+name = "libaio"
+arch = "x86_64"
+version = "0.3.113-5"
+filename = "libaio-0.3.113-5-x86_64.pkg.tar.zst"
+sha256 = "e746fdedefa9987ad06e918af78976917aba780be8ac51d22dcb9ded324a84ab"
+pgpsig_sha256 = "a54945f3bf1d4d6b9012a9182a72349a3fc0e21ae3c8a2dd564c7f391d9b2cf2"
+
+[[package]]
+repo = "core"
 name = "libarchive"
 arch = "x86_64"
 version = "3.8.12-2"
@@ -617,6 +692,15 @@ version = "1.0-1"
 filename = "libcap-ng-1.0-1-x86_64.pkg.tar.zst"
 sha256 = "df8b527046626a5d7365c63d02d5183ac6ed8ea6d190f7a3ab65c624e29a2d35"
 pgpsig_sha256 = "3c29845becf91ea3e8a5dd684145684862b5d3f5422a6c48e1461ea77f099f10"
+
+[[package]]
+repo = "core"
+name = "libedit"
+arch = "x86_64"
+version = "20260512_3.1-1"
+filename = "libedit-20260512_3.1-1-x86_64.pkg.tar.zst"
+sha256 = "70cb736e4fdee330cd0dfab45875f6ea378ae819958dd15748c300b8d7285b42"
+pgpsig_sha256 = "6f61da87117c55f2eef074dc61bb9aa33539e0b80edb2e0e7be9af98e2609f61"
 
 [[package]]
 repo = "core"
@@ -907,6 +991,15 @@ sha256 = "15dc6bd2f3a2ee17fcd79a14325e9e0037722a592b2bdc55e1665d92112eaa51"
 pgpsig_sha256 = "2b33cf5ff95d0a669aceae8bb88abd2c3374f2e4ee4ea4402b771df4c483f719"
 
 [[package]]
+repo = "extra"
+name = "libsysprof-capture"
+arch = "x86_64"
+version = "51.0-1"
+filename = "libsysprof-capture-51.0-1-x86_64.pkg.tar.zst"
+sha256 = "4076158a6db4137615c241a7019309f8be3ceab9e5f91291385c4fb41a7c2921"
+pgpsig_sha256 = "f8abb60bfba64fb79493b5e214334c51c55e4f59b2aacb01789e8e12a19c9e07"
+
+[[package]]
 repo = "core"
 name = "libtasn1"
 arch = "x86_64"
@@ -1015,6 +1108,15 @@ sha256 = "96c82cf332798ce46b5abf664b57b70dee78a263b6cac3e1bd15e141b16046c5"
 pgpsig_sha256 = "5e5092ff495b9e1a3e396d414ac54339e42a51375108552748e375479290cbed"
 
 [[package]]
+repo = "extra"
+name = "lmdb"
+arch = "x86_64"
+version = "0.9.35-1"
+filename = "lmdb-0.9.35-1-x86_64.pkg.tar.zst"
+sha256 = "50ae8083860e1ffadf4fab3c173a043fd97be41f5ceda7d2e77c528cd84d2386"
+pgpsig_sha256 = "82c1506e2e79a60816e87b4fb1dd06d0edd6cda2788b4a7f6425f72b4bfd4872"
+
+[[package]]
 repo = "core"
 name = "lz4"
 arch = "x86_64"
@@ -1022,6 +1124,15 @@ version = "1:1.11.1-1"
 filename = "lz4-1:1.11.1-1-x86_64.pkg.tar.zst"
 sha256 = "38ba71e406d8aae5bf90423959163e7a60933a0c0a540e84f32fdee02ca769e3"
 pgpsig_sha256 = "3f777db0613c75e8690873eb0d7fcbb9c62ac77a2c61d6cb3038f13c7a2dcdfa"
+
+[[package]]
+repo = "core"
+name = "mdadm"
+arch = "x86_64"
+version = "4.6-2"
+filename = "mdadm-4.6-2-x86_64.pkg.tar.zst"
+sha256 = "17b2091ae3c0644e452783ec889d90e0814fd19d17989e184fcad1c73ae1aa76"
+pgpsig_sha256 = "d82ebab458b41fe29fb097e017a3df6a61c0ef9746b5550a4f2b56d585cc8915"
 
 [[package]]
 repo = "core"
@@ -1069,6 +1180,15 @@ sha256 = "679138a8405ca383aba7836d54fdc282db9394b7dc23c097b8965f70119adf13"
 pgpsig_sha256 = "f12ebb9488ac9190793201397136631c48134972ffe1e268b937864f5a42a099"
 
 [[package]]
+repo = "extra"
+name = "nftables"
+arch = "x86_64"
+version = "1:1.1.7-3"
+filename = "nftables-1:1.1.7-3-x86_64.pkg.tar.zst"
+sha256 = "5a25cfdb19c370d01cfe81ce8c1e2e1fa9a2e05d51d1417578e8c425893a5b29"
+pgpsig_sha256 = "ba212826dd4228d60b23e0d7817b0f244f988bbdaad4e1d37ea09dbbe5716795"
+
+[[package]]
 repo = "core"
 name = "npth"
 arch = "x86_64"
@@ -1076,6 +1196,15 @@ version = "1.8-1"
 filename = "npth-1.8-1-x86_64.pkg.tar.zst"
 sha256 = "2f045edab9f7fd2c04667c5ba7f70c47da7b6fcfe87a99a857ab7ef5a12f39b4"
 pgpsig_sha256 = "09176d247c5d7d68a6feafebdf893c2e5dbe55bcde45ea1450f4d017815ec75c"
+
+[[package]]
+repo = "core"
+name = "openssh"
+arch = "x86_64"
+version = "10.6p2-1"
+filename = "openssh-10.6p2-1-x86_64.pkg.tar.zst"
+sha256 = "0031b2ae2d65211c8f85f0212277b420f8aa1e051e817de6b86cbfe3da016106"
+pgpsig_sha256 = "408da8a0d706f63f866d57d7529ff83b354439029636d02168b4cc94d0066b03"
 
 [[package]]
 repo = "core"
@@ -1157,6 +1286,33 @@ version = "5.44.0-1"
 filename = "perl-5.44.0-1-x86_64.pkg.tar.zst"
 sha256 = "f7170b9ac09dfc4d46decd5e953888a379215af0207e361bbd426efa53968c70"
 pgpsig_sha256 = "ab13249544e71e8f128494e2c24a0389b8ff4230319c37238ac71d08870ed740"
+
+[[package]]
+repo = "extra"
+name = "perl-error"
+arch = "any"
+version = "0.17032-1"
+filename = "perl-error-0.17032-1-any.pkg.tar.zst"
+sha256 = "cf6ba24f25a04debc5c09b8a7d25d01ff5761e5675c57ae01ca11ccb940bf35c"
+pgpsig_sha256 = "ac913cbe7e3e757673ac0809285d6d2c236648d831416034c31119caeed8d3f0"
+
+[[package]]
+repo = "extra"
+name = "perl-mailtools"
+arch = "any"
+version = "2.22-3"
+filename = "perl-mailtools-2.22-3-any.pkg.tar.zst"
+sha256 = "d93f6c122fa2301c2bd02095b8aaf9c225b5f26f64bb25d2199bfa9a1d3f47ba"
+pgpsig_sha256 = "3bf340c8444991d8d8a16193da0f45f40245491adafeb82f8a82f1e2fb667ef8"
+
+[[package]]
+repo = "extra"
+name = "perl-timedate"
+arch = "any"
+version = "2.40-1"
+filename = "perl-timedate-2.40-1-any.pkg.tar.zst"
+sha256 = "aaa36e5406e45fb09aaf5337a897cca556fbdb307d0cddc421a7120ea8ccb482"
+pgpsig_sha256 = "bb1c4c2e4358e404c90ad55ba56be198368baf6647eb680c245ffce01a0ded34"
 
 [[package]]
 repo = "core"
@@ -1330,6 +1486,15 @@ sha256 = "a56796509f9b9e953e31b2fbeef5ae6bb61bff7e3e84cde3f4184581e9eb810c"
 pgpsig_sha256 = "368e7266fdf499c0c5a6775588eb85587ea30168f8ba3a42451e53d77e06e5e9"
 
 [[package]]
+repo = "extra"
+name = "zlib-ng"
+arch = "x86_64"
+version = "2.3.3-1"
+filename = "zlib-ng-2.3.3-1-x86_64.pkg.tar.zst"
+sha256 = "52971dcf5ca5e763a070518da9d615be52ea8f645fd44ee323211b6251d1cc67"
+pgpsig_sha256 = "64e21f43c06cb7827f04e09a12fc99bfb3092c38433fd2cf3f0026f97560b306"
+
+[[package]]
 repo = "core"
 name = "zstd"
 arch = "x86_64"
@@ -1338,74 +1503,65 @@ filename = "zstd-1.6.0-1-x86_64.pkg.tar.zst"
 sha256 = "db992d0d45957537d9839328060eea985cb30981622f3f9f71b70092ec203b7e"
 pgpsig_sha256 = "a0c21d51a2684d99ae4aa99cc056f9bb5a7daea1d6b1901c4982ca404c3d1dc3"
 
-[[package]]
+[[zfs_build_package]]
 repo = "extra"
-name = "git"
+name = "bc"
 arch = "x86_64"
-version = "2.98.0-1"
-filename = "git-2.98.0-1-x86_64.pkg.tar.zst"
-sha256 = "ce7f9bce182d9788b353aca88ee11fc71a88042f8db57f77bf14a2d6d1ec125b"
-pgpsig_sha256 = "4ebe2a1d1f867708c79c694be1c7d4828ef2c4a5a40291f3434a01dd0c474229"
+version = "1.08.2-1"
+filename = "bc-1.08.2-1-x86_64.pkg.tar.zst"
+sha256 = "b9e5f0d61a674c9be1a0608f3fcab766d989d9a002c37e55a74ccfc8e87027ab"
+pgpsig_sha256 = "6c2271ba6dcf69c016d9b83fbc19944590c287ee34c5bc6c4accd0a39afbc2e7"
 
-[[package]]
-repo = "extra"
-name = "libsysprof-capture"
+[[zfs_build_package]]
+repo = "core"
+name = "gc"
 arch = "x86_64"
-version = "51.0-1"
-filename = "libsysprof-capture-51.0-1-x86_64.pkg.tar.zst"
-sha256 = "4076158a6db4137615c241a7019309f8be3ceab9e5f91291385c4fb41a7c2921"
-pgpsig_sha256 = "f8abb60bfba64fb79493b5e214334c51c55e4f59b2aacb01789e8e12a19c9e07"
+version = "8.2.12-2"
+filename = "gc-8.2.12-2-x86_64.pkg.tar.zst"
+sha256 = "36466ac8ce4ac0e65662bf67eab83ed2110bff368b2a2c2cc3574e7a4647d89d"
+pgpsig_sha256 = "8d89fbbe061d52d6167f741a872e46e6b0e87879a3ef8ae993cae5ee42e724d3"
 
-[[package]]
-repo = "extra"
-name = "lmdb"
+[[zfs_build_package]]
+repo = "core"
+name = "guile"
 arch = "x86_64"
-version = "0.9.35-1"
-filename = "lmdb-0.9.35-1-x86_64.pkg.tar.zst"
-sha256 = "50ae8083860e1ffadf4fab3c173a043fd97be41f5ceda7d2e77c528cd84d2386"
-pgpsig_sha256 = "82c1506e2e79a60816e87b4fb1dd06d0edd6cda2788b4a7f6425f72b4bfd4872"
+version = "3.0.12-1"
+filename = "guile-3.0.12-1-x86_64.pkg.tar.zst"
+sha256 = "e97bf2ab63df92f91a4b3d34a4f25fa5f504573430647586e1e37fa3ed1f4f8d"
+pgpsig_sha256 = "031b1cbe081e93a74f7ca74c1d291ac9f5b268df894124771534a4d79ac6b67f"
 
-[[package]]
-repo = "extra"
-name = "nftables"
+[[zfs_build_package]]
+repo = "core"
+name = "linux-lts-headers"
 arch = "x86_64"
-version = "1:1.1.7-3"
-filename = "nftables-1:1.1.7-3-x86_64.pkg.tar.zst"
-sha256 = "5a25cfdb19c370d01cfe81ce8c1e2e1fa9a2e05d51d1417578e8c425893a5b29"
-pgpsig_sha256 = "ba212826dd4228d60b23e0d7817b0f244f988bbdaad4e1d37ea09dbbe5716795"
+version = "6.18.71-2"
+filename = "linux-lts-headers-6.18.71-2-x86_64.pkg.tar.zst"
+sha256 = "4f72b21948fe790a7df8cb9053466f7287f3f50524eba7a7929f05d3c425369a"
+pgpsig_sha256 = "c12fec936a9c446d39d762b3b82e639c741ca20af1caac1ab696c07f2d606169"
 
-[[package]]
-repo = "extra"
-name = "perl-error"
-arch = "any"
-version = "0.17032-1"
-filename = "perl-error-0.17032-1-any.pkg.tar.zst"
-sha256 = "cf6ba24f25a04debc5c09b8a7d25d01ff5761e5675c57ae01ca11ccb940bf35c"
-pgpsig_sha256 = "ac913cbe7e3e757673ac0809285d6d2c236648d831416034c31119caeed8d3f0"
-
-[[package]]
-repo = "extra"
-name = "perl-mailtools"
-arch = "any"
-version = "2.22-3"
-filename = "perl-mailtools-2.22-3-any.pkg.tar.zst"
-sha256 = "d93f6c122fa2301c2bd02095b8aaf9c225b5f26f64bb25d2199bfa9a1d3f47ba"
-pgpsig_sha256 = "3bf340c8444991d8d8a16193da0f45f40245491adafeb82f8a82f1e2fb667ef8"
-
-[[package]]
-repo = "extra"
-name = "perl-timedate"
-arch = "any"
-version = "2.40-1"
-filename = "perl-timedate-2.40-1-any.pkg.tar.zst"
-sha256 = "aaa36e5406e45fb09aaf5337a897cca556fbdb307d0cddc421a7120ea8ccb482"
-pgpsig_sha256 = "bb1c4c2e4358e404c90ad55ba56be198368baf6647eb680c245ffce01a0ded34"
-
-[[package]]
-repo = "extra"
-name = "zlib-ng"
+[[zfs_build_package]]
+repo = "core"
+name = "make"
 arch = "x86_64"
-version = "2.3.3-1"
-filename = "zlib-ng-2.3.3-1-x86_64.pkg.tar.zst"
-sha256 = "52971dcf5ca5e763a070518da9d615be52ea8f645fd44ee323211b6251d1cc67"
-pgpsig_sha256 = "64e21f43c06cb7827f04e09a12fc99bfb3092c38433fd2cf3f0026f97560b306"
+version = "4.4.1-3"
+filename = "make-4.4.1-3-x86_64.pkg.tar.zst"
+sha256 = "b03efac9175b986a5f29302336fb1271874464644de3191e6a40079eb8cc5276"
+pgpsig_sha256 = "2663c270c1a72183d040bfe01ab56ec47ffac1a41d7ad458f7d18bb4958f1d0c"
+
+[[zfs_build_package]]
+repo = "extra"
+name = "pahole"
+arch = "x86_64"
+version = "1:1.32-1"
+filename = "pahole-1:1.32-1-x86_64.pkg.tar.zst"
+sha256 = "3107fa7ceb378a05bd964a66a44b3350bb2cc8c9735fd01453c83c987794520a"
+pgpsig_sha256 = "4207d24e31cf1b2582097fbaaf11af6cac7642582c4cc52fda9527825023d0c8"
+
+[[zfs_build_package]]
+repo = "extra"
+name = "xxhash"
+arch = "x86_64"
+version = "0.8.4-1"
+filename = "xxhash-0.8.4-1-x86_64.pkg.tar.zst"
+sha256 = "ef60bad0552de3eb8a0e1e2a07eb1bcaceaa771a5f36401a2cf0de135ffcc72b"
+pgpsig_sha256 = "1cf41ca0f8dab11105a3b09f4f7ebdc19f2c0f42ad0ada7a1ff1a12aca784358"

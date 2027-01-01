@@ -16,7 +16,7 @@ use loam_core::boot_auth::{
     SEEDS_REL_DIR, compute_boot_id,
 };
 use loam_core::durable::{
-    BoundedFlock, read_confined_root_owned_file_under, write_atomic_durable_under,
+    BoundedFlock, kernel_boot_id, read_confined_root_owned_file_under, write_atomic_durable_under,
 };
 use loam_core::manifests::{BootMode, BootSelection};
 use loam_core::seed::{
@@ -179,14 +179,24 @@ fn load_and_resolve_authorized(
     let retained_slots = authorized.all_retained_slots();
     let min_policy_epoch = authorized.min_policy_epoch;
 
-    let resolution = authorized.resolve_boot(loam_boot, fallback).map_err(|e| {
+    let live_kboot = kernel_boot_id().map_err(|e| {
         InitFailure::simple(
-            "resolve_boot_id",
-            "boot_id_not_authorized",
+            "kernel_boot_id",
+            "kernel_boot_id_error",
             None,
             format!("{e:#}"),
         )
     })?;
+    let resolution = authorized
+        .resolve_boot(loam_boot, fallback, &live_kboot)
+        .map_err(|e| {
+            InitFailure::simple(
+                "resolve_boot_id",
+                "boot_id_not_authorized",
+                None,
+                format!("{e:#}"),
+            )
+        })?;
 
     if resolution.mutated_authorized {
         let updated_bytes = authorized.to_canonical_bytes().map_err(|e| {

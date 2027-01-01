@@ -16,7 +16,7 @@ use crate::scratch::{
 use crate::spike0::extract_report_json;
 
 pub const EXPECTED_KERNEL_RELEASE: &str = "6.18.71-2-lts";
-const BUILDER_TIMEOUT: Duration = Duration::from_secs(300);
+const BUILDER_TIMEOUT: Duration = Duration::from_secs(1200);
 const GUEST_TARGET: &str = "x86_64-unknown-linux-gnu";
 
 /// Builds an FHS-linked workspace binary (`loam-init` or `loam-agent`) offline

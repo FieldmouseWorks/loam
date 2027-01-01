@@ -491,11 +491,26 @@ fn stage_builder_inputs(
             })
         })
         .collect();
+    let locked_zfs_bld: Vec<serde_json::Value> = lock
+        .zfs_build_packages
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "repo": p.repo,
+                "name": p.name,
+                "version": p.version,
+                "filename": p.filename,
+            })
+        })
+        .collect();
     let req = serde_json::json!({
         "target": lock.target,
         "expected_kernel_release": EXPECTED_KERNEL_RELEASE,
         "keyring_filename": keyring_filename,
         "packages": locked_pkgs,
+        "zfs_version": lock.zfs.version,
+        "zfs_tarball_filename": lock.zfs.tarball_filename,
+        "zfs_build_packages": locked_zfs_bld,
         "rust_toolchain": lock.rustup_offline_fixture.toolchain,
         "app_name": app_ref.app,
         "app_binary_rel": app_ref.rel_path,
@@ -590,6 +605,29 @@ pub(crate) fn stage_locked_mirror_hardlinks(
             hardlink_to_new_scratch_file(sig_src, &repo_dir.join(format!("{}.sig", pkg.filename)))?;
         verify_file_sha256(&dst_sig, &pkg.pgpsig_sha256)?;
     }
+    for pkg in &lock.zfs_build_packages {
+        let repo_dir = ensure_confined_dir(&arch_dst.join(&pkg.repo))?;
+        let pkg_src = verified
+            .zfs_build_packages
+            .get(&pkg.name)
+            .context("verified zfs_build pkg missing")?;
+        let sig_src = verified
+            .zfs_build_signatures
+            .get(&pkg.name)
+            .context("verified zfs_build sig missing")?;
+        let dst_pkg = hardlink_to_new_scratch_file(pkg_src, &repo_dir.join(&pkg.filename))?;
+        verify_file_sha256(&dst_pkg, &pkg.sha256)?;
+        let dst_sig =
+            hardlink_to_new_scratch_file(sig_src, &repo_dir.join(format!("{}.sig", pkg.filename)))?;
+        verify_file_sha256(&dst_sig, &pkg.pgpsig_sha256)?;
+    }
+
+    let zfs_dst = ensure_confined_dir(&in_dir.join("locked-zfs"))?;
+    let dst_zfs = hardlink_to_new_scratch_file(
+        &verified.zfs_tarball,
+        &zfs_dst.join(&lock.zfs.tarball_filename),
+    )?;
+    verify_file_sha256(&dst_zfs, &lock.zfs.tarball_sha256)?;
 
     let rustup_dst = ensure_confined_dir(&in_dir.join("locked-rustup"))?;
     let r = &lock.rustup_offline_fixture;

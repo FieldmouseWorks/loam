@@ -1,12 +1,12 @@
 //! Shared unit constructors, config mutation helpers, and isolated writable
 //! `/persist` ext4 disk builders for Milestone 2 (`loam test --tier m2`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use loam_core::boot_auth::{AuthorizedDeployments, DeploymentSlots, PendingTrial};
+use loam_core::boot_auth::{AuthorizedDeployments, DeploymentSlots, TrialPhase, TrialRecord};
 use loam_core::etc_reconcile::{ETC_MANIFEST_SCHEMA, EtcManifest, EtcManifestEntry};
 use loam_core::jcs::to_jcs_bytes;
 use loam_core::rpc::encode_base64;
@@ -130,10 +130,13 @@ fn format_e1_e2_disks(
         "m2-e2-hard-reset",
     )?;
     let mut trial_auth = auth_a.clone();
-    trial_auth.pending_trial = Some(PendingTrial {
+    trial_auth.trial = Some(TrialRecord {
+        trial_id: M2_TRIAL_ID.to_string(),
         boot_id: all.seed_trial_b.boot_id.clone(),
         seed_sha256: all.seed_trial_b.sha256.clone(),
-        trial_id: M2_TRIAL_ID.to_string(),
+        armed_from_boot_id: auth_a.active_boot_id.clone(),
+        phase: TrialPhase::Armed,
+        kernel_boot_id: None,
     });
     let e2_trial = mk_disk(
         appliance,
@@ -328,35 +331,22 @@ fn format_e8_live_disk(
     // running deployment and rejected SOLELY because of the separate retained
     // fallback's narrower read range, while upgrading the running slot to
     // epoch 2 (`ep2_a` -> `ep2_b`) still ratchets `min_policy_epoch` from 1 to 2!
-    let auth_e8_live = AuthorizedDeployments {
-        format: 1,
-        revision: 1,
-        host: all.seed_e8_wide_a.manifest.host.clone(),
-        target: all.seed_e8_wide_a.manifest.target.clone(),
-        min_policy_epoch: 1,
-        deployments: BTreeMap::from([
-            (
-                all.seed_e8_wide_a.boot_id.clone(),
-                DeploymentSlots {
-                    current_confirmed: all.seed_e8_wide_a.sha256.clone(),
-                    previous_confirmed: None,
-                    pinned_fallback: None,
-                    confirmed_tx: None,
-                },
-            ),
-            (
-                all.seed_e8_narrow_ep2.boot_id.clone(),
-                DeploymentSlots {
-                    current_confirmed: all.seed_e8_narrow_ep2.sha256.clone(),
-                    previous_confirmed: None,
-                    pinned_fallback: None,
-                    confirmed_tx: None,
-                },
-            ),
-        ]),
-        retired_seeds: BTreeSet::new(),
-        pending_trial: None,
-    };
+    let mut auth_e8_live = AuthorizedDeployments::new_initial(
+        &all.seed_e8_wide_a.manifest.host,
+        &all.seed_e8_wide_a.manifest.target,
+        &all.seed_e8_wide_a.boot_id,
+        &all.seed_e8_wide_a.sha256,
+    );
+    auth_e8_live.previous_boot_id = Some(all.seed_e8_narrow_ep2.boot_id.clone());
+    auth_e8_live.deployments.insert(
+        all.seed_e8_narrow_ep2.boot_id.clone(),
+        DeploymentSlots {
+            current_confirmed: all.seed_e8_narrow_ep2.sha256.clone(),
+            previous_confirmed: None,
+            pinned_fallback: None,
+            confirmed_tx: None,
+        },
+    );
     mk_disk(
         appliance,
         run_dir,
@@ -399,6 +389,7 @@ fn format_e8_disks(
     let e8_live = format_e8_live_disk(appliance, run_dir, all)?;
 
     let mut wrong_auth = auth_a.clone();
+    wrong_auth.previous_boot_id = Some(M2_WRONG_BOOT_ID.to_string());
     wrong_auth.deployments.insert(
         M2_WRONG_BOOT_ID.to_string(),
         DeploymentSlots {
@@ -433,10 +424,13 @@ fn format_e8_disks(
     )?;
 
     let mut i7_trial_auth = auth_a.clone();
-    i7_trial_auth.pending_trial = Some(PendingTrial {
+    i7_trial_auth.trial = Some(TrialRecord {
+        trial_id: "e1e2e3e4e5e6e7e8e9e0e1e2e3e4e5e6".into(),
         boot_id: all.seed_i7_rollback.boot_id.clone(),
         seed_sha256: all.seed_i7_rollback.sha256.clone(),
-        trial_id: "e1e2e3e4e5e6e7e8e9e0e1e2e3e4e5e6".into(),
+        armed_from_boot_id: auth_a.active_boot_id.clone(),
+        phase: TrialPhase::Armed,
+        kernel_boot_id: None,
     });
     let e8_boot_i7_trial = mk_disk(
         appliance,
@@ -468,24 +462,12 @@ fn format_e8_disks(
 }
 
 fn single_confirmed_auth(seed: &SignedCandidate) -> AuthorizedDeployments {
-    AuthorizedDeployments {
-        format: 1,
-        revision: 1,
-        host: seed.manifest.host.clone(),
-        target: seed.manifest.target.clone(),
-        min_policy_epoch: 1,
-        deployments: BTreeMap::from([(
-            seed.boot_id.clone(),
-            DeploymentSlots {
-                current_confirmed: seed.sha256.clone(),
-                previous_confirmed: None,
-                pinned_fallback: None,
-                confirmed_tx: None,
-            },
-        )]),
-        retired_seeds: BTreeSet::new(),
-        pending_trial: None,
-    }
+    AuthorizedDeployments::new_initial(
+        &seed.manifest.host,
+        &seed.manifest.target,
+        &seed.boot_id,
+        &seed.sha256,
+    )
 }
 
 fn mk_disk(
@@ -891,11 +873,20 @@ pub(crate) fn compile_alt_base_without_pkgconf(
     let rendered = render_config(&linked)?;
     let mut lock2 = lock.clone();
     let before_len = lock2.packages.len();
+    let pkgconf = lock2
+        .packages
+        .iter()
+        .find(|p| p.name == "pkgconf")
+        .cloned()
+        .context("expected pkgconf entry in seed.lock for M2-E8b base2")?;
     lock2.packages.retain(|p| p.name != "pkgconf");
     ensure!(
         lock2.packages.len() + 1 == before_len,
         "expected exactly one pkgconf entry in seed.lock for M2-E8b base2"
     );
+    // Keep pkgconf available ONLY in the ephemeral OpenZFS build overlay so
+    // OpenZFS `./configure` succeeds while production `base2` `/usr` omits it.
+    lock2.zfs_build_packages.push(pkgconf);
     validate_lock_satisfies_base_packages(&linked, &lock2)?;
     Ok((linked, rendered, lock2))
 }

@@ -1,5 +1,7 @@
 mod compose;
+mod elf_abi;
 mod finalize;
+mod openzfs;
 mod pacman;
 mod rpc_daemon;
 mod tier2;

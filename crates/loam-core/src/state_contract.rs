@@ -542,6 +542,77 @@ pub fn check_boot_state_contracts(
     violations
 }
 
+/// Evaluates bidirectional `I7` state-contract admission for a candidate trial
+/// boot (`M3_SPEC.md` §6.4, `S10`, `R2-1`, `R2-2`):
+/// 1. Candidate as the booted deployment against observed persistent schemas
+///    and ALL **current** retained slots (`current_retained`, including any
+///    outgoing previous deployment that remains authorized during the trial
+///    before promotion evicts it).
+/// 2. Every deployment in the post-promotion retained set
+///    `R_post = { candidate } ∪ post_promotion_fallbacks` (both the promoted
+///    candidate itself and every automatic fallback) as the booted deployment,
+///    both under current `observed` state and under worst-case post-candidate
+///    writes (`UnversionedNonEmpty` for initially empty writable paths and
+///    every `Versioned(v)` for `v ∈ candidate.may_write`), preventing
+///    asymmetric contract additions or unversioned writes from stranding
+///    either the promoted candidate or any retained fallback after promotion.
+pub fn check_bidirectional_trial_contracts(
+    candidate: &BTreeMap<String, StateContractSpec>,
+    observed: &BTreeMap<String, ObservedPathState>,
+    current_retained: &[RetainedContractEntry<'_>],
+    post_promotion_fallbacks: &[RetainedContractEntry<'_>],
+) -> Vec<StateContractViolation> {
+    let mut all = check_boot_state_contracts(candidate, observed, current_retained);
+
+    let mut post_retained = Vec::with_capacity(post_promotion_fallbacks.len() + 1);
+    post_retained.push(RetainedContractEntry {
+        label: "promoted candidate".to_string(),
+        contracts: candidate,
+    });
+    for fb in post_promotion_fallbacks {
+        post_retained.push(RetainedContractEntry {
+            label: fb.label.clone(),
+            contracts: fb.contracts,
+        });
+    }
+
+    for target in &post_retained {
+        for v in check_boot_state_contracts(target.contracts, observed, &post_retained) {
+            push_unique_violation(&mut all, v);
+        }
+        for (path, cand_spec) in candidate {
+            if !cand_spec.may_write.is_empty()
+                && matches!(observed.get(path), Some(ObservedPathState::ObservedEmpty))
+            {
+                // S3 / R2-1: Candidate writes to an initially empty directory may
+                // occur before any version marker is written, producing
+                // UnversionedNonEmpty on the next boot of either a fallback OR
+                // the promoted candidate itself.
+                let mut simulated = observed.clone();
+                simulated.insert(path.clone(), ObservedPathState::UnversionedNonEmpty);
+                for v in check_boot_state_contracts(target.contracts, &simulated, &post_retained) {
+                    push_unique_violation(&mut all, v);
+                }
+            }
+            for &ver in &cand_spec.may_write {
+                let mut simulated = observed.clone();
+                simulated.insert(path.clone(), ObservedPathState::Versioned(ver));
+                for v in check_boot_state_contracts(target.contracts, &simulated, &post_retained) {
+                    push_unique_violation(&mut all, v);
+                }
+            }
+        }
+    }
+
+    all
+}
+
+fn push_unique_violation(out: &mut Vec<StateContractViolation>, candidate: StateContractViolation) {
+    if !out.contains(&candidate) {
+        out.push(candidate);
+    }
+}
+
 fn check_boot_against_retained_entry(
     booted: &BTreeMap<String, StateContractSpec>,
     observed: &BTreeMap<String, ObservedPathState>,
@@ -902,5 +973,144 @@ mod tests {
             "repeated-slash alias ///persist/home/dev must fail observed loading"
         );
         let _ = std::fs::remove_dir_all(&persist);
+    }
+
+    #[test]
+    fn bidirectional_trial_i7_rejects_asymmetric_new_contract_addition() {
+        // S10: Candidate adds a brand-new empty persistent contract `/persist/new-svc`
+        // absent from the retained fallback. One-directional admission would pass,
+        // stranding the fallback after promotion. Bidirectional admission must reject it!
+        let mut fallback = BTreeMap::new();
+        fallback.insert("/home/dev".into(), spec("/home/dev", 1001, &[1], &[1]));
+
+        let mut cand = fallback.clone();
+        cand.insert(
+            "/persist/new-svc".into(),
+            spec("/persist/new-svc", 2001, &[1], &[1]),
+        );
+
+        let observed = BTreeMap::from([
+            ("/home/dev".into(), ObservedPathState::Versioned(1)),
+            ("/persist/new-svc".into(), ObservedPathState::ObservedEmpty),
+        ]);
+        let retained = [RetainedContractEntry {
+            label: "previous confirmed".into(),
+            contracts: &fallback,
+        }];
+
+        // One-directional check alone misses the asymmetric stranding hazard:
+        assert!(check_boot_state_contracts(&cand, &observed, &retained).is_empty());
+
+        // Bidirectional check rejects it with `contract_removed` on the fallback!
+        let bidir = check_bidirectional_trial_contracts(&cand, &observed, &retained, &retained);
+        assert!(
+            bidir
+                .iter()
+                .any(|v| v.path == "/persist/new-svc" && v.rule == "contract_removed"),
+            "expected contract_removed on fallback for /persist/new-svc, got: {bidir:?}"
+        );
+    }
+
+    #[test]
+    fn bidirectional_trial_i7_rejects_unversioned_write_stranding_fallback_or_candidate() {
+        // S3: Initially empty writable path with cand reads={1,2}, may_write={1}
+        // and fallback reads={1}, may_write={1}. If candidate writes without a
+        // version marker, fallback's boot check sees UnversionedNonEmpty and
+        // rejects it because fallback.reads omits v2 from cand.reads.
+        let fallback_narrow = BTreeMap::from([(
+            "/persist/app".into(),
+            spec("/persist/app", 2001, &[1], &[1]),
+        )]);
+        let cand_wide = BTreeMap::from([(
+            "/persist/app".into(),
+            spec("/persist/app", 2001, &[1, 2], &[1]),
+        )]);
+        let observed = BTreeMap::from([("/persist/app".into(), ObservedPathState::ObservedEmpty)]);
+        let retained_narrow = [RetainedContractEntry {
+            label: "previous confirmed".into(),
+            contracts: &fallback_narrow,
+        }];
+
+        let bidir = check_bidirectional_trial_contracts(
+            &cand_wide,
+            &observed,
+            &retained_narrow,
+            &retained_narrow,
+        );
+        assert!(
+            bidir
+                .iter()
+                .any(|v| v.path == "/persist/app" && v.rule == "forward_safety"),
+            "expected forward_safety rejection on unversioned write stranding fallback, got: {bidir:?}"
+        );
+
+        // R2-1: Reversed read-range — cand reads={1}, may_write={1} and
+        // fallback reads={1,2}, may_write={1}. After an unversioned write by
+        // candidate, the promoted candidate itself would fail its next boot
+        // because the retained fallback's reads include v2.
+        let fallback_wide = cand_wide;
+        let cand_narrow = fallback_narrow;
+        let retained_wide = [RetainedContractEntry {
+            label: "previous confirmed".into(),
+            contracts: &fallback_wide,
+        }];
+        let bidir_rev = check_bidirectional_trial_contracts(
+            &cand_narrow,
+            &observed,
+            &retained_wide,
+            &retained_wide,
+        );
+        assert!(
+            bidir_rev
+                .iter()
+                .any(|v| v.path == "/persist/app" && v.rule == "forward_safety"),
+            "expected forward_safety rejection on unversioned write stranding promoted candidate, got: {bidir_rev:?}"
+        );
+    }
+
+    #[test]
+    fn bidirectional_trial_i7_checks_candidate_against_outgoing_current_retained() {
+        // R2-2: Outgoing previous deployment remains authorized during the trial
+        // boot before promotion evicts it, so initial admission must check the
+        // candidate against ALL current retained slots, not just post-promotion
+        // fallbacks.
+        let active = BTreeMap::from([("/home/dev".into(), spec("/home/dev", 1001, &[1], &[1]))]);
+        let mut outgoing_prev = active.clone();
+        outgoing_prev.insert(
+            "/persist/legacy".into(),
+            spec("/persist/legacy", 2002, &[1], &[1]),
+        );
+        let cand = active.clone();
+        let observed = BTreeMap::from([
+            ("/home/dev".into(), ObservedPathState::Versioned(1)),
+            ("/persist/legacy".into(), ObservedPathState::ObservedEmpty),
+        ]);
+        let current_retained = [
+            RetainedContractEntry {
+                label: "active".into(),
+                contracts: &active,
+            },
+            RetainedContractEntry {
+                label: "outgoing previous".into(),
+                contracts: &outgoing_prev,
+            },
+        ];
+        let post_promotion_fallbacks = [RetainedContractEntry {
+            label: "active".into(),
+            contracts: &active,
+        }];
+
+        let bidir = check_bidirectional_trial_contracts(
+            &cand,
+            &observed,
+            &current_retained,
+            &post_promotion_fallbacks,
+        );
+        assert!(
+            bidir
+                .iter()
+                .any(|v| v.path == "/persist/legacy" && v.rule == "contract_removed"),
+            "expected contract_removed against outgoing current retained deployment, got: {bidir:?}"
+        );
     }
 }

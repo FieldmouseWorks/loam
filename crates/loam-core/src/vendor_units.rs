@@ -204,6 +204,12 @@ pub struct VendorUnitsBaseline {
     pub allowed_vendor_edges: BTreeSet<String>,
     #[serde(default)]
     pub generator_allowlist: GeneratorAllowlist,
+    #[serde(default)]
+    pub system_generators: BTreeMap<String, String>,
+    #[serde(default)]
+    pub system_conf_d: BTreeMap<String, String>,
+    #[serde(default)]
+    pub system_preset: BTreeMap<String, String>,
     pub files: BTreeMap<String, String>,
     pub symlinks: BTreeMap<String, String>,
 }
@@ -257,6 +263,9 @@ impl VendorUnitsBaseline {
                 "vendor symlink '{rel}' collides with reserved recovery prefix"
             );
         }
+        validate_flat_sha_map(&self.system_generators, "system_generators")?;
+        validate_flat_sha_map(&self.system_conf_d, "system_conf_d")?;
+        validate_flat_sha_map(&self.system_preset, "system_preset")?;
         Ok(())
     }
 
@@ -334,6 +343,104 @@ impl VendorUnitsBaseline {
         )?;
         diff_vendor_units(self, &actual_files, &actual_symlinks)
     }
+
+    /// Audits `/usr/lib/systemd/system-generators` against `self.system_generators` (`I3`, `S22`).
+    pub fn verify_generators_dir(&self, generators_dir: &Path) -> Result<usize> {
+        self.validate()?;
+        verify_flat_vendor_dir(generators_dir, &self.system_generators, "system-generators")
+    }
+
+    /// Audits `/usr/lib/systemd/system.conf.d` against `self.system_conf_d` (`I3`, `S22`).
+    pub fn verify_system_conf_d_dir(&self, conf_dir: &Path) -> Result<usize> {
+        self.validate()?;
+        verify_flat_vendor_dir(conf_dir, &self.system_conf_d, "system.conf.d")
+    }
+
+    /// Audits `/usr/lib/systemd/system-preset` against `self.system_preset` (`I3`, `S7`).
+    pub fn verify_system_preset_dir(&self, preset_dir: &Path) -> Result<usize> {
+        self.validate()?;
+        verify_flat_vendor_dir(preset_dir, &self.system_preset, "system-preset")
+    }
+}
+
+fn validate_flat_sha_map(map: &BTreeMap<String, String>, label: &str) -> Result<()> {
+    for (rel, sha) in map {
+        ensure!(
+            !rel.is_empty() && !rel.starts_with('/') && !rel.contains("..") && !rel.contains('/'),
+            "unsafe entry '{rel}' in vendor-units baseline {label}"
+        );
+        ensure!(
+            !is_reserved_recovery_name(rel) && rel != "loam-generator",
+            "vendor {label} entry '{rel}' collides with reserved loam name"
+        );
+        ensure!(
+            sha.len() == 64
+                && sha
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "invalid sha256 '{sha}' for vendor {label} entry '{rel}'"
+        );
+    }
+    Ok(())
+}
+
+fn verify_flat_vendor_dir(
+    dir: &Path,
+    expected: &BTreeMap<String, String>,
+    label: &str,
+) -> Result<usize> {
+    let mut actual = BTreeMap::new();
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("lstat vendor {label} {}", dir.display())),
+        Ok(meta) => {
+            ensure!(
+                meta.file_type().is_dir() && !meta.file_type().is_symlink(),
+                "vendor {label} path '{}' must be a real directory",
+                dir.display()
+            );
+            for entry in fs::read_dir(dir)
+                .with_context(|| format!("reading vendor {label} {}", dir.display()))?
+            {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let path = entry.path();
+                let m = fs::symlink_metadata(&path)
+                    .with_context(|| format!("lstat vendor {label}/{name}"))?;
+                ensure!(
+                    m.file_type().is_file() && !m.file_type().is_symlink(),
+                    "unexpected non-regular entry '{name}' in vendor {label}"
+                );
+                let bytes =
+                    fs::read(&path).with_context(|| format!("reading vendor {label}/{name}"))?;
+                actual.insert(name, sha256_hex(&bytes));
+            }
+        }
+    }
+    let mut violations = Vec::new();
+    for (name, sha) in &actual {
+        match expected.get(name) {
+            None => violations.push(format!(
+                "unreviewed vendor {label} file: {name} (sha256={sha})"
+            )),
+            Some(exp) if exp != sha => violations.push(format!(
+                "mutated vendor {label} file: {name} (expected {exp}, got {sha})"
+            )),
+            Some(_) => {}
+        }
+    }
+    for name in expected.keys() {
+        if !actual.contains_key(name) {
+            violations.push(format!("missing baseline vendor {label} file: {name}"));
+        }
+    }
+    ensure!(
+        violations.is_empty(),
+        "vendor {label} audit failed ({} violation(s)): {}",
+        violations.len(),
+        violations.join("; ")
+    );
+    Ok(actual.len())
 }
 
 pub fn diff_vendor_units(
@@ -345,7 +452,9 @@ pub fn diff_vendor_units(
 
     for (path, actual_sha) in actual_files {
         match expected.files.get(path) {
-            None => violations.push(format!("unreviewed vendor unit file: {path}")),
+            None => violations.push(format!(
+                "unreviewed vendor unit file: {path} (sha256={actual_sha})"
+            )),
             Some(exp_sha) if exp_sha != actual_sha => violations.push(format!(
                 "mutated vendor unit file: {path} (expected {exp_sha}, got {actual_sha})"
             )),
@@ -378,7 +487,7 @@ pub fn diff_vendor_units(
     if !violations.is_empty() {
         let preview = violations
             .iter()
-            .take(10)
+            .take(50)
             .cloned()
             .collect::<Vec<_>>()
             .join("; ");
@@ -452,6 +561,9 @@ mod tests {
             snapshot_date: "2026-12-28".into(),
             allowed_vendor_edges: BTreeSet::from(["multi-user.target".into()]),
             generator_allowlist: GeneratorAllowlist::default(),
+            system_generators: BTreeMap::new(),
+            system_conf_d: BTreeMap::new(),
+            system_preset: BTreeMap::new(),
             files,
             symlinks,
         }
@@ -545,5 +657,61 @@ mod tests {
         assert!(check_forbidden_residual_paths(&["etc/pacman.d/gnupg/pubring.gpg"]).is_err());
         assert!(check_forbidden_residual_paths(&["etc/ssh/ssh_host_ed25519_key"]).is_err());
         assert!(check_forbidden_residual_paths(&["etc/systemd/system/evil.service"]).is_err());
+    }
+
+    #[test]
+    fn vendor_generators_and_system_conf_d_audit_enforces_exact_digests_and_rejects_unreviewed() {
+        let base_tmp = if Path::new("/data/scratch/loam-m1").is_dir() {
+            std::path::PathBuf::from("/data/scratch/loam-m1/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let work = base_tmp.join(format!("vendor-gen-audit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        let gen_dir = work.join("system-generators");
+        let conf_dir = work.join("system.conf.d");
+        fs::create_dir_all(&gen_dir).unwrap();
+
+        let body = b"#!/bin/sh\nexit 0\n";
+        fs::write(gen_dir.join("systemd-getty-generator"), body).unwrap();
+
+        let mut baseline = sample_baseline();
+        baseline
+            .system_generators
+            .insert("systemd-getty-generator".into(), sha256_hex(body));
+
+        assert_eq!(baseline.verify_generators_dir(&gen_dir).unwrap(), 1);
+        assert_eq!(baseline.verify_system_conf_d_dir(&conf_dir).unwrap(), 0);
+
+        // Unreviewed vendor generator (e.g., zfs-mount-generator) fails closed.
+        fs::write(gen_dir.join("zfs-mount-generator"), b"surprise").unwrap();
+        let err = baseline.verify_generators_dir(&gen_dir).unwrap_err();
+        assert!(err.to_string().contains("zfs-mount-generator"));
+        fs::remove_file(gen_dir.join("zfs-mount-generator")).unwrap();
+
+        // Unreviewed system.conf.d drop-in fails closed.
+        fs::create_dir_all(&conf_dir).unwrap();
+        fs::write(conf_dir.join("99-override.conf"), b"[Manager]\n").unwrap();
+        assert!(baseline.verify_system_conf_d_dir(&conf_dir).is_err());
+
+        // Unreviewed system-preset file fails closed (S7).
+        let preset_dir = work.join("system-preset");
+        assert_eq!(baseline.verify_system_preset_dir(&preset_dir).unwrap(), 0);
+        fs::create_dir_all(&preset_dir).unwrap();
+        fs::write(
+            preset_dir.join("90-systemd.preset"),
+            b"enable foo.service\n",
+        )
+        .unwrap();
+        assert!(baseline.verify_system_preset_dir(&preset_dir).is_err());
+
+        // Baseline must reject reserved `loam-generator` in system_generators.
+        let mut bad_base = baseline.clone();
+        bad_base
+            .system_generators
+            .insert("loam-generator".into(), "a".repeat(64));
+        assert!(bad_base.validate().is_err());
+
+        let _ = fs::remove_dir_all(&work);
     }
 }

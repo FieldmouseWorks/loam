@@ -10,7 +10,10 @@ use crate::lock::{
     fetch_workspace_cargo_deps, sha256_bytes, validate_path_segment, validate_pgp_fingerprint,
     validate_sha256, verify_file_sha256,
 };
-use crate::pgp::{ArchKeyring, parse_snapshot_end_of_day, verify_detached_against_cert_armored};
+use crate::pgp::{
+    ArchKeyring, parse_snapshot_end_of_day, verify_detached_against_cert_armored,
+    verify_detached_against_pinned_primary_cert,
+};
 use crate::scratch::{confine_scratch_path, ensure_confined_dir, read_confined_fixture_file};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -29,6 +32,20 @@ pub struct LockedAppSpec {
     pub rustc_version: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZfsSourceLock {
+    pub version: String,
+    pub tarball_url: String,
+    pub tarball_filename: String,
+    pub tarball_sha256: String,
+    pub sig_url: String,
+    pub sig_filename: String,
+    pub sig_sha256: String,
+    pub signing_key_file: String,
+    pub signing_key_fpr: String,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SeedLock {
@@ -40,8 +57,11 @@ pub struct SeedLock {
     pub historical_keyrings: Vec<HistoricalKeyring>,
     #[serde(rename = "repo")]
     pub repos: Vec<LockedRepo>,
+    pub zfs: ZfsSourceLock,
     #[serde(rename = "package")]
     pub packages: Vec<LockedPackage>,
+    #[serde(default, rename = "zfs_build_package")]
+    pub zfs_build_packages: Vec<LockedPackage>,
     pub rustup_offline_fixture: RustupOfflineLock,
     pub apps: BTreeMap<String, LockedAppSpec>,
 }
@@ -84,6 +104,10 @@ pub struct LockedRustComponent {
 #[derive(Debug, Clone)]
 pub struct VerifiedSeedCache {
     pub arch: VerifiedCache,
+    pub zfs_build_packages: BTreeMap<String, PathBuf>,
+    pub zfs_build_signatures: BTreeMap<String, PathBuf>,
+    pub zfs_tarball: PathBuf,
+    pub zfs_sig: PathBuf,
     pub builder_image: PathBuf,
     pub builder_sig: PathBuf,
     pub rustup_dir: PathBuf,
@@ -145,8 +169,29 @@ impl SeedLock {
         );
 
         self.validate_arch()?;
+        self.validate_zfs()?;
         self.validate_rustup()?;
         self.validate_apps()?;
+        Ok(())
+    }
+
+    fn validate_zfs(&self) -> Result<()> {
+        let z = &self.zfs;
+        validate_path_segment(&z.version, "zfs.version")?;
+        ensure!(
+            z.tarball_url.starts_with("https://") && z.sig_url.starts_with("https://"),
+            "zfs tarball_url and sig_url must use https://"
+        );
+        validate_path_segment(&z.tarball_filename, "zfs.tarball_filename")?;
+        validate_path_segment(&z.sig_filename, "zfs.sig_filename")?;
+        validate_sha256(&z.tarball_sha256, "zfs.tarball_sha256")?;
+        validate_sha256(&z.sig_sha256, "zfs.sig_sha256")?;
+        validate_path_segment(&z.signing_key_file, "zfs.signing_key_file")?;
+        validate_pgp_fingerprint(&z.signing_key_fpr)?;
+        ensure!(
+            !self.zfs_build_packages.is_empty(),
+            "seed.lock must pin [[zfs_build_package]] entries for OpenZFS compilation"
+        );
         Ok(())
     }
 
@@ -245,37 +290,25 @@ impl SeedLock {
 
         let mut pkg_names = BTreeSet::new();
         let mut filenames = BTreeSet::new();
-        for pkg in &self.packages {
-            ensure!(
-                repo_names.contains(pkg.repo.as_str()),
-                "package '{}' references unknown repo '{}'",
-                pkg.name,
-                pkg.repo
-            );
-            validate_path_segment(&pkg.name, "package.name")?;
-            validate_path_segment(&pkg.arch, "package.arch")?;
-            validate_path_segment(&pkg.filename, "package.filename")?;
-            validate_sha256(&pkg.sha256, &format!("package.{}.sha256", pkg.name))?;
-            validate_sha256(
-                &pkg.pgpsig_sha256,
-                &format!("package.{}.pgpsig_sha256", pkg.name),
-            )?;
-            ensure!(
-                pkg_names.insert(pkg.name.as_str()),
-                "duplicate package '{}'",
-                pkg.name
-            );
-            ensure!(
-                filenames.insert(pkg.filename.as_str()),
-                "duplicate filename '{}'",
-                pkg.filename
-            );
-        }
+        validate_locked_package_list(
+            &self.packages,
+            "package",
+            &repo_names,
+            &mut pkg_names,
+            &mut filenames,
+        )?;
         ensure!(
             pkg_names.contains(self.arch_archive.keyring_package.as_str()),
             "keyring_package '{}' missing from [[package]]",
             self.arch_archive.keyring_package
         );
+        validate_locked_package_list(
+            &self.zfs_build_packages,
+            "zfs_build_package",
+            &repo_names,
+            &mut pkg_names,
+            &mut filenames,
+        )?;
         let mut hist_names = BTreeSet::new();
         for hk in &self.historical_keyrings {
             validate_path_segment(&hk.filename, "historical_keyring.filename")?;
@@ -343,6 +376,7 @@ impl SeedLock {
     ) -> Result<FetchReport> {
         let cache_dir = ensure_confined_dir(cache_dir)?;
         let (dl_a, ver_a) = self.fetch_builder_and_arch(&cache_dir)?;
+        let (dl_z, ver_z) = self.fetch_zfs_source(&cache_dir)?;
         let (dl_r, ver_r) = self.fetch_rustup_mirror(&cache_dir)?;
 
         let cargo_home = fetch_workspace_cargo_deps(&cache_dir)?;
@@ -352,13 +386,33 @@ impl SeedLock {
             ok: true,
             lock_sha256,
             cache_dir: cache_dir.display().to_string(),
-            downloaded: dl_a + dl_r,
-            verified: ver_a + ver_r,
+            downloaded: dl_a + dl_z + dl_r,
+            verified: ver_a + ver_z + ver_r,
             pgp_verified: verified_cache.arch.pgp_signers.len()
-                + 1
+                + 2
                 + self.historical_keyrings.len(),
             cargo_home: cargo_home.display().to_string(),
         })
+    }
+
+    fn fetch_zfs_source(&self, cache_dir: &Path) -> Result<(usize, usize)> {
+        let mut downloaded = 0usize;
+        let zfs_dir = ensure_confined_dir(&cache_dir.join("zfs"))?;
+        if ensure_cached_file(
+            &zfs_dir.join(&self.zfs.tarball_filename),
+            &self.zfs.tarball_url,
+            &self.zfs.tarball_sha256,
+        )? {
+            downloaded += 1;
+        }
+        if ensure_cached_file(
+            &zfs_dir.join(&self.zfs.sig_filename),
+            &self.zfs.sig_url,
+            &self.zfs.sig_sha256,
+        )? {
+            downloaded += 1;
+        }
+        Ok((downloaded, 2))
     }
 
     fn fetch_builder_and_arch(&self, cache_dir: &Path) -> Result<(usize, usize)> {
@@ -396,7 +450,7 @@ impl SeedLock {
             }
             verified += 1;
         }
-        for pkg in &self.packages {
+        for pkg in self.packages.iter().chain(&self.zfs_build_packages) {
             let dir = ensure_confined_dir(&self.repo_cache_dir(cache_dir, &pkg.repo))?;
             let repo_arch = self
                 .repos
@@ -494,7 +548,8 @@ impl SeedLock {
         let cache_dir = confine_scratch_path(cache_dir)?;
 
         let (builder_image, builder_sig) = self.verify_builder_cache(&cache_dir, lock_dir)?;
-        let arch = self.verify_arch_cache(&cache_dir)?;
+        let (zfs_tarball, zfs_sig) = self.verify_zfs_cache(&cache_dir, lock_dir)?;
+        let verified_arch = self.verify_arch_cache(&cache_dir)?;
         let rustup_dir = self.verify_rustup_cache(&cache_dir)?;
 
         let cargo_home = confine_scratch_path(&cache_dir.join("cargo-home"))?;
@@ -505,12 +560,37 @@ impl SeedLock {
         );
 
         Ok(VerifiedSeedCache {
-            arch,
+            arch: verified_arch.arch,
+            zfs_build_packages: verified_arch.zfs_build_packages,
+            zfs_build_signatures: verified_arch.zfs_build_signatures,
+            zfs_tarball,
+            zfs_sig,
             builder_image,
             builder_sig,
             rustup_dir,
             cargo_home,
         })
+    }
+
+    fn verify_zfs_cache(&self, cache_dir: &Path, lock_dir: &Path) -> Result<(PathBuf, PathBuf)> {
+        let zfs_dir = confine_scratch_path(&cache_dir.join("zfs"))?;
+        let tarball = zfs_dir.join(&self.zfs.tarball_filename);
+        let sig = zfs_dir.join(&self.zfs.sig_filename);
+        verify_file_sha256(&tarball, &self.zfs.tarball_sha256)?;
+        verify_file_sha256(&sig, &self.zfs.sig_sha256)?;
+
+        let cert_bytes = read_confined_fixture_file(lock_dir, &self.zfs.signing_key_file)
+            .context("reading confined pinned OpenZFS signing cert")?;
+        let eval_time = parse_snapshot_end_of_day(&self.arch_archive.snapshot_date)?;
+        verify_detached_against_pinned_primary_cert(
+            &cert_bytes,
+            &self.zfs.signing_key_fpr,
+            &tarball,
+            &sig,
+            eval_time,
+        )
+        .context("verifying OpenZFS release tarball OpenPGP signature")?;
+        Ok((tarball, sig))
     }
 
     fn verify_builder_cache(
@@ -540,10 +620,12 @@ impl SeedLock {
         Ok((builder_image, builder_sig))
     }
 
-    fn verify_arch_cache(&self, cache_dir: &Path) -> Result<VerifiedCache> {
+    fn verify_arch_cache(&self, cache_dir: &Path) -> Result<VerifiedArchClosures> {
         let mut repo_dbs = BTreeMap::new();
         let mut packages = BTreeMap::new();
         let mut signatures = BTreeMap::new();
+        let mut zfs_build_packages = BTreeMap::new();
+        let mut zfs_build_signatures = BTreeMap::new();
         for repo in &self.repos {
             let dir = confine_scratch_path(&self.repo_cache_dir(cache_dir, &repo.name))?;
             let db_path = dir.join(format!("{}.db", repo.name));
@@ -558,6 +640,15 @@ impl SeedLock {
             verify_file_sha256(&sig_path, &pkg.pgpsig_sha256)?;
             packages.insert(pkg.name.clone(), pkg_path);
             signatures.insert(pkg.name.clone(), sig_path);
+        }
+        for pkg in &self.zfs_build_packages {
+            let dir = confine_scratch_path(&self.repo_cache_dir(cache_dir, &pkg.repo))?;
+            let pkg_path = dir.join(&pkg.filename);
+            let sig_path = dir.join(format!("{}.sig", pkg.filename));
+            verify_file_sha256(&pkg_path, &pkg.sha256)?;
+            verify_file_sha256(&sig_path, &pkg.pgpsig_sha256)?;
+            zfs_build_packages.insert(pkg.name.clone(), pkg_path);
+            zfs_build_signatures.insert(pkg.name.clone(), sig_path);
         }
         let keyring_path = packages
             .get(&self.arch_archive.keyring_package)
@@ -595,11 +686,25 @@ impl SeedLock {
             let signer = keyring.verify_detached_file(pkg_path, sig_path)?;
             pgp_signers.insert(pkg.name.clone(), signer.to_hex());
         }
-        Ok(VerifiedCache {
-            repo_dbs,
-            packages,
-            signatures,
-            pgp_signers,
+        for pkg in &self.zfs_build_packages {
+            let pkg_path = zfs_build_packages
+                .get(&pkg.name)
+                .context("zfs_build pkg missing")?;
+            let sig_path = zfs_build_signatures
+                .get(&pkg.name)
+                .context("zfs_build sig missing")?;
+            let signer = keyring.verify_detached_file(pkg_path, sig_path)?;
+            pgp_signers.insert(pkg.name.clone(), signer.to_hex());
+        }
+        Ok(VerifiedArchClosures {
+            arch: VerifiedCache {
+                repo_dbs,
+                packages,
+                signatures,
+                pgp_signers,
+            },
+            zfs_build_packages,
+            zfs_build_signatures,
         })
     }
 
@@ -627,6 +732,48 @@ impl SeedLock {
             .join(&self.arch_archive.snapshot_date)
             .join(repo)
     }
+}
+
+struct VerifiedArchClosures {
+    arch: VerifiedCache,
+    zfs_build_packages: BTreeMap<String, PathBuf>,
+    zfs_build_signatures: BTreeMap<String, PathBuf>,
+}
+
+fn validate_locked_package_list<'a>(
+    packages: &'a [LockedPackage],
+    label: &str,
+    repo_names: &BTreeSet<&str>,
+    pkg_names: &mut BTreeSet<&'a str>,
+    filenames: &mut BTreeSet<&'a str>,
+) -> Result<()> {
+    for pkg in packages {
+        ensure!(
+            repo_names.contains(pkg.repo.as_str()),
+            "{label} '{}' references unknown repo '{}'",
+            pkg.name,
+            pkg.repo
+        );
+        validate_path_segment(&pkg.name, &format!("{label}.name"))?;
+        validate_path_segment(&pkg.arch, &format!("{label}.arch"))?;
+        validate_path_segment(&pkg.filename, &format!("{label}.filename"))?;
+        validate_sha256(&pkg.sha256, &format!("{label}.{}.sha256", pkg.name))?;
+        validate_sha256(
+            &pkg.pgpsig_sha256,
+            &format!("{label}.{}.pgpsig_sha256", pkg.name),
+        )?;
+        ensure!(
+            pkg_names.insert(pkg.name.as_str()),
+            "duplicate or overlapping {label} '{}'",
+            pkg.name
+        );
+        ensure!(
+            filenames.insert(pkg.filename.as_str()),
+            "duplicate filename '{}' in {label}",
+            pkg.filename
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -13,8 +13,28 @@ use loam_core::vendor_units::{
     FORBIDDEN_RESIDUALS, VENDOR_UNITS_INDEX_USR_REL, VendorUnitsBaseline,
     validate_no_forbidden_residuals,
 };
+use loam_core::zfs_compat::{ZFS_FEATURES_USR_REL, ZfsFeaturesManifest};
 
 const TIER3_REQUIRED_MODULES: &[&str] = &["ext4", "erofs", "overlay", "9p", "9pnet_virtio"];
+
+/// Vendor systemd generators intentionally stripped before auditing
+/// `/usr/lib/systemd/system-generators` (`I3`, `M3_SPEC.md` §3.2):
+/// - `systemd-ssh-generator` auto-enables undeclared AF_UNIX/AF_VSOCK `sshd`
+///   sockets whenever `/usr/bin/sshd` is present in `/usr`.
+const STRIPPED_VENDOR_GENERATORS: &[&str] =
+    &["usr/lib/systemd/system-generators/systemd-ssh-generator"];
+
+/// Vendor systemd preset files intentionally stripped before auditing
+/// `/usr/lib/systemd/system-preset` (`I3`, `S7`):
+/// - Arch `90-systemd.preset` and `99-default.preset` carry distribution-wide
+///   `enable` directives (and OpenZFS `50-zfs.preset` is pruned during staging);
+///   stripping only these named files and auditing the directory against the
+///   empty `[system_preset]` baseline fails closed if any package adds a new
+///   unreviewed preset.
+const STRIPPED_VENDOR_PRESETS: &[&str] = &[
+    "usr/lib/systemd/system-preset/90-systemd.preset",
+    "usr/lib/systemd/system-preset/99-default.preset",
+];
 
 /// Applies the explicit Arch `/etc` disposition contract (`M1_SPEC.md` §5.3):
 /// derives Tier 3 module load order from finalized `modules.dep`, enforces the
@@ -25,6 +45,8 @@ const TIER3_REQUIRED_MODULES: &[&str] = &["ext4", "erofs", "overlay", "9p", "9pn
 pub fn finalize_arch_base(
     base_root: &Path,
     expected_kernel_release: &str,
+    expected_openzfs_version: &str,
+    expected_zfs_features_count: usize,
     vendor_baseline: &VendorUnitsBaseline,
 ) -> Result<AgentFinalizeSummary> {
     let mod_dir = base_root
@@ -38,42 +60,13 @@ pub fn finalize_arch_base(
         resolve_modules_dep_order(&dep_text, &builtin_text, TIER3_REQUIRED_MODULES)?;
     let modules_dep_lines = dep_text.lines().count();
 
-    // Enforce the reviewed Arch vendor systemd baseline over /usr/lib/systemd/system (I3)
-    // and ensure higher-priority /usr/local/lib/systemd/{system,system-generators}
-    // contain no unreviewed units/edges/generators.
-    let vendor_units = vendor_baseline.verify_dir(&base_root.join("usr/lib/systemd/system"))?;
-    ensure_confined_subdir_absent_or_empty(
+    let audited = verify_vendor_systemd_and_zfs_features(
         base_root,
-        &["usr", "local", "lib", "systemd", "system"],
+        expected_kernel_release,
+        expected_openzfs_version,
+        expected_zfs_features_count,
+        vendor_baseline,
     )?;
-    ensure_confined_subdir_absent_or_empty(
-        base_root,
-        &["usr", "local", "lib", "systemd", "system-generators"],
-    )?;
-
-    // Assert zero Arch package ships our trusted base binaries (M2_SPEC.md §4.1).
-    for reserved_bin in [
-        "usr/bin/loam-switch",
-        "usr/lib/systemd/system-generators/loam-generator",
-    ] {
-        ensure!(
-            matches!(
-                fs::symlink_metadata(base_root.join(reserved_bin)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound
-            ),
-            "Arch base unexpectedly shipped reserved binary '{reserved_bin}'"
-        );
-    }
-
-    // Write /usr/share/loam/vendor-units-names.json for loam-generator and loam-switch (I3).
-    let vendor_index = vendor_baseline.to_index()?;
-    let vendor_index_dst = base_root.join("usr").join(VENDOR_UNITS_INDEX_USR_REL);
-    if let Some(parent) = vendor_index_dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&vendor_index_dst, to_jcs_bytes(&vendor_index)?)
-        .context("writing usr/share/loam/vendor-units-names.json")?;
-    fs::set_permissions(&vendor_index_dst, fs::Permissions::from_mode(0o644))?;
 
     // Strip forbidden residuals and undeclared /etc/systemd/system links.
     for rel in FORBIDDEN_RESIDUALS {
@@ -125,9 +118,14 @@ pub fn finalize_arch_base(
     Ok(AgentFinalizeSummary {
         modules_dep_lines,
         tier3_modules,
-        vendor_units_files: vendor_units.unit_files,
-        vendor_units_symlinks: vendor_units.symlinks,
-        vendor_units_edges: vendor_units.wants_or_requires_edges,
+        openzfs_version: audited.openzfs_version,
+        zfs_features_count: audited.zfs_features_count,
+        vendor_units_files: audited.vendor_units_files,
+        vendor_units_symlinks: audited.vendor_units_symlinks,
+        vendor_units_edges: audited.vendor_units_edges,
+        vendor_generators_files: audited.vendor_generators_files,
+        vendor_system_conf_files: audited.vendor_system_conf_files,
+        vendor_system_preset_files: audited.vendor_system_preset_files,
         ld_so_cache_bytes: ld_cache_meta.len(),
         ld_so_cache_entries,
         ca_bundle_bytes: ca_meta.len(),
@@ -135,6 +133,103 @@ pub fn finalize_arch_base(
         vendor_group_entries,
         pam_files,
         pam_tree_sha256,
+    })
+}
+
+struct AuditedVendorSurface {
+    openzfs_version: String,
+    zfs_features_count: usize,
+    vendor_units_files: usize,
+    vendor_units_symlinks: usize,
+    vendor_units_edges: usize,
+    vendor_generators_files: usize,
+    vendor_system_conf_files: usize,
+    vendor_system_preset_files: usize,
+}
+
+fn verify_vendor_systemd_and_zfs_features(
+    base_root: &Path,
+    expected_kernel_release: &str,
+    expected_openzfs_version: &str,
+    expected_zfs_features_count: usize,
+    vendor_baseline: &VendorUnitsBaseline,
+) -> Result<AuditedVendorSurface> {
+    for rel in STRIPPED_VENDOR_GENERATORS
+        .iter()
+        .chain(STRIPPED_VENDOR_PRESETS)
+    {
+        remove_if_exists(&base_root.join(rel))?;
+    }
+    let vendor_units = vendor_baseline.verify_dir(&base_root.join("usr/lib/systemd/system"))?;
+    let vendor_generators_files = vendor_baseline
+        .verify_generators_dir(&base_root.join("usr/lib/systemd/system-generators"))?;
+    let vendor_system_conf_files = vendor_baseline
+        .verify_system_conf_d_dir(&base_root.join("usr/lib/systemd/system.conf.d"))?;
+    let vendor_system_preset_files = vendor_baseline
+        .verify_system_preset_dir(&base_root.join("usr/lib/systemd/system-preset"))?;
+    ensure_confined_subdir_absent_or_empty(
+        base_root,
+        &["usr", "local", "lib", "systemd", "system"],
+    )?;
+    ensure_confined_subdir_absent_or_empty(
+        base_root,
+        &["usr", "local", "lib", "systemd", "system-generators"],
+    )?;
+    ensure_confined_subdir_absent_or_empty(
+        base_root,
+        &["usr", "local", "lib", "systemd", "system.conf.d"],
+    )?;
+    ensure_confined_subdir_absent_or_empty(
+        base_root,
+        &["usr", "local", "lib", "systemd", "system-preset"],
+    )?;
+
+    let zfs_features_path = base_root.join("usr").join(ZFS_FEATURES_USR_REL);
+    let zfs_features_bytes = fs::read(&zfs_features_path)
+        .with_context(|| format!("reading {}", zfs_features_path.display()))?;
+    let zfs_features: ZfsFeaturesManifest = serde_json::from_slice(&zfs_features_bytes)
+        .context("parsing finalized /usr/share/loam/zfs-features.json")?;
+    zfs_features.validate()?;
+    ensure!(
+        zfs_features.openzfs_version == expected_openzfs_version
+            && zfs_features.kernel_release == expected_kernel_release
+            && zfs_features.supported_rw_features.len() == expected_zfs_features_count,
+        "finalized zfs-features.json identity mismatch"
+    );
+
+    // Assert zero Arch package ships our trusted base binaries (M2_SPEC.md §4.1).
+    for reserved_bin in [
+        "usr/bin/loam-switch",
+        "usr/lib/systemd/system-generators/loam-generator",
+    ] {
+        ensure!(
+            matches!(
+                fs::symlink_metadata(base_root.join(reserved_bin)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            ),
+            "Arch base unexpectedly shipped reserved binary '{reserved_bin}'"
+        );
+    }
+
+    // Write /usr/share/loam/vendor-units-names.json for loam-generator and loam-switch (I3).
+    let vendor_index = vendor_baseline.to_index()?;
+    let vendor_index_dst = base_root.join("usr").join(VENDOR_UNITS_INDEX_USR_REL);
+    if let Some(parent) = vendor_index_dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&vendor_index_dst, to_jcs_bytes(&vendor_index)?)
+        .context("writing usr/share/loam/vendor-units-names.json")?;
+    fs::set_permissions(&vendor_index_dst, fs::Permissions::from_mode(0o644))?;
+
+    Ok(AuditedVendorSurface {
+        openzfs_version: zfs_features.openzfs_version,
+        zfs_features_count: zfs_features.supported_rw_features.len(),
+        vendor_units_files: vendor_units.unit_files,
+        vendor_units_symlinks: vendor_units.symlinks,
+        vendor_units_edges: vendor_units.wants_or_requires_edges,
+        vendor_generators_files,
+        vendor_system_conf_files,
+        vendor_system_preset_files,
     })
 }
 

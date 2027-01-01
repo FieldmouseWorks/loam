@@ -20,7 +20,8 @@ use rustix::fs::CWD;
 use rustix::mount::{MountFlags, mount};
 use serde::{Deserialize, Serialize};
 
-use crate::compose::{run_chroot_cargo_build, verify_elf_abi_in_base, verify_elf_verneed_in_base};
+use crate::compose::run_chroot_cargo_build;
+use crate::elf_abi::{verify_elf_abi_in_base, verify_elf_verneed_in_base};
 use crate::finalize::copy_tree;
 
 #[derive(Debug, Deserialize, Serialize)]
