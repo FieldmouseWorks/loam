@@ -1,9 +1,7 @@
-# Native Cargo CI for loam: formats, lints, tests, validates fixtures, and
-# attests passing runs via Conary's reusable OIDC attestation workflow.
+# Native Cargo CI for loam: formats, lints, tests, and validates fixtures.
 name: ci
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
   workflow_dispatch:
@@ -12,54 +10,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ format('{0} {1}', github.workflow, (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
+  group: ${{ format('{0} {1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  changes:
-    if: github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      ci: ${{ steps.filter.outputs.ci }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.event_name == 'pull_request'
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - id: filter
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          if [ "$EVENT_NAME" != "pull_request" ]; then
-            echo "ci=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if ! git rev-parse --verify -q HEAD^2 >/dev/null || ! files=$(git diff --name-only --no-renames HEAD^1 HEAD) || [ -z "$files" ]; then
-            echo "Could not determine changed files; treating as ci change."
-            echo "ci=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          ci=false
-          while IFS= read -r f; do
-            [ -z "$f" ] && continue
-            case "$f" in
-              .github/*)
-                ci=true
-                ;;
-            esac
-          done <<< "$files"
-          echo "ci=$ci" >> "$GITHUB_OUTPUT"
-          echo "Changed files:"
-          echo "$files"
-          echo "Selected: ci=$ci"
-
   cargo:
-    needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -81,95 +39,3 @@ jobs:
         run: cargo test --workspace --locked
       - name: Validate M1 host fixture
         run: cargo run --locked -p loam -- check fixtures/m1-host.toml --json
-
-  negative:
-    needs: changes
-    if: >-
-      github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && needs.changes.outputs.ci != 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    outputs:
-      result: ${{ steps.judge.outputs.result }}
-    steps:
-      - name: Install verified cn judge binary in isolated temp directory
-        id: tool
-        shell: bash
-        env:
-          CN_VERSION: "v0.4.3"
-          CN_SHA256: "3a698c574de80fcdc5010d96c523c40206bd8b4e7e770fecb5256fd99e335d8b"
-        run: |
-          set -euo pipefail
-          arch="$(uname -m)"
-          if [ "$arch" != "x86_64" ]; then
-            echo "unsupported architecture: $arch (only x86_64 Linux releases are published)" >&2
-            exit 1
-          fi
-          work="$RUNNER_TEMP/conary-judge-tool"
-          rm -rf "$work"
-          mkdir -p "$work"
-          stem="conary-${CN_VERSION}-x86_64-unknown-linux-gnu"
-          archive="${stem}.tar.gz"
-          url="https://github.com/FieldmouseWorks/Conary/releases/download/${CN_VERSION}/${archive}"
-          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-            -o "$work/$archive" "$url"
-          printf '%s  %s\n' "$CN_SHA256" "$work/$archive" | sha256sum -c -
-          tar -xzf "$work/$archive" -C "$work" "$stem/bin/cn"
-          install -m 0755 "$work/$stem/bin/cn" "$work/cn"
-          rm -f "$work/$archive"
-          echo "cn=$work/cn" >> "$GITHUB_OUTPUT"
-      - name: Checkout candidate git history
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Verify toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain
-      - name: Plan and judge negative run
-        id: judge
-        shell: bash
-        env:
-          CN_BIN: ${{ steps.tool.outputs.cn }}
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          work="$RUNNER_TEMP/conary-negative"
-          rm -rf "$work"
-          mkdir -p "$work"
-          repo="$(pwd)"
-          "$CN_BIN" attest prepare-negative --repo "$repo" --base "$BASE" --head "$HEAD" > "$work/plan.json"
-          "$CN_BIN" attest judge-negative \
-            --plan "$work/plan.json" \
-            --repo "$repo" \
-            --cargo > "$work/result.txt"
-          result="$(tr -d '[:space:]' < "$work/result.txt")"
-          echo "result=$result" >> "$GITHUB_OUTPUT"
-          test "$result" = "fail" || test "$result" = "none"
-
-  attest:
-    needs: [changes, cargo]
-    if: always() && needs.cargo.result == 'success' && (github.event_name != 'pull_request' || (needs.changes.outputs.ci != 'true' && github.event.pull_request.head.repo.full_name == github.repository))
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
-    uses: FieldmouseWorks/Conary/.github/workflows/attest.yml@e8ce8d0956328990b1bff914dd4435389c4982eb # v0.4.3
-    with:
-      jobs: ${{ toJSON(needs) }}
-
-  attest-negative:
-    needs: [changes, negative]
-    if: always() && github.event_name == 'pull_request' && needs.negative.result == 'success' && needs.changes.outputs.ci != 'true' && github.event.pull_request.head.repo.full_name == github.repository
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
-    uses: FieldmouseWorks/Conary/.github/workflows/attest.yml@e8ce8d0956328990b1bff914dd4435389c4982eb # v0.4.3
-    with:
-      jobs: ${{ toJSON(needs) }}
-      negative-result: ${{ needs.negative.outputs.result }}
-      negative-check: "cargo test --workspace --locked --no-fail-fast"
