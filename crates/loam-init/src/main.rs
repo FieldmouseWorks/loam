@@ -2,6 +2,8 @@ mod boot_mode;
 mod m2_probes_a;
 mod m2_probes_b;
 mod m2_smoke;
+mod m3_e3_guest;
+mod m3_e3_workloads;
 mod rescue;
 mod spike0;
 mod sys;
@@ -20,6 +22,10 @@ const M2_FAULT_CAPABILITY_PATH: &str = "/etc/loam/m2/fault-suite-enabled";
 
 fn main() {
     if std::process::id() != 1 {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if let Some(code) = m3_e3_guest::maybe_run_suite_helper(&args) {
+            std::process::exit(code);
+        }
         eprintln!(
             "loam-init: refusing to run outside PID 1 (current pid={})",
             std::process::id()

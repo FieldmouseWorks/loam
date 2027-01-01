@@ -3,6 +3,7 @@ pub mod boot_auth;
 pub mod boot_trial;
 pub mod cpio;
 pub mod disk;
+pub mod disk_ops;
 pub mod durable;
 pub mod etc_reconcile;
 pub mod etc_reconcile_crash;

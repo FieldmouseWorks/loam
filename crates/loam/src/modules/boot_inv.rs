@@ -1,4 +1,5 @@
 use anyhow::Result;
+use loam_core::boot_trial::{BOOT_INVENTORY_FORMAT, BootInventory, NetworkProbeSpec};
 use loam_core::jcs::to_jcs_bytes;
 
 use crate::diag::Diagnostic;
@@ -22,10 +23,16 @@ pub fn declare(facts: &HostFacts<'_>) -> Result<Contribution, Vec<Diagnostic>> {
     Ok(out)
 }
 
-pub fn synthesize_boot_json(sorted_blockers: &[String]) -> Result<String> {
-    let bytes = to_jcs_bytes(&serde_json::json!({
-        "format": 1,
-        "runners": sorted_blockers,
-    }))?;
+pub fn synthesize_boot_json(
+    sorted_blockers: &[String],
+    network_probe: Option<&NetworkProbeSpec>,
+) -> Result<String> {
+    let inv = BootInventory {
+        format: BOOT_INVENTORY_FORMAT,
+        runners: sorted_blockers.to_vec(),
+        network_probe: network_probe.cloned(),
+    };
+    inv.validate()?;
+    let bytes = to_jcs_bytes(&inv)?;
     Ok(String::from_utf8(bytes)?)
 }

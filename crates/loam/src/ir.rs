@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use loam_core::app_ref::AppRef;
+use loam_core::boot_trial::NetworkProbeSpec;
 pub use loam_core::state_contract::StateContractSpec;
 use loam_core::units_manifest::{
     ManagedRestartPolicy, ManagedServiceType, ManagedUnitEntry, ManagedUnitExec, ManagedUnitKind,
@@ -384,6 +385,7 @@ pub struct LinkedHost {
     pub vendor_units_index: VendorUnitsIndex,
     pub base_packages: Vec<String>,
     pub confirm_seconds: u64,
+    pub network_probe: Option<NetworkProbeSpec>,
     pub apps: BTreeMap<String, AppSpec>,
     pub resources: BTreeMap<ResourceId, OwnedResource>,
     pub boot_blockers: Vec<String>,

@@ -57,6 +57,9 @@ pub struct M3VmOptions {
     pub enable_i6300esb: bool,
     pub allow_reboot: bool,
     pub select_rescue_menu: bool,
+    pub share_test_dir: Option<PathBuf>,
+    pub enable_user_net: bool,
+    pub user_net_guestfwd: Option<(String, u16)>,
     pub timeout: Duration,
 }
 
@@ -71,6 +74,7 @@ pub struct M3VmRunResult {
     pub qmp_connected: bool,
     pub qmp_guest_reset: bool,
     pub qmp_guest_poweroff: bool,
+    pub qmp_watchdog_fired: bool,
     pub qmp_events: Vec<String>,
 }
 
@@ -143,13 +147,32 @@ fn build_m3_qemu_command(opts: &M3VmOptions, run_dir: &Path, qmp_sock: &Path) ->
         &opts.smp.to_string(),
         "-nographic",
         "-nodefaults",
-        "-nic",
-        "none",
         "-serial",
         "stdio",
         "-qmp",
         &format!("unix:{},server=on,wait=off", qmp_sock.display()),
     ]);
+    if opts.enable_user_net || opts.user_net_guestfwd.is_some() {
+        let netdev = match &opts.user_net_guestfwd {
+            Some((guest_addr, host_port)) => format!(
+                "user,id=net0,restrict=on,guestfwd=tcp:{guest_addr}-tcp:127.0.0.1:{host_port}"
+            ),
+            None => "user,id=net0,restrict=on".to_string(),
+        };
+        cmd.args(["-netdev", &netdev, "-device", "virtio-net-pci,netdev=net0"]);
+    } else {
+        cmd.args(["-nic", "none"]);
+    }
+    if let Some(share_dir) = &opts.share_test_dir {
+        let confined_share = ensure_confined_dir(share_dir)?;
+        cmd.arg("-fsdev")
+            .arg(format!(
+                "local,id=loam_test_fs,path={},security_model=none,readonly=on",
+                confined_share.display()
+            ))
+            .arg("-device")
+            .arg("virtio-9p-pci,fsdev=loam_test_fs,mount_tag=loam_test");
+    }
     if !opts.allow_reboot {
         cmd.arg("-no-reboot");
     }
@@ -300,6 +323,8 @@ pub fn run_m3_installed_vm(opts: &M3VmOptions) -> Result<M3VmRunResult> {
     let (qmp_connected, qmp_lines) = qmp_thread.join().unwrap_or((false, Vec::new()));
     let parsed_qmp = parse_qmp_reboot_events(&qmp_lines);
     let serial_stdout = serial_buf.lock().expect("serial mutex").clone();
+    let _ = fs::write(run_dir.join("serial.log"), serial_stdout.as_bytes());
+    let _ = fs::write(run_dir.join("qemu.stderr"), qemu_stderr.as_bytes());
     let reports = extract_all_reports(&serial_stdout);
 
     Ok(M3VmRunResult {
@@ -312,6 +337,7 @@ pub fn run_m3_installed_vm(opts: &M3VmOptions) -> Result<M3VmRunResult> {
         qmp_connected,
         qmp_guest_reset: parsed_qmp.saw_guest_reset,
         qmp_guest_poweroff: parsed_qmp.saw_guest_poweroff,
+        qmp_watchdog_fired: parsed_qmp.saw_watchdog,
         qmp_events: parsed_qmp.events,
     })
 }

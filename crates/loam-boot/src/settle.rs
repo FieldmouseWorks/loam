@@ -39,6 +39,10 @@ use crate::esp::{
 use crate::i9::{
     VerifiedPoolAndRescue, verify_mounted_esps_rescue_for_i9, verify_pool_i9_base_and_persist,
 };
+use crate::probes::{
+    read_authenticated_boot_inventory_for_seed, verify_critical_health_probes,
+    verify_network_reachability,
+};
 
 const TRUST_DIR: &str = "/run/loam/trust";
 const BOOT_VERIFY_RESULT_FILE: &str = "boot-verify-result.json";
@@ -227,10 +231,10 @@ fn verify_hostid_matches(boot_identity: &BootIdentity) -> Result<()> {
 
 pub fn run_settle(json_mode: bool) -> Result<()> {
     let anchor = load_trust_anchor()?;
-    verify_boot_verify_passed(&anchor)?;
 
     // M1 DirectSeed or M2 non-ZFS single-disk boot: no ZFS/dual-ESP state.
     if anchor.boot_ctx.boot_mode == BootMode::Seed || anchor.boot_ctx.store_rw_repo_path.is_none() {
+        verify_boot_verify_passed(&anchor)?;
         if json_mode {
             println!(
                 "{}",
@@ -244,6 +248,17 @@ pub fn run_settle(json_mode: bool) -> Result<()> {
         return Ok(());
     }
 
+    match run_settle_m3(&anchor, json_mode) {
+        Ok(()) => Ok(()),
+        Err(err) if anchor.boot_ctx.boot_selection == BootSelection::PendingTrial => {
+            fail_pending_trial_and_reboot(&anchor, &err, json_mode)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn run_settle_m3(anchor: &TrustAnchor, json_mode: bool) -> Result<()> {
+    verify_boot_verify_passed(anchor)?;
     let boot_identity = anchor
         .boot_identity
         .as_ref()
@@ -280,7 +295,7 @@ pub fn run_settle(json_mode: bool) -> Result<()> {
 
     match anchor.boot_ctx.boot_selection {
         BootSelection::PendingTrial => settle_pending_trial(
-            &anchor,
+            anchor,
             boot_identity,
             persist_root,
             auth_snapshot.revision,
@@ -289,15 +304,103 @@ pub fn run_settle(json_mode: bool) -> Result<()> {
         ),
         BootSelection::Confirmed
         | BootSelection::FallbackPrevious
-        | BootSelection::FallbackPinned => reconcile_non_trial_boot(
-            &anchor,
-            boot_identity,
-            persist_root,
-            &verified_i9,
-            json_mode,
-        ),
+        | BootSelection::FallbackPinned => {
+            reconcile_non_trial_boot(anchor, boot_identity, persist_root, &verified_i9, json_mode)
+        }
         BootSelection::DirectSeed => Ok(()),
     }
+}
+
+/// Handles `M3_SPEC.md` §6.4 step 4: when PendingTrial verification fails
+/// BEFORE deadline, transitions `trial.phase = Failed { reason }` under
+/// `authorized.lock`, records `boot-failed.json` idempotently, clears ESP
+/// `next_entry`, and immediately reboots into the previous confirmed default.
+fn fail_pending_trial_and_reboot(
+    anchor: &TrustAnchor,
+    failure: &anyhow::Error,
+    json_mode: bool,
+) -> Result<()> {
+    let reason = format!("trial_settle_failed: {failure:#}");
+    let Some(consumed_tid) = anchor.boot_ctx.consumed_trial_id.as_deref() else {
+        force_reboot_now();
+    };
+    let Some(persist_str) = anchor.boot_ctx.persist_root.as_deref() else {
+        force_reboot_now();
+    };
+    let persist_root = Path::new(persist_str);
+    let timeout = Duration::from_secs(5);
+
+    if let Ok(_esp) = acquire_esp_lock(timeout) {
+        let already_promoted = if let (Ok(_sw), Ok(_al)) = (
+            acquire_shared_switch_lock(timeout),
+            BoundedFlock::acquire_under(persist_root, Path::new(AUTHORIZED_LOCK_REL_PATH), timeout),
+        ) {
+            if let Ok(raw) =
+                read_confined_root_owned_file_under(persist_root, Path::new(AUTHORIZED_REL_PATH))
+                && let Ok(mut auth) = AuthorizedDeployments::from_verified_bytes(&raw)
+            {
+                if auth.trial.is_none() && auth.active_boot_id == anchor.boot_ctx.boot_id {
+                    true
+                } else {
+                    if auth.trial.as_ref().is_some_and(|t| {
+                        t.trial_id == consumed_tid
+                            && t.kernel_boot_id.as_deref() == Some(anchor.live_kboot.as_str())
+                    }) && auth.fail_trial(consumed_tid, reason.clone()).is_ok()
+                        && let Ok(bytes) = auth.to_canonical_bytes()
+                    {
+                        let _ = write_atomic_durable_under(
+                            persist_root,
+                            Path::new(AUTHORIZED_REL_PATH),
+                            &bytes,
+                            0o644,
+                        );
+                    }
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if already_promoted {
+            return Ok(());
+        }
+
+        let _ = record_boot_failed_idempotent(
+            persist_root,
+            BootFailedEntry {
+                trial_id: consumed_tid.to_string(),
+                boot_id: anchor.boot_ctx.boot_id.clone(),
+                seed_sha256: anchor.boot_ctx.booted_seed_sha256.clone(),
+                kernel_boot_id: Some(anchor.live_kboot.clone()),
+                reason: reason.clone(),
+                pstore: None,
+            },
+        );
+        if let Ok(layout) = load_disk_layout(persist_root) {
+            let _ = clear_next_entry_on_mounted_esps(&layout);
+        }
+    }
+
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": false,
+                "action": "trial_failed_rebooting",
+                "trial_id": consumed_tid,
+                "boot_id": anchor.boot_ctx.boot_id,
+                "reason": reason,
+            })
+        );
+    } else {
+        eprintln!(
+            "loam-boot settle: trial {consumed_tid} failed ({reason}); rebooting to fallback"
+        );
+    }
+    force_reboot_now();
 }
 
 fn settle_pending_trial(
@@ -317,6 +420,17 @@ fn settle_pending_trial(
         .boot_ctx
         .trial_deadline_mono_ns
         .context("PendingTrial boot-context missing trial_deadline_mono_ns")?;
+
+    // Verify offline network reachability probe (when declared in boot.json)
+    // and critical health probes strictly outside transaction locks (`M3_SPEC.md` §6.4).
+    let expected_seed = Some(anchor.boot_ctx.booted_seed_sha256.as_str());
+    let boot_inv = read_authenticated_boot_inventory_for_seed(expected_seed)?;
+    let network_peer = verify_network_reachability(&boot_inv)?;
+    let pre_probe_now_ns = monotonic_now_ns()?;
+    let health_budget = Duration::from_nanos(deadline_ns.saturating_sub(pre_probe_now_ns))
+        .saturating_sub(Duration::from_secs(2))
+        .min(Duration::from_secs(15));
+    let verified_health_probes = verify_critical_health_probes(expected_seed, health_budget)?;
 
     let now_ns = monotonic_now_ns()?;
     let remaining = Duration::from_nanos(deadline_ns.saturating_sub(now_ns)).min(LOCK_TIMEOUT);
@@ -401,6 +515,8 @@ fn settle_pending_trial(
                 "trial_id": consumed_tid,
                 "authorized_revision": settled_revision,
                 "pool_health": verified_i9.pool_health,
+                "network_probe_peer": network_peer,
+                "health_probes": verified_health_probes,
                 "synced_esps": synced_esps,
             })
         );

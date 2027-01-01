@@ -204,6 +204,14 @@ pub enum AgentRequest {
         rescue_initrd_sha256: String,
         machine_id: String,
     },
+    /// Exports verified EROFS images and all referenced external backing
+    /// objects from the verified warm store into a single POSIX tar file under
+    /// `/mnt/out/<dest_tar_name>` (`images/<hex>`, `objects/<2>/<62>`) for
+    /// offline `loam-boot stage` and `rescue-rebuild-store` bundles.
+    ExportStoreBundle {
+        erofs_verity_digests: Vec<String>,
+        dest_tar_name: String,
+    },
     QuiesceAndShutdown,
 }
 
@@ -289,6 +297,11 @@ pub enum AgentPayload {
         esp_count: usize,
         bios_installed: bool,
         uefi_installed: bool,
+    },
+    StoreBundleExported {
+        tar_sha256: String,
+        images_exported: usize,
+        objects_exported: usize,
     },
     Quiesced {
         unmounted: bool,

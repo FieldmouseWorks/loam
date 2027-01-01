@@ -271,6 +271,7 @@ pub(crate) fn collect_qmp_lines(sock_path: &Path, read_timeout: Duration) -> (bo
 pub(crate) struct ParsedQmpReboot {
     pub saw_guest_reset: bool,
     pub saw_guest_poweroff: bool,
+    pub saw_watchdog: bool,
     pub events: Vec<String>,
 }
 
@@ -296,6 +297,9 @@ pub(crate) fn parse_qmp_reboot_events(lines: &[String]) -> ParsedQmpReboot {
             .and_then(|r| r.as_str())
             .unwrap_or("");
         out.events.push(format!("{ev}({reason},guest={guest})"));
+        if ev == "WATCHDOG" {
+            out.saw_watchdog = true;
+        }
         if guest && reason == "guest-reset" && (ev == "RESET" || ev == "SHUTDOWN") {
             out.saw_guest_reset = true;
         }

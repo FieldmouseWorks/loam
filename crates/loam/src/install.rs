@@ -3,14 +3,16 @@
 //! --boot-identity <boot-identity.json>`, `M3_SPEC.md` §4.2).
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use loam_core::boot_auth::compute_boot_id;
 use loam_core::boot_trial::{
-    RESCUE_MANIFEST_FORMAT, UnsignedRescueManifest, sign_rescue_manifest, verify_rescue_manifest,
+    BUNDLE_STORE_REL_DIR, RESCUE_MANIFEST_FORMAT, UnsignedRescueManifest, sign_rescue_manifest,
+    verify_rescue_manifest,
 };
 use loam_core::cpio::{CpioBuilder, concat_cpio_archives};
 use loam_core::disk::{BootIdentity, DiskConfig, DiskLayout};
@@ -19,6 +21,7 @@ use loam_core::rpc::{AgentPayload, AgentRequest, decode_base64, encode_base64};
 use loam_core::seed::{TrustExpectation, sha256_hex, sign_seed, verify_seed};
 use loam_core::zfs_compat::ZfsFeaturesManifest;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::appliance::{DEFAULT_RPC_TIMEOUT, HEAVY_BUILD_RPC_TIMEOUT, HostCounters, WarmAppliance};
 use crate::build::{assemble_unsigned_seed, extract_probe_app_contract};
@@ -141,30 +144,32 @@ pub fn load_disk_config_file(path: &Path) -> Result<DiskConfig> {
     Ok(cfg)
 }
 
-struct WarmInstallBuildOutput {
-    linked: crate::ir::LinkedHost,
-    rendered: crate::render::RenderedConfig,
-    lock_sha256: String,
-    probe_app: String,
-    app_entry: loam_core::app_ref::AppEntry,
-    products: crate::resolver::ResolvedProducts,
-    closures: PackedClosureFiles,
-    closure_negatives: Option<ClosureNegativesReport>,
-    loam_init_bytes: Vec<u8>,
-    loam_agent_bytes: Vec<u8>,
-    store_disk: PathBuf,
-    sk: [u8; 32],
-    pk: [u8; 32],
+pub(crate) struct WarmInstallBuildOutput {
+    pub linked: crate::ir::LinkedHost,
+    pub rendered: crate::render::RenderedConfig,
+    pub lock_sha256: String,
+    pub probe_app: String,
+    pub app_entry: loam_core::app_ref::AppEntry,
+    pub products: crate::resolver::ResolvedProducts,
+    pub closures: PackedClosureFiles,
+    pub closure_negatives: Option<ClosureNegativesReport>,
+    pub loam_init_bytes: Vec<u8>,
+    pub loam_agent_bytes: Vec<u8>,
+    pub store_disk: PathBuf,
+    pub sk: [u8; 32],
+    pub pk: [u8; 32],
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_warm_build_and_pack_closures(
+pub(crate) fn run_warm_build_and_pack_closures(
     manifest_path: &Path,
     lock_path: &Path,
     scratch_dir: &Path,
     tmpdir: &Path,
     run_dir: &Path,
     run_closure_negatives: bool,
+    export_store_to: Option<&Path>,
+    export_only_apps_and_config: bool,
 ) -> Result<WarmInstallBuildOutput> {
     let linked = compile_manifest_file(manifest_path)
         .map_err(|diags| anyhow::anyhow!("manifest compilation failed: {diags:?}"))?;
@@ -225,6 +230,16 @@ fn run_warm_build_and_pack_closures(
         &products.base.base_erofs_verity_digest,
         &pack_out_dir,
     )?;
+    if let Some(bundle_out) = export_store_to {
+        let mut digests = vec![
+            products.apps.apps_erofs_verity_digest.clone(),
+            products.config.config_erofs_verity_digest.clone(),
+        ];
+        if !export_only_apps_and_config {
+            digests.insert(0, products.base.base_erofs_verity_digest.clone());
+        }
+        export_and_unpack_store_bundle(sess.appliance_mut()?, &pack_out_dir, &digests, bundle_out)?;
+    }
     let loam_init_bytes = read_verified_guest_bin(&sess.loam_init, "loam-init")?;
     let loam_agent_bytes = read_verified_guest_bin(&sess.loam_agent, "loam-agent")?;
     let _ = sess.quiesce_and_commit(&sk)?;
@@ -392,6 +407,8 @@ pub fn run_loam_install(opts: &InstallOptions) -> Result<InstallReport> {
         &tmpdir,
         &run_dir,
         opts.run_closure_negatives,
+        None,
+        false,
     )?;
     ensure!(
         disk_cfg.host == warm.linked.host_name && disk_cfg.target == warm.linked.target,
@@ -623,6 +640,8 @@ pub fn run_build_with_boot_identity(
         &tmpdir,
         &run_dir,
         false,
+        Some(&out_dir),
+        false,
     )?;
     ensure!(
         boot_identity.host == warm.linked.host_name && boot_identity.target == warm.linked.target,
@@ -634,11 +653,16 @@ pub fn run_build_with_boot_identity(
     );
 
     let phase_b = build_signed_phase_b_payloads(&warm, &boot_identity, false)?;
+    let seeds_dir = ensure_confined_dir(&out_dir.join("seeds"))?;
     write_atomic_scratch_file_group(&[
         (&out_dir.join("vmlinuz"), &warm.closures.vmlinuz),
         (&out_dir.join("initrd"), &phase_b.prod_initrd),
         (&out_dir.join("rescue-initrd"), &phase_b.rescue_initrd),
         (&out_dir.join("seed.json"), &phase_b.seed_bytes),
+        (
+            &seeds_dir.join(format!("{}.json", phase_b.seed_sha256)),
+            &phase_b.seed_bytes,
+        ),
         (
             &out_dir.join("rescue-manifest.json"),
             &phase_b.rescue_manifest_bytes,
@@ -661,6 +685,74 @@ pub fn run_build_with_boot_identity(
         out_dir: out_dir.display().to_string(),
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
     })
+}
+
+pub(crate) fn export_and_unpack_store_bundle(
+    appliance: &mut WarmAppliance,
+    pack_out_dir: &Path,
+    erofs_verity_digests: &[String],
+    bundle_out_dir: &Path,
+) -> Result<(usize, usize)> {
+    let tar_name = "store-bundle.tar";
+    let (payload, _, _) = appliance.call_ok(
+        &AgentRequest::ExportStoreBundle {
+            erofs_verity_digests: erofs_verity_digests.to_vec(),
+            dest_tar_name: tar_name.to_string(),
+        },
+        HEAVY_BUILD_RPC_TIMEOUT,
+    )?;
+    let AgentPayload::StoreBundleExported {
+        tar_sha256,
+        images_exported,
+        objects_exported,
+    } = payload
+    else {
+        bail!("unexpected ExportStoreBundle payload: {payload:?}");
+    };
+
+    let tar_path = confine_scratch_file(&pack_out_dir.join(tar_name))?;
+    let mut hasher = Sha256::new();
+    let mut f = File::open(&tar_path)?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = hex::encode(hasher.finalize());
+    ensure!(
+        actual == tar_sha256,
+        "exported store-bundle.tar sha256 mismatch: got {actual}, expected {tar_sha256}"
+    );
+
+    let store_dst = ensure_confined_dir(&bundle_out_dir.join(BUNDLE_STORE_REL_DIR))?;
+    let mut archive = tar::Archive::new(File::open(&tar_path)?);
+    for entry_res in archive.entries()? {
+        let mut entry = entry_res?;
+        ensure!(
+            entry.header().entry_type().is_file(),
+            "store-bundle.tar contains non-regular entry"
+        );
+        let rel = entry.path()?.into_owned();
+        let rel_str = rel.to_string_lossy();
+        ensure!(
+            (rel_str.starts_with("images/") || rel_str.starts_with("objects/"))
+                && !rel_str.contains(".."),
+            "invalid store-bundle.tar entry path '{rel_str}'"
+        );
+        let dst = store_dst.join(&rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if !dst.exists() {
+            let mut out = File::create(&dst)?;
+            std::io::copy(&mut entry, &mut out)?;
+        }
+    }
+    let _ = fs::remove_file(&tar_path);
+    Ok((images_exported, objects_exported))
 }
 
 pub(crate) fn fetch_boot_closures(

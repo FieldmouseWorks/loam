@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use loam_core::boot_trial::NetworkProbeSpec;
 use serde::{Deserialize, Serialize};
 
 pub const SUPPORTED_SCHEMA: u32 = 1;
@@ -45,6 +46,8 @@ pub struct BaseSection {
 #[serde(deny_unknown_fields)]
 pub struct DeploySection {
     pub confirm_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_probe: Option<NetworkProbeSpec>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]

@@ -32,6 +32,7 @@ use crate::compose::{
 };
 use crate::finalize::copy_tree;
 use crate::install::{handle_install_finalize, handle_install_prepare};
+use crate::install_ops::handle_export_store_bundle;
 use crate::pack_initrd::{handle_check_closure_negatives, handle_pack_boot_closures};
 use crate::tier2::{
     AbiNegativeHelperReq, AbiNegativeHelperResp, AppRefEscapeHelperReq, AppRefEscapeHelperResp,
@@ -298,6 +299,17 @@ fn dispatch_m3_request(
                 &prod_initrd_sha256,
                 &rescue_initrd_sha256,
                 &machine_id,
+            )?)
+        }
+        AgentRequest::ExportStoreBundle {
+            erofs_verity_digests,
+            dest_tar_name,
+        } => {
+            let repo = state.require_repo()?;
+            Ok(handle_export_store_bundle(
+                repo,
+                &erofs_verity_digests,
+                &dest_tar_name,
             )?)
         }
         _ => unreachable!("non-M3 requests dispatched by dispatch_request"),
